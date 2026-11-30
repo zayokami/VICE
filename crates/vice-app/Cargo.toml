@@ -5,8 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-gpui-kit = "=0.11.0"
+gpui-kit = { version = "=0.11.0", features = ["tree-sitter-lua", "tree-sitter-toml"] }
+lsp-types = "0.97"
+unicode-ident = "1"
 vice-core = { path = "../vice-core" }
 
 [dev-dependencies]

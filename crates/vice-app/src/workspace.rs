@@ -28,6 +28,48 @@ fn name(path: &Path) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
+
+fn relative_path(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        ".".into()
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn entry_context_menu(
+    row: impl ContextMenuExt + IntoElement + 'static,
+    path: &Path,
+    kind: EntryKind,
+    cx: &Context<Shell>,
+) -> AnyElement {
+    let owner = cx.entity();
+    let path = path.to_owned();
+    row.context_menu(move |menu, window, _| {
+        let target = path.clone();
+        let menu = match kind {
+            EntryKind::Directory => menu.item(PopupMenuItem::new("Open Folder").on_click(
+                window.listener_for(&owner, move |shell, _, window, cx| {
+                    shell.navigate(target.clone(), window, cx)
+                }),
+            )),
+            EntryKind::File => menu.item(PopupMenuItem::new("Open as Text").on_click(
+                window.listener_for(&owner, move |shell, _, window, cx| {
+                    shell.open_text(target.clone(), window, cx)
+                }),
+            )),
+            EntryKind::Link | EntryKind::Unavailable => menu,
+        };
+        let copy = relative_path(&path);
+        menu.item(
+            PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+            }),
+        )
+    })
+    .into_any_element()
+}
+
 fn kind(entry: &Entry) -> String {
     match entry.kind {
         EntryKind::Directory => "Folder".into(),
@@ -180,7 +222,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn directory_row(&self, item: &TreeRow, ink: Ink, cx: &Context<Self>) -> Div {
+    fn directory_row(&self, item: &TreeRow, ink: Ink, cx: &Context<Self>) -> AnyElement {
         let path = item.path.as_path();
         let row = div()
             .w_full()
@@ -191,21 +233,23 @@ impl Shell {
             .pl(px(4. + item.depth.min(10) as f32 * 12.))
             .overflow_hidden();
         match item.kind {
-            TreeRowKind::Loading => return row.child("Loading folder…"),
+            TreeRowKind::Loading => return row.child("Loading folder…").into_any_element(),
             TreeRowKind::Retry => {
                 let retry = path.to_owned();
-                return row.child(
-                    action(
-                        SharedString::from(format!("retry-dir:{}", path.display())),
-                        "Read failed · Retry",
-                        cx,
-                        move |shell, _, cx| {
-                            shell.browser.folders.remove(&retry);
-                            shell.expand(retry.clone(), cx);
-                        },
+                return row
+                    .child(
+                        action(
+                            SharedString::from(format!("retry-dir:{}", path.display())),
+                            "Read failed · Retry",
+                            cx,
+                            move |shell, _, cx| {
+                                shell.browser.folders.remove(&retry);
+                                shell.expand(retry.clone(), cx);
+                            },
+                        )
+                        .compact(),
                     )
-                    .compact(),
-                );
+                    .into_any_element();
             }
             TreeRowKind::Folder => {}
         }
@@ -242,7 +286,9 @@ impl Shell {
         .h(px(22.))
         .aria_expanded(expanded);
         let keyboard_folder = folder.clone();
-        row.when(current, |row| row.bg(ink.raised))
+        let row = row
+            .id(ElementId::Path(path.into()))
+            .when(current, |row| row.bg(ink.raised))
             .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, _, cx| {
                 let expanded = match event.keystroke.key.as_str() {
                     "right" => true,
@@ -292,13 +338,14 @@ impl Shell {
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.navigate(folder.clone(), window, cx)
                     })),
-            )
+            );
+        entry_context_menu(row, path, EntryKind::Directory, cx)
     }
 
     fn asset_row(&self, index: usize, show_time: bool, ink: Ink, cx: &Context<Self>) -> AnyElement {
         let entry = self.browser.visible_row(index).unwrap();
         let path = entry.relative.clone();
-        let copy = path.display().to_string();
+        let select = path.clone();
         let kind_label = kind(entry);
         let directory = entry.kind == EntryKind::Directory;
         let file = entry.kind == EntryKind::File;
@@ -321,13 +368,14 @@ impl Shell {
                     .when(selected, |cell| cell.font_weight(FontWeight::SEMIBOLD))
                     .child(name(&path)),
             );
-        table_row(
+        let row = table_row(
             filename,
             meta(kind_label.clone()).debug_selector(|| format!("asset-kind-{index}")),
             meta(bytes(entry.bytes)),
             show_time.then(|| meta(modified(entry.modified, "%m-%d %H:%M"))),
         )
-        .id(("asset", index))
+        .id(ElementId::Path(path.as_path().into()))
+        .test_support()
         .role(Role::ListBoxOption)
         .aria_selected(selected)
         .aria_label(format!("{}, {}", path.display(), kind_label))
@@ -336,6 +384,14 @@ impl Shell {
         .cursor_pointer()
         .when(selected, |row| row.bg(ink.selected))
         .when(!selected, |row| row.hover(move |row| row.bg(ink.raised)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |shell, _, window, cx| {
+                shell.browser.select(index, select.clone());
+                window.focus(&shell.list_focus, cx);
+                cx.notify();
+            }),
+        )
         .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
             if directory && event.click_count() == 2 {
                 shell.navigate(path.clone(), window, cx);
@@ -348,16 +404,8 @@ impl Shell {
                 }
                 cx.notify();
             }
-        }))
-        .context_menu(move |menu, _, _| {
-            let copy = copy.clone();
-            menu.item(
-                PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                }),
-            )
-        })
-        .into_any_element()
+        }));
+        entry_context_menu(row, &entry.relative, entry.kind, cx)
     }
 
     fn assets(
@@ -585,9 +633,11 @@ impl Shell {
                 })),
             _ => div().p_4().child("Loading folder…"),
         };
+        let owner = cx.entity();
         body.child(
             div()
                 .id("asset-focus")
+                .test_support()
                 .role(Role::ListBox)
                 .aria_label("Assets")
                 .track_focus(&self.list_focus)
@@ -635,7 +685,14 @@ impl Shell {
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .child(contents),
+                .child(contents)
+                .context_menu(move |menu, window, _| {
+                    menu.item(
+                        PopupMenuItem::new("Refresh").on_click(
+                            window.listener_for(&owner, |shell, _, _, cx| shell.refresh(cx)),
+                        ),
+                    )
+                }),
         )
     }
 
@@ -650,11 +707,7 @@ impl Shell {
         } else {
             name(path)
         };
-        let relative = if path.as_os_str().is_empty() {
-            ".".into()
-        } else {
-            path.display().to_string()
-        };
+        let relative = relative_path(path);
         let copy = relative.clone();
         let entry_kind = entry.map(|e| e.kind).unwrap_or(EntryKind::Directory);
         let kind_label = match entry {

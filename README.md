@@ -28,11 +28,19 @@ Press **Ctrl+F** in the asset browser to filter the current folder. Type part of
 
 Use **Up** and **Down** in the file list to compare entries without leaving the keyboard. The inspector shows the selected path, file size in bytes, and last modification time in UTC. Press **Ctrl+C** to copy the selected entry’s project-relative path. In a narrow window, open **Properties** to inspect a file and return to the same selection.
 
+Right-click a file to open it as text or copy its project-relative path. The same menu on a folder, in the list or the tree, offers **Open Folder**. Right-click the empty area of the list to refresh it.
+
 See [DESIGN.md](DESIGN.md) for the workspace specification and [PRODUCT.md](PRODUCT.md) for the product scope.
 
 ## Edit text
 
 Double-click a text file, select it and press **Enter**, or choose **Open as Text** in the inspector. Files open as tabs in the center pane. Use **Back to Assets** to browse for another file without closing your drafts. The editor opens local UTF-8 text and configuration files; it does not execute scripts.
+
+Use **Ctrl+PageUp** and **Ctrl+PageDown** to cycle through open tabs. Tabs show the filename and add folder names when needed to distinguish files with the same name. The editor status line shows the active file’s full project-relative path.
+
+Right-click in the editor for **Undo**, **Redo**, **Cut**, **Copy**, **Paste**, and **Select All**. Right-click a tab to copy its project-relative path or close it. Closing a tab with unsaved edits prompts you to save or discard them.
+
+The editor highlights JSON, TOML, and Lua as you type. Start typing a language keyword or an identifier already used in the file. When a suggestion appears at the caret, press **Tab** to insert the suggested suffix or **Esc** to dismiss it. With no suggestion, **Tab** indents.
 
 The editor accepts files up to 1 MiB and preserves their UTF-8 BOM (if present) and LF or CRLF line endings. Files with mixed line endings or binary control bytes stay out of the editor.
 

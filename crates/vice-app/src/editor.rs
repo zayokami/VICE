@@ -3,26 +3,38 @@
 //! BOM and consistent LF or CRLF endings. The caller presents open errors
 //! alongside the selected asset. All writes go back through the same project.
 
+mod completion;
+mod menu;
+
 use gpui_kit::{
     component::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
-        input::{InputEditsEvent, Rope, Textarea, TextareaState},
+        input::{EditorState, InputEditsEvent, Rope},
         tab::{Tab, TabBar},
     },
     prelude::FluentBuilder as _,
     *,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    cell::OnceCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use vice_core::{Project, TextDocument};
 
-gpui_kit::actions!(vice_editor, [SaveDocument, CloseTab, CancelClose]);
+gpui_kit::actions!(
+    vice_editor,
+    [SaveDocument, CloseTab, CancelClose, PreviousTab, NextTab]
+);
 
 /// Register once after `gpui_kit::init` in the application's startup callback.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-s", SaveDocument, Some("ViceEditor")),
         KeyBinding::new("ctrl-w", CloseTab, Some("ViceEditor")),
+        KeyBinding::new("ctrl-pageup", PreviousTab, Some("ViceEditor")),
+        KeyBinding::new("ctrl-pagedown", NextTab, Some("ViceEditor")),
         KeyBinding::new("escape", CancelClose, Some("ViceEditorConfirm")),
     ]);
 }
@@ -30,9 +42,17 @@ pub fn init(cx: &mut App) {
 /// The project-relative path, emitted once after a successful `Project::save_text`.
 pub struct DocumentSaved(pub PathBuf);
 
+fn document_language(path: &Path) -> &'static str {
+    let extension = path.extension().unwrap_or_default();
+    ["json", "toml", "lua"]
+        .into_iter()
+        .find(|language| extension.eq_ignore_ascii_case(language))
+        .unwrap_or("text")
+}
+
 struct DocumentTab {
     document: TextDocument,
-    buffer: Entity<TextareaState>,
+    buffer: Entity<EditorState>,
     saved: Rope,
     committed_dirty: bool,
     error: Option<String>,
@@ -54,6 +74,7 @@ impl DocumentTab {
 pub struct Editor {
     project: Project,
     tabs: Vec<DocumentTab>,
+    tab_titles: OnceCell<Vec<String>>,
     active: usize,
     tab_scroll: ScrollHandle,
     confirming: Option<EntityId>,
@@ -67,6 +88,7 @@ impl Editor {
         Self {
             project,
             tabs: Vec::new(),
+            tab_titles: OnceCell::new(),
             active: 0,
             tab_scroll: ScrollHandle::new(),
             confirming: None,
@@ -76,6 +98,38 @@ impl Editor {
 
     pub fn has_tabs(&self) -> bool {
         !self.tabs.is_empty()
+    }
+
+    fn tab_titles(&self) -> &[String] {
+        self.tab_titles.get_or_init(|| {
+            let mut counts = HashMap::new();
+            for tab in &self.tabs {
+                for suffix in path_suffixes(&tab.document.relative) {
+                    *counts.entry(suffix).or_insert(0usize) += 1;
+                }
+            }
+            self.tabs
+                .iter()
+                .map(|tab| {
+                    let path = tab.document.relative.as_path();
+                    let filename = path.file_name().unwrap();
+                    if counts[Path::new(filename)] == 1 {
+                        return filename.to_string_lossy().into_owned();
+                    }
+                    let suffix = path_suffixes(path)
+                        .take_while(|suffix| counts[suffix] == 1)
+                        .last()
+                        .unwrap_or(path);
+                    let parent = suffix.parent().unwrap();
+                    let folder = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    format!("{} · {}", filename.to_string_lossy(), folder.display())
+                })
+                .collect()
+        })
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
@@ -111,8 +165,15 @@ impl Editor {
         if self.activate_existing(&document.relative, window, cx) {
             return;
         }
-        let buffer =
-            cx.new(|cx| TextareaState::new(window, cx).default_value(document.text.clone()));
+        let language = document_language(&document.relative);
+        let buffer = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language(language)
+                .line_number(true)
+                .default_value(document.text.clone());
+            completion::configure(&mut state, language);
+            state
+        });
         let edits = cx.subscribe(&buffer, |this, buffer, event: &InputEditsEvent, cx| {
             if let Some((_, text)) = event.edits().last()
                 && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.buffer == buffer)
@@ -132,7 +193,23 @@ impl Editor {
             error: None,
             _edits: edits,
         });
+        self.tab_titles.take();
         self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.tabs.len();
+        if count < 2 || self.confirming.is_some() || self.tabs[self.active].composing(window, cx) {
+            return;
+        }
+        let index = if forward {
+            (self.active + 1) % count
+        } else if self.active == 0 {
+            count - 1
+        } else {
+            self.active - 1
+        };
+        self.activate(index, window, cx);
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -173,25 +250,39 @@ impl Editor {
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else {
+        self.request_close_at(self.active, window, cx);
+    }
+
+    fn request_close_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if self.confirming.is_some() {
+            self.focus_active(window, cx);
+            return;
+        }
         if tab.composing(window, cx) {
             window.focus(&tab.buffer.focus_handle(cx), cx);
             cx.notify();
         } else if tab.dirty(cx) {
             self.confirming = Some(tab.buffer.entity_id());
+            self.active = index;
+            self.tab_scroll.scroll_to_item(index);
             self.focus_active(window, cx);
             cx.notify();
         } else {
-            self.close_active(window, cx);
+            self.close_at(index, window, cx);
         }
     }
 
-    fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.remove(self.active);
+    fn close_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.remove(index);
+        self.tab_titles.take();
         self.confirming = None;
         if self.has_tabs() {
+            if index < self.active {
+                self.active -= 1;
+            }
             self.activate(self.active.min(self.tabs.len() - 1), window, cx);
         } else {
             self.active = 0;
@@ -229,7 +320,7 @@ impl Editor {
                     .label("Discard")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.confirming == Some(id) {
-                            this.close_active(window, cx);
+                            this.close_at(this.active, window, cx);
                         }
                     })),
             )
@@ -240,17 +331,33 @@ impl Editor {
                     .label("Save and Close")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.confirming == Some(id) && this.save(window, cx) {
-                            this.close_active(window, cx);
+                            this.close_at(this.active, window, cx);
                         }
                     })),
             )
     }
 }
 
+// Longest to shortest, ending with the filename itself.
+fn path_suffixes(path: &Path) -> impl Iterator<Item = &Path> {
+    let mut parts = path.components();
+    std::iter::from_fn(move || {
+        let suffix = parts.as_path();
+        parts.next()?;
+        Some(suffix)
+    })
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = div()
             .key_context("ViceEditor")
+            .on_action(
+                cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(true, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &SaveDocument, window, cx| {
                 if this.save(window, cx) && this.confirming.is_some() {
                     this.cancel_close(window, cx);
@@ -288,17 +395,22 @@ impl Render for Editor {
             .max_width(px(220.))
             .track_scroll(&self.tab_scroll)
             .selected_index(self.active)
-            .children(self.tabs.iter().map(|tab| {
+            .children(self.tabs.iter().zip(self.tab_titles()).map(|(tab, title)| {
                 let relative = tab.document.relative.clone();
                 let path = relative.display().to_string();
                 let (label, accessible) = if tab.committed_dirty {
-                    (format!("● {path}"), format!("{path}, unsaved"))
+                    (format!("● {title}"), format!("{path}, unsaved"))
                 } else {
-                    (path.clone(), path)
+                    (title.clone(), path)
                 };
                 Tab::new()
                     .label(label)
                     .aria_label(accessible)
+                    .child(menu::tab_menu(
+                        tab,
+                        self.confirming.is_none() && !composing,
+                        cx,
+                    ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_existing(&relative, window, cx);
                     }))
@@ -331,13 +443,12 @@ impl Render for Editor {
         };
         root.child(tabs)
             .child(
-                div().flex_1().min_h_0().min_w_0().p_2().child(
-                    Textarea::new(&active.buffer)
-                        .h(relative(1.))
-                        .w_full()
-                        .aria_label(format!("Edit {path}"))
-                        .readonly(self.confirming.is_some()),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .p_2()
+                    .child(self.text_area(active, &path)),
             )
             .child(
                 div()
@@ -378,6 +489,152 @@ mod tests {
     };
     use std::{cell::RefCell, fs, path::Path, rc::Rc};
     use vice_core::Project;
+
+    #[test]
+    fn supported_extensions_produce_colored_tokens_in_both_themes() {
+        use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
+        use gpui_kit::component::input::Rope;
+
+        for (filename, source, token) in [
+            ("config.JSON", r#"{"distance": 42}"#, "42"),
+            ("assets.toml", "atlas = \"harbor\"", "harbor"),
+            ("spawn.Lua", "local model = 7", "local"),
+        ] {
+            let mut parser = SyntaxHighlighter::new(super::document_language(Path::new(filename)));
+            assert!(parser.update(None, &Rope::from(source), None));
+            let start = source.find(token).unwrap();
+            for theme in [
+                HighlightTheme::default_dark(),
+                HighlightTheme::default_light(),
+            ] {
+                assert!(
+                    parser
+                        .styles(&(0..source.len()), &*theme)
+                        .iter()
+                        .any(|(range, style)| { range.contains(&start) && style.color.is_some() }),
+                    "missing color for {token} in {filename}"
+                );
+            }
+        }
+        assert_eq!(super::document_language(Path::new("notes.txt")), "text");
+    }
+
+    #[gpui_kit::test]
+    fn tab_accepts_a_local_suggestion_and_otherwise_indents(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("enabled.JSON");
+        let file = project.root.join(relative);
+        fs::write(&file, "").unwrap();
+        let (handle, editor) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|cx| Editor::new(project.clone(), cx));
+                view.update(cx, |editor, cx| {
+                    editor.open(project.open_text(relative).unwrap(), window, cx);
+                });
+                view
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                editor.read(cx).tabs[0]
+                    .buffer
+                    .read(cx)
+                    .language_name()
+                    .as_ref(),
+                "json"
+            );
+            window.press("tab", cx);
+            window.input("tru", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.press("tab", cx);
+            assert_eq!(editor.read(cx).tabs[0].buffer.read(cx).text(), "  true");
+            window.press("ctrl-s", cx);
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "  true");
+    }
+
+    #[gpui_kit::test]
+    fn cycling_same_named_tabs_keeps_drafts_and_folder_context(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let paths = [
+            Path::new("day/maps/scene.ini"),
+            Path::new("night/maps/scene.ini"),
+            Path::new("scene.ini"),
+        ];
+        for path in paths {
+            let file = project.root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "original").unwrap();
+        }
+        let (handle, editor) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let editor = cx.new(|cx| Editor::new(project.clone(), cx));
+                editor.update(cx, |editor, cx| {
+                    editor.open(project.open_text(paths[0]).unwrap(), window, cx);
+                    assert_eq!(editor.tab_titles(), ["scene.ini"]);
+                    for path in &paths[1..] {
+                        editor.open(project.open_text(path).unwrap(), window, cx);
+                    }
+                });
+                editor
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(
+                editor.read(cx).tab_titles(),
+                [
+                    format!("scene.ini · {}", paths[0].parent().unwrap().display()),
+                    format!("scene.ini · {}", paths[1].parent().unwrap().display()),
+                    "scene.ini · .".to_owned(),
+                ]
+            );
+            window.press("ctrl-pagedown", cx);
+            assert_eq!(editor.read(cx).active, 0);
+            window.press("end", cx);
+            window.input(" draft", cx);
+            window.press("ctrl-w", cx);
+            window.press("ctrl-pagedown", cx);
+            assert_eq!(editor.read(cx).active, 0);
+            assert!(editor.read(cx).confirming.is_some());
+            window.press("escape", cx);
+            window.press("ctrl-pageup", cx);
+            assert_eq!(editor.read(cx).active, 2);
+            window.press("ctrl-w", cx);
+            assert_eq!(editor.read(cx).active, 1);
+            window.press("ctrl-w", cx);
+            assert_eq!(editor.read(cx).tab_titles(), ["scene.ini"]);
+            assert_eq!(
+                editor.read(cx).tabs[0].buffer.read(cx).text(),
+                "original draft"
+            );
+            window.press("ctrl-s", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(project.root.join(paths[0])).unwrap(),
+            "original draft"
+        );
+        assert_eq!(
+            fs::read_to_string(project.root.join(paths[1])).unwrap(),
+            "original"
+        );
+    }
 
     #[gpui_kit::test]
     fn composition_and_failed_save_keep_the_tab_and_emit_only_on_success(cx: &mut TestAppContext) {

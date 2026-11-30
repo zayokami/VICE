@@ -1,8 +1,8 @@
 use crate::shell::{Page, Shell};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Entity, Focusable, MouseButton, MouseDownEvent,
-    MouseUpEvent, Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px,
-    size,
+    AnyWindowHandle, App, AppContext, Bounds, ElementId, Entity, Focusable, MouseButton,
+    MouseDownEvent, MouseUpEvent, Point, TestAppContext, VisualTestContext, Window, WindowBounds,
+    WindowOptions, point, px, size,
     test::{TestEventExt, TestWindowExt},
 };
 use std::{fs, path::Path};
@@ -221,6 +221,132 @@ fn assert_visible_assets(shell: &Entity<Shell>, cx: &App, expected: &[&Path]) {
     for (index, &path) in expected.iter().enumerate() {
         assert_eq!(browser.visible_row(index).unwrap().relative, path);
     }
+}
+
+fn click_menu_item(window: &mut Window, label: &str, cx: &mut App) {
+    window.render_frame(cx);
+    let mut menu = window.within("popup-menu");
+    let item = menu.find_by_label(label);
+    assert!(item.visible());
+    menu.click(item.path().last().unwrap().clone(), cx);
+}
+
+#[gpui_kit::test]
+fn asset_menu_copies_and_opens_the_right_clicked_filtered_file(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 13);
+    let target = Path::new("assets").join("shot-12.dat");
+    fs::write(temp.path().join("demo").join(&target), "selected from menu").unwrap();
+    let row = ElementId::Path(target.as_path().into());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.press("ctrl-f", cx);
+        window.input("2.dat", cx);
+        window.press("enter", cx);
+    });
+    view.update(|window, cx| {
+        window.press("down", cx);
+        assert_eq!(
+            shell.read(cx).browser.selected.as_deref(),
+            Some(Path::new("assets/shot-02.dat"))
+        );
+        window.right_click(row.clone(), cx);
+    });
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(row.clone()).selected(), Some(true));
+        assert!(!shell.read(cx).show_editor);
+        let menu = window.within("popup-menu");
+        assert!(menu.find_by_label("Open as Text").visible());
+        assert!(menu.try_find_by_label("Open Folder").is_none());
+        assert!(menu.try_find_by_label("Refresh").is_none());
+        click_menu_item(window, "Copy Relative Path", cx);
+    });
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        assert!(shell.read(cx).list_focus.is_focused(window));
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            target.to_str()
+        );
+        window.right_click(row, cx);
+    });
+    view.update(|window, cx| click_menu_item(window, "Open as Text", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert!(shell.read(cx).show_editor);
+        window.press("ctrl-a", cx);
+        window.press("ctrl-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("selected from menu")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn folder_menus_target_the_clicked_tree_or_asset_row(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.right_click("fold:", cx);
+    });
+    view.update(|window, cx| {
+        assert_eq!(shell.read(cx).browser.current, Path::new("assets"));
+        assert!(shell.read(cx).browser.expanded.contains(Path::new("")));
+        click_menu_item(window, "Copy Relative Path", cx);
+    });
+    view.update(|window, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(".")
+        );
+        window.right_click("dir:", cx);
+    });
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        let mut menu = window.within("popup-menu");
+        assert!(menu.try_find_by_label("Open as Text").is_none());
+        menu.press("down", cx);
+        assert_eq!(menu.find_by_label("Open Folder").selected(), Some(true));
+        menu.press("enter", cx);
+    });
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        assert_eq!(shell.read(cx).browser.current, Path::new(""));
+        assert!(shell.read(cx).list_focus.is_focused(window));
+        window.right_click(ElementId::Path(Path::new("assets").into()), cx);
+    });
+    view.update(|window, cx| click_menu_item(window, "Open Folder", cx));
+    view.update(|_, cx| assert_eq!(shell.read(cx).browser.current, Path::new("assets")));
+}
+
+#[gpui_kit::test]
+fn empty_asset_list_menu_can_be_cancelled_and_refreshes_files(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 0);
+    fs::write(temp.path().join("demo/assets/new.txt"), "new").unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.right_click("asset-focus", cx));
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        let mut menu = window.within("popup-menu");
+        assert!(menu.find_by_label("Refresh").visible());
+        assert!(menu.try_find_by_label("Open as Text").is_none());
+        menu.press("escape", cx);
+    });
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        assert_visible_assets(&shell, cx, &[]);
+        window.right_click("asset-focus", cx);
+    });
+    view.update(|window, cx| click_menu_item(window, "Refresh", cx));
+    cx.run_until_parked();
+    view.update(|_, cx| assert_visible_assets(&shell, cx, &[Path::new("assets/new.txt")]));
 }
 
 #[gpui_kit::test]
