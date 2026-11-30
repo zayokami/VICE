@@ -1,27 +1,20 @@
-use crate::shell::Shell;
+use crate::shell::{Page, Shell};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Entity, MouseButton, Point, TestAppContext, WindowBounds,
-    WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Entity, MouseButton, MouseDownEvent, MouseUpEvent,
+    Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
     test::{TestEventExt, TestWindowExt},
 };
 use std::{fs, path::Path};
 use tempfile::tempdir;
-use vice_core::{MANIFEST, Project, SettingsStore};
+use vice_core::{Game, MANIFEST, Project, SettingsStore};
 
-fn open_assets(
-    cx: &mut TestAppContext,
-    directory: &Path,
-    count: usize,
-) -> (AnyWindowHandle, Entity<Shell>) {
-    let project = Project::create(&directory.join("demo")).unwrap();
-    let assets = project.root.join("assets");
-    fs::create_dir(&assets).unwrap();
-    for i in 0..count {
-        fs::write(assets.join(format!("shot-{i:02}.dat")), b"asset").unwrap();
-    }
-
-    cx.update(gpui_kit::init);
-    let (handle, shell) = cx.update(|cx| {
+fn open_shell(cx: &mut TestAppContext, directory: &Path) -> (AnyWindowHandle, Entity<Shell>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::editor::init(cx);
+        crate::bind_project_keys(cx);
+    });
+    cx.update(|cx| {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 Point::default(),
@@ -32,21 +25,163 @@ fn open_assets(
         gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| {
                 let shell = Shell::new(SettingsStore(directory.join("settings")), cx);
+                let owner = cx.weak_entity();
+                window.on_window_should_close(cx, move |window, cx| {
+                    owner
+                        .update(cx, |shell, cx| shell.confirm_window_close(window, cx))
+                        .unwrap_or(true)
+                });
                 window.focus(&shell.focus, cx);
                 shell
             })
         })
         .unwrap()
-    });
-    cx.update_window(handle, |_, window, cx| window.click("open", cx))
-        .unwrap();
+    })
+}
+
+fn open_assets(
+    cx: &mut TestAppContext,
+    directory: &Path,
+    count: usize,
+) -> (AnyWindowHandle, Entity<Shell>) {
+    let project = Project::create_for_game(&directory.join("demo"), Game::GtaVi).unwrap();
+    let assets = project.root.join("assets");
+    fs::create_dir(&assets).unwrap();
+    for i in 0..count {
+        fs::write(assets.join(format!("shot-{i:02}.dat")), b"asset").unwrap();
+    }
+
+    let (handle, shell) = open_shell(cx, directory);
+    cx.update_window(handle, |_, window, cx| {
+        window.click("game-gta-vi", cx);
+        window.click("open", cx);
+    })
+    .unwrap();
     assert!(cx.did_prompt_for_paths());
-    cx.simulate_path_prompt_response(|_| Some(vec![project.root.join(MANIFEST)]));
+    cx.simulate_path_prompt_response(|_| Some(vec![project.manifest_path.clone()]));
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| window.click("dir:assets", cx))
         .unwrap();
     cx.run_until_parked();
     (handle, shell)
+}
+
+#[gpui_kit::test]
+fn new_project_shortcut_on_home_requests_a_game_without_creating_files(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, _| {
+            shell.prefs.default_directory = Some(temp.path().to_owned());
+        });
+        window.press("ctrl-shift-n", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!cx.did_prompt_for_new_path());
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.page == Page::Home);
+        assert_eq!(shell.selected_game, None);
+        assert!(shell.project.is_none());
+        assert!(shell.notice.contains("Select a game"));
+    });
+    assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+}
+
+#[gpui_kit::test]
+fn created_project_persists_the_selected_game_and_restores_it_from_home(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("harbor");
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).page == Page::Home);
+        assert_eq!(shell.read(cx).selected_game, None);
+        assert!(window.find("game-generic").visible());
+        for _ in 0..32 {
+            if window.find("game-gta-vi").focused() == Some(true) {
+                break;
+            }
+            window.focus_next(cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(window.find("game-gta-vi").focused(), Some(true));
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_new_path());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).page == Page::Workspace);
+        assert_eq!(shell.read(cx).selected_game, Some(Game::GtaVi));
+        assert!(shell.read(cx).project.is_none());
+        assert!(window.try_find("game-gta-vi").is_none());
+        assert!(window.find("open").visible());
+        window.press("ctrl-shift-n", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| Some(root.clone()));
+    cx.run_until_parked();
+
+    let manifest = root.join(MANIFEST);
+    let saved = Project::open(&manifest).unwrap();
+    assert_eq!(saved.game, Game::GtaVi);
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        let active = shell.project.as_ref().unwrap();
+        assert!(shell.page == Page::Workspace);
+        assert_eq!(shell.selected_game, Some(saved.game));
+        assert_eq!(active.id, saved.id);
+        assert_eq!(active.manifest_path, manifest);
+        assert_eq!(shell.store.history().unwrap()[0].path, manifest);
+    });
+
+    // A recent project must restore its saved game even after selecting a different one.
+    cx.simulate_window_resize(handle, size(px(1100.), px(800.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Home", cx);
+        window.click("game-generic", cx);
+        assert_eq!(shell.read(cx).selected_game, Some(Game::Generic));
+        assert!(shell.read(cx).project.is_none());
+        window.click("Home", cx);
+        window.click(("recent", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.page == Page::Workspace);
+        assert_eq!(shell.selected_game, Some(Game::GtaVi));
+        assert_eq!(shell.project.as_ref().unwrap().id, saved.id);
+    });
+}
+
+#[gpui_kit::test]
+fn opening_a_manifest_restores_its_game_over_the_picker_selection(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let saved = Project::create_for_game(&temp.path().join("other"), Game::Generic).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("game-gta-vi", cx);
+        assert_eq!(shell.read(cx).selected_game, Some(Game::GtaVi));
+        window.click("open", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![saved.manifest_path.clone()]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.page == Page::Workspace);
+        assert_eq!(shell.selected_game, Some(Game::Generic));
+        let active = shell.project.as_ref().unwrap();
+        assert_eq!(active.id, saved.id);
+        assert_eq!(active.manifest_path, saved.manifest_path);
+    });
 }
 
 #[gpui_kit::test]
@@ -98,6 +233,11 @@ fn narrow_inspector_returns_to_the_selected_asset(cx: &mut TestAppContext) {
         assert_eq!(window.viewport_size(), minimum_size);
         assert!(window.try_find("dir:assets").is_none());
         assert!(window.try_find("copy-relative").is_none());
+        window.click("reveal-tree", cx);
+        assert!(window.find("dir:assets").visible());
+        assert!(window.try_find("refresh").is_none());
+        window.click("hide-tree", cx);
+        assert!(shell.read(cx).list_focus.is_focused(window));
         window.click("properties", cx);
         assert!(window.try_find("refresh").is_none());
         window.click("copy-relative", cx);
@@ -118,4 +258,352 @@ fn narrow_inspector_returns_to_the_selected_asset(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+}
+
+fn open_first_asset_with_enter(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    cx.update_window(handle, |_, window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn changing_theme_updates_controls_and_preserves_the_selected_file(cx: &mut TestAppContext) {
+    use crate::style::Ink;
+    use gpui_kit::component::ActiveTheme;
+    use gpui_kit::test::TestQueryExt;
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("down", cx);
+        let selected = shell.read(cx).browser.selected.clone().unwrap();
+        window.click("Settings", cx);
+        for (label, dark) in [("Light", false), ("Light", false), ("Dark", true)] {
+            let position = window.find_by_label(label).bounds().center();
+            window.pointer_down(position, MouseButton::Left, cx);
+            window.pointer_up(position, MouseButton::Left, cx);
+            let ink = Ink::new(dark, cx);
+            assert_eq!(cx.theme().mode.is_dark(), dark);
+            assert_eq!(cx.theme().button_primary, ink.focus);
+            assert_eq!(shell.read(cx).store.preferences().unwrap().dark, dark);
+        }
+        window.click("Workspace", cx);
+        assert_eq!(shell.read(cx).browser.selected.as_ref(), Some(&selected));
+        assert!(shell.read(cx).list_focus.is_focused(window));
+    })
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn caption_controls_fit_beside_navigation_at_minimum_width(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, _) = open_assets(cx, temp.path(), 1);
+    cx.simulate_window_resize(handle, size(px(660.), px(440.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let nav = window.find("Projects").bounds();
+        let drag = window.find("title-bar-drag").bounds();
+        let settings = window.find("Settings").bounds();
+        let close = window.find("close").bounds();
+        assert!(drag.size.width >= px(32.));
+        assert!(nav.right() <= drag.left());
+        assert!(drag.right() <= settings.left());
+        assert!(settings.right() <= close.left());
+        assert!(close.right() <= window.viewport_size().width);
+        assert!(close.contains(&point(close.center().x, nav.center().y)));
+    })
+    .unwrap();
+}
+
+fn editor_is_dirty(shell: &Entity<Shell>, cx: &App) -> bool {
+    shell
+        .read(cx)
+        .editor
+        .as_ref()
+        .expect("opening the asset should create an editor")
+        .read(cx)
+        .is_dirty(cx)
+}
+
+fn append_in_focused_editor(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.press("end", cx);
+        window.input(text, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn enter_opens_focused_text_and_ctrl_s_saves_it(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("demo/assets/shot-00.dat");
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    open_first_asset_with_enter(cx, handle);
+
+    cx.read(|cx| {
+        assert!(shell.read(cx).show_editor);
+        assert!(!editor_is_dirty(&shell, cx));
+    });
+    append_in_focused_editor(cx, handle, "x");
+    cx.update_window(handle, |_, window, cx| {
+        assert!(editor_is_dirty(&shell, cx));
+        assert_eq!(fs::read(&path).unwrap(), b"asset");
+        window.press("ctrl-s", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(path).unwrap(), b"assetx");
+    assert!(!cx.read(|cx| editor_is_dirty(&shell, cx)));
+}
+
+#[gpui_kit::test]
+fn ctrl_s_preserves_an_external_edit_and_the_local_draft(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("demo/assets/shot-00.dat");
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    open_first_asset_with_enter(cx, handle);
+    append_in_focused_editor(cx, handle, "x");
+    cx.update_window(handle, |_, window, cx| {
+        assert!(editor_is_dirty(&shell, cx));
+        fs::write(&path, b"other").unwrap();
+        window.press("ctrl-s", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(path).unwrap(), b"other");
+    cx.update_window(handle, |_, window, cx| {
+        assert!(editor_is_dirty(&shell, cx));
+        window.press("ctrl-a", cx);
+        window.press("ctrl-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("assetx")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn switching_games_from_home_keeps_a_dirty_document_in_its_original_project(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let asset = temp.path().join("demo/assets/shot-00.dat");
+    let original = cx.read(|cx| shell.read(cx).project.as_ref().unwrap().id);
+    open_first_asset_with_enter(cx, handle);
+    append_in_focused_editor(cx, handle, "x");
+    cx.update_window(handle, |_, window, cx| {
+        assert!(editor_is_dirty(&shell, cx));
+        window.click("Home", cx);
+        window.click("game-generic", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        let state = shell.read(cx);
+        assert!(state.page == Page::Workspace && state.show_editor);
+        assert_eq!(state.selected_game, Some(Game::GtaVi));
+        assert_eq!(state.project.as_ref().unwrap().id, original);
+        assert!(editor_is_dirty(&shell, cx));
+        assert_eq!(fs::read(&asset).unwrap(), b"asset");
+        window.click("editor-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(asset).unwrap(), b"assetx");
+    assert!(!cx.read(|cx| editor_is_dirty(&shell, cx)));
+}
+
+#[gpui_kit::test]
+fn dirty_document_blocks_project_switch_and_close_from_the_list(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let original = temp.path().join("demo");
+    let other = Project::create_for_game(&temp.path().join("other"), Game::Generic).unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    open_first_asset_with_enter(cx, handle);
+    append_in_focused_editor(cx, handle, "x");
+    cx.update_window(handle, |_, window, cx| {
+        window.click("switch-surface", cx);
+        assert!(!shell.read(cx).show_editor);
+        shell.update(cx, |shell, cx| {
+            shell.load(other.manifest_path.clone(), None, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(shell.read(cx).project.as_ref().unwrap().root, original);
+        assert!(shell.read(cx).show_editor);
+        assert!(editor_is_dirty(&shell, cx));
+
+        window.click("switch-surface", cx);
+        assert!(!shell.read(cx).show_editor);
+        window.click("close-project", cx);
+        assert_eq!(shell.read(cx).project.as_ref().unwrap().root, original);
+        assert!(shell.read(cx).show_editor);
+        assert!(shell.read(cx).notice.contains("Save"));
+        assert!(editor_is_dirty(&shell, cx));
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read(original.join("assets/shot-00.dat")).unwrap(),
+        b"asset"
+    );
+}
+
+#[gpui_kit::test]
+fn double_clicked_document_survives_home_and_list_navigation(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 2);
+    let mut view = VisualTestContext::from_window(handle, cx);
+    let position = view.update(|window, cx| {
+        window.render_frame(cx);
+        let shell = shell.read(cx);
+        let scroll = shell.list_scroll.0.borrow();
+        let bounds = scroll.base_handle.bounds();
+        let height =
+            scroll.last_item_size.unwrap().contents.height / shell.browser.rows().len() as f32;
+        let y = bounds.top() + scroll.base_handle.offset().y + height * 1.5;
+        let position = point(bounds.center().x, y);
+        assert!(bounds.contains(&position));
+        position
+    });
+    view.simulate_mouse_move(position, None, Default::default());
+    for click_count in 1..=2 {
+        view.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count,
+            first_mouse: false,
+        });
+        view.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count,
+        });
+    }
+    cx.run_until_parked();
+    assert!(cx.read(|cx| shell.read(cx).show_editor));
+    append_in_focused_editor(cx, handle, "x");
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Home", cx);
+        assert!(shell.read(cx).page == Page::Home);
+        window.click("Workspace", cx);
+        assert!(shell.read(cx).show_editor);
+        window.click("switch-surface", cx);
+        assert!(shell.read(cx).list_focus.is_focused(window));
+        window.press("up", cx);
+        assert_eq!(
+            shell.read(cx).browser.selected.as_deref(),
+            Some(Path::new("assets/shot-00.dat"))
+        );
+        window.click("switch-surface", cx);
+        assert!(editor_is_dirty(&shell, cx));
+    })
+    .unwrap();
+    append_in_focused_editor(cx, handle, "y");
+    cx.update_window(handle, |_, window, cx| window.press("ctrl-s", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let assets = temp.path().join("demo/assets");
+    assert_eq!(fs::read(assets.join("shot-01.dat")).unwrap(), b"assetxy");
+    assert_eq!(fs::read(assets.join("shot-00.dat")).unwrap(), b"asset");
+}
+
+fn assert_last_tab_closed(shell: &Entity<Shell>, cx: &App) {
+    let shell = shell.read(cx);
+    assert!(!shell.show_editor);
+    assert!(
+        shell
+            .editor
+            .as_ref()
+            .is_none_or(|editor| !editor.read(cx).has_tabs())
+    );
+}
+
+#[gpui_kit::test]
+fn cancelling_tab_close_keeps_the_draft_for_save_and_close(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("demo/assets/shot-00.dat");
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    open_first_asset_with_enter(cx, handle);
+    append_in_focused_editor(cx, handle, "x");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-w", cx);
+        window.click("editor-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| editor_is_dirty(&shell, cx)));
+    assert_eq!(fs::read(&path).unwrap(), b"asset");
+    append_in_focused_editor(cx, handle, "y");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-w", cx);
+        window.click("editor-save-close", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(path).unwrap(), b"assetxy");
+    cx.read(|cx| assert_last_tab_closed(&shell, cx));
+}
+
+#[gpui_kit::test]
+fn discarding_a_dirty_tab_closes_it_without_writing(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("demo/assets/shot-00.dat");
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    open_first_asset_with_enter(cx, handle);
+    append_in_focused_editor(cx, handle, "x");
+
+    cx.update_window(handle, |_, window, cx| {
+        assert!(editor_is_dirty(&shell, cx));
+        window.press("ctrl-w", cx);
+        window.click("editor-discard", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(path).unwrap(), b"asset");
+    cx.read(|cx| assert_last_tab_closed(&shell, cx));
+}
+
+#[gpui_kit::test]
+fn cancelling_window_close_restores_the_dirty_editor_from_home(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("demo/assets/shot-00.dat");
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    open_first_asset_with_enter(cx, handle);
+    append_in_focused_editor(cx, handle, "x");
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Home", cx);
+        assert!(shell.read(cx).page == Page::Home);
+    })
+    .unwrap();
+
+    let mut window = VisualTestContext::from_window(handle, cx);
+    assert!(!window.simulate_close());
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Return to Workspace");
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    cx.read(|cx| {
+        assert!(shell.read(cx).page == Page::Workspace);
+        assert!(shell.read(cx).show_editor);
+        assert!(editor_is_dirty(&shell, cx));
+    });
+    assert_eq!(fs::read(&path).unwrap(), b"asset");
+
+    append_in_focused_editor(cx, handle, "y");
+    window.update(|window, cx| window.press("ctrl-s", cx));
+    cx.run_until_parked();
+    assert_eq!(fs::read(path).unwrap(), b"assetxy");
 }

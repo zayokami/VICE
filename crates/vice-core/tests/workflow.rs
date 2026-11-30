@@ -1,19 +1,149 @@
-use std::{fs, path::Path};
+use std::{fs, io::ErrorKind, path::Path};
 use tempfile::tempdir;
-use vice_core::{EntryKind, MANIFEST, Preferences, Project, Recent, SettingsStore};
+use vice_core::{EntryKind, Game, MANIFEST, Preferences, Project, Recent, SettingsStore};
+
+const LEGACY: &str = "vice.project.json";
+const LEGACY_JSON: &[u8] = br#"{ "schemaVersion": 1, "projectId": "00112233-4455-6677-8899-aabbccddeeff", "name": "Old project" }
+"#;
 
 #[test]
-fn moved_project_reopens_without_rewriting_its_manifest() {
+fn moved_project_reopens_its_renamed_manifest_without_rewriting_it() {
     let home = tempdir().unwrap();
-    let original = home.path().join("灯光");
-    let project = Project::create(&original).unwrap();
-    let bytes = fs::read(original.join(MANIFEST)).unwrap();
+    let original = home.path().join("résumé");
+    let project = Project::create_for_game(&original, Game::GtaVi).unwrap();
+    assert_eq!(MANIFEST, "project.VICEPF");
+    assert_eq!(project.manifest_path, original.join(MANIFEST));
+    let bytes = fs::read(&project.manifest_path).unwrap();
+    let mut expected = b"VICEPF\x01\x01".to_vec();
+    expected.extend_from_slice(project.id.as_bytes());
+    expected.extend_from_slice(&[8, 0]); // UTF-8 byte length of "résumé".
+    expected.extend_from_slice("résumé".as_bytes());
+    assert_eq!(bytes, expected);
     let moved = home.path().join("moved");
     fs::rename(original, &moved).unwrap();
-    let reopened = Project::open(&moved.join(MANIFEST)).unwrap();
-    assert_eq!((project.id, project.name), (reopened.id, reopened.name));
+    let renamed = moved.join("my project.vIcEpF");
+    fs::rename(moved.join(MANIFEST), &renamed).unwrap();
+    let reopened = Project::open(&renamed).unwrap();
+    assert_eq!(reopened.id, project.id);
+    assert_eq!(reopened.name, project.name);
+    assert_eq!(reopened.game, Game::GtaVi);
     assert_eq!(reopened.root, moved);
-    assert_eq!(fs::read(moved.join(MANIFEST)).unwrap(), bytes);
+    assert_eq!(reopened.manifest_path, renamed);
+    let mut history = Vec::new();
+    Recent::record(&mut history, &project, true);
+    Recent::record(&mut history, &reopened, false);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].path, renamed);
+    assert_eq!(Project::open(&history[0].path).unwrap().game, Game::GtaVi);
+    assert_eq!(fs::read(renamed).unwrap(), bytes);
+}
+
+#[test]
+fn default_projects_use_generic_and_both_games_have_display_labels() {
+    assert_eq!(Game::Generic.label(), "Other Game");
+    assert_eq!(Game::GtaVi.label(), "Grand Theft Auto VI");
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("default")).unwrap();
+    assert_eq!(project.game, Game::Generic);
+    assert_eq!(
+        Project::open(&project.manifest_path).unwrap().game,
+        Game::Generic
+    );
+    assert!(!project.root.join(LEGACY).exists());
+}
+
+#[test]
+fn opens_and_records_the_exact_legacy_manifest_without_migration() {
+    let home = tempdir().unwrap();
+    let path = home.path().join(LEGACY);
+    fs::write(&path, LEGACY_JSON).unwrap();
+    let project = Project::open(&path).unwrap();
+    assert_eq!(
+        project.id.to_string(),
+        "00112233-4455-6677-8899-aabbccddeeff"
+    );
+    assert_eq!(project.name, "Old project");
+    assert_eq!(project.game, Game::Generic);
+    assert_eq!(project.root, home.path());
+    assert_eq!(project.manifest_path, path);
+    let mut history = Vec::new();
+    Recent::record(&mut history, &project, false);
+    let store = SettingsStore(home.path().join("prefs"));
+    store.save_history(&history).unwrap();
+    let recent = store.history().unwrap().remove(0);
+    assert_eq!(recent.path, path);
+    assert_eq!(Project::open(&recent.path).unwrap().id, project.id);
+    assert_eq!(fs::read(&path).unwrap(), LEGACY_JSON);
+    assert!(!home.path().join(MANIFEST).exists());
+    for other in ["Vice.Project.json", "other.json"] {
+        let other = home.path().join(other);
+        assert_eq!(
+            Project::open(&other).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    let disguised = home.path().join("other.vicepf");
+    fs::write(&disguised, LEGACY_JSON).unwrap();
+    assert_eq!(
+        Project::open(&disguised).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn rejects_corrupt_or_unsupported_binary_records_without_rewriting() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    let path = project.manifest_path;
+    let valid = fs::read(&path).unwrap();
+    let reject = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            Project::open(&path).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    };
+    for end in 0..valid.len() {
+        reject(&valid[..end]);
+    }
+    // Bad signature, future version, unknown game, mismatched length, invalid UTF-8.
+    for (byte, value) in [(0, b'?'), (6, 2), (7, 255), (25, 1), (26, 0xff)] {
+        let mut corrupt = valid.clone();
+        corrupt[byte] = value;
+        reject(&corrupt);
+    }
+    let mut blank = valid.clone();
+    blank[26..].fill(b' ');
+    reject(&blank);
+    let mut extra = valid;
+    extra.push(0);
+    reject(&extra);
+}
+
+#[test]
+fn bounds_reads_for_both_formats() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    let path = project.manifest_path;
+    let mut binary = fs::read(&path).unwrap();
+    let limit = 64 * 1024;
+    binary[24..26].copy_from_slice(&((limit - 26) as u16).to_le_bytes());
+    binary.resize(limit, b'x');
+    fs::write(&path, &binary).unwrap();
+    assert_eq!(Project::open(&path).unwrap().name.len(), limit - 26);
+    binary[24..26].copy_from_slice(&((limit + 1 - 26) as u16).to_le_bytes());
+    binary.push(b'x');
+    let mut json = LEGACY_JSON.to_vec();
+    json.resize(limit + 1, b' ');
+    for (path, content) in [(path, binary), (home.path().join(LEGACY), json)] {
+        fs::write(&path, &content).unwrap();
+        assert_eq!(
+            Project::open(&path).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(path).unwrap(), content);
+    }
 }
 
 #[test]
@@ -51,7 +181,7 @@ fn entries_report_file_sizes_and_filesystem_modification_times() {
     let assets = project.root.join("assets");
     fs::create_dir_all(assets.join("models")).unwrap();
     fs::write(assets.join("empty.bin"), []).unwrap();
-    let contents = "灯光\n";
+    let contents = "résumé\n";
     let file = assets.join("scene.txt");
     fs::write(&file, contents).unwrap();
     fs::File::options()
@@ -156,12 +286,12 @@ fn preferences_and_history_survive_a_fresh_session() {
 #[test]
 fn unsupported_manifests_and_corrupt_preferences_are_preserved() {
     let home = tempdir().unwrap();
-    let project = Project::create(&home.path().join("demo")).unwrap();
-    let path = project.root.join(MANIFEST);
-    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let path = home.path().join(LEGACY);
+    let mut json: serde_json::Value = serde_json::from_slice(LEGACY_JSON).unwrap();
     json["schemaVersion"] = 999.into();
     fs::write(&path, json.to_string()).unwrap();
     assert!(Project::open(&path).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), json.to_string());
     let store = SettingsStore(home.path().to_owned());
     fs::write(store.0.join("settings.json"), "broken").unwrap();
     assert!(store.preferences().is_err());

@@ -6,7 +6,7 @@ VICE works with ordinary folders. You can start a project without installing a g
 
 ## Run from source
 
-On Windows, install the Rust MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and CMake. From the repository root, run:
+On Windows, install the Rust MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and CMake. This workspace is tested with Rust 1.100.1 on `x86_64-pc-windows-msvc`. From the repository root, run:
 
 ```powershell
 cargo run --locked -p vice-app
@@ -14,10 +14,11 @@ cargo run --locked -p vice-app
 
 ## Browse your first project
 
-1. Press **Ctrl+Shift+N**, choose a parent directory, and enter a new folder name. VICE creates the folder and its `vice.project.json` manifest.
-2. Add your mod files using Windows File Explorer, then refresh the VICE workspace. Select a folder in the tree to list its contents. Double-click a directory in the list (or press **Enter**) to browse it; **Backspace** returns to its parent.
-3. Drag the Explorer divider to fit long filenames. In Settings, you can adjust row spacing, switch themes, or choose a default location for new projects.
-4. Next time, reopen the project from Home. If you moved it, press **Ctrl+O** and select the manifest in its new location.
+1. On Home, select **Grand Theft Auto VI** or **Other Game** to enter its workspace. Both choices work with local files and require no game installation.
+2. Press **Ctrl+Shift+N**, choose a parent directory, and enter a new folder name. VICE creates the folder and a binary `project.VICEPF` file containing the project ID, name, and game.
+3. Add your mod files using Windows File Explorer, then refresh the VICE workspace. Select a folder in the tree to list its contents. Double-click a directory in the list (or press **Enter**) to browse it; **Backspace** returns to its parent.
+4. Drag the Explorer divider to fit long filenames. Open Settings with the gear in the upper-right corner. Under Theme, choose Dark or Light. VICE applies the choice immediately and remembers it the next time you launch. Settings also controls row spacing and the default location for new projects.
+5. Reopen a recent project from Home, or press **Ctrl+O** and choose its `.VICEPF` file. VICE loads the game recorded in the file. Legacy `vice.project.json` files open in the **Other Game** workspace and keep their original format.
 
 The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`.
 
@@ -26,6 +27,14 @@ The manifest travels with the project. Preferences and recent projects stay on y
 Use **Up** and **Down** in the file list to compare entries without leaving the keyboard. The inspector shows the selected path, file size in bytes, and last modification time in UTC. Press **Ctrl+C** to copy the selected entry’s project-relative path. In a narrow window, open **Properties** to inspect a file and return to the same selection.
 
 See [DESIGN.md](DESIGN.md) for the workspace specification and [PRODUCT.md](PRODUCT.md) for the product scope.
+
+## Edit text
+
+Double-click a text file, select it and press **Enter**, or choose **Open as Text** in the inspector. Files open as tabs in the center pane. Use **Back to Assets** to browse for another file without closing your drafts. The editor opens local UTF-8 text and configuration files; it does not execute scripts.
+
+The editor accepts files up to 1 MiB and preserves their UTF-8 BOM (if present) and LF or CRLF line endings. Files with mixed line endings or binary control bytes stay out of the editor.
+
+Press **Ctrl+S** to save the active document or **Ctrl+W** to close its tab. If the file changed on disk, VICE keeps your edits in the tab rather than overwriting the other version. Copy any edits you want to keep before discarding the tab and reopening the file.
 
 ## Development
 

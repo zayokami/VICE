@@ -1,15 +1,39 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
-    fs, io,
+    ffi::OsStr,
+    fs,
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
 
-pub const MANIFEST: &str = "vice.project.json";
+pub const MANIFEST: &str = "project.VICEPF";
+const LEGACY_MANIFEST: &str = "vice.project.json";
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+// V1: "VICEPF", version (u8), game (u8), UUID (16 bytes), UTF-8 name length (u16 LE), name.
+const MAGIC: &[u8; 6] = b"VICEPF";
+const VERSION: u8 = 1;
+const HEADER_LEN: usize = 26;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Game {
+    GtaVi = 1,
+    Generic = 0,
+}
+
+impl Game {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GtaVi => "Grand Theft Auto VI",
+            Self::Generic => "Other Game",
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Manifest {
+struct LegacyManifest {
     schema_version: u32,
     project_id: Uuid,
     name: String,
@@ -20,6 +44,8 @@ pub struct Project {
     pub id: Uuid,
     pub name: String,
     pub root: PathBuf,
+    pub game: Game,
+    pub manifest_path: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,7 +65,7 @@ pub struct Entry {
     pub metadata_error: Option<String>,
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -51,30 +77,114 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
+fn invalid_manifest(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn read_manifest(path: &Path) -> io::Result<Vec<u8>> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = match options.open(path) {
+        // Some platforms reject a link during open, before we can inspect its handle.
+        Err(_) if fs::symlink_metadata(path).is_ok_and(|metadata| is_link(&metadata)) => {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select the manifest file directly. Links are not supported.",
+            ))
+        }
+        result => result,
+    }?;
+    let metadata = file.metadata()?;
+    if is_link(&metadata) || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The project manifest must be a regular file.",
+        ));
+    }
+    let too_large = || invalid_manifest("The project manifest exceeds the 64 KiB limit.");
+    if metadata.len() > MAX_MANIFEST_BYTES as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+fn decode_vicepf(bytes: &[u8]) -> io::Result<(Uuid, Game, String)> {
+    let (header, name) = bytes
+        .split_first_chunk::<HEADER_LEN>()
+        .ok_or_else(|| invalid_manifest("Incomplete VICEPF header."))?;
+    if !header.starts_with(MAGIC) {
+        return Err(invalid_manifest("Invalid VICEPF signature."));
+    }
+    if header[6] != VERSION {
+        return Err(invalid_manifest("Unsupported VICEPF version."));
+    }
+    let game = match header[7] {
+        0 => Game::Generic,
+        1 => Game::GtaVi,
+        _ => return Err(invalid_manifest("Unknown VICEPF game identifier.")),
+    };
+    let mut id = [0; 16];
+    id.copy_from_slice(&header[8..24]);
+    if name.len() != usize::from(u16::from_le_bytes([header[24], header[25]])) {
+        return Err(invalid_manifest("Incorrect VICEPF project name length."));
+    }
+    let name = std::str::from_utf8(name)
+        .map_err(|_| invalid_manifest("The project name is not valid UTF-8."))?;
+    Ok((Uuid::from_bytes(id), game, name.to_owned()))
+}
+
 impl Project {
     pub fn create(directory: &Path) -> io::Result<Self> {
+        Self::create_for_game(directory, Game::Generic)
+    }
+
+    pub fn create_for_game(directory: &Path, game: Game) -> io::Result<Self> {
         let name = directory
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| !name.trim().is_empty())
+            .filter(|name| !name.trim().is_empty() && name.len() <= MAX_MANIFEST_BYTES - HEADER_LEN)
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "请选择有效的项目目录名称")
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose a valid name for the project folder.",
+                )
             })?;
         fs::create_dir(directory)?;
-        let manifest = Manifest {
-            schema_version: 1,
-            project_id: Uuid::new_v4(),
-            name: name.into(),
-        };
+        let id = Uuid::new_v4();
+        let manifest_path = directory.join(MANIFEST);
         let result = (|| {
             let mut file = tempfile::NamedTempFile::new_in(directory)?;
-            serde_json::to_writer_pretty(&mut file, &manifest)?;
+            file.write_all(MAGIC)?;
+            file.write_all(&[VERSION, game as u8])?;
+            file.write_all(id.as_bytes())?;
+            file.write_all(&(name.len() as u16).to_le_bytes())?;
+            file.write_all(name.as_bytes())?;
             file.as_file().sync_all()?;
-            file.persist_noclobber(directory.join(MANIFEST))?;
+            file.persist_noclobber(&manifest_path)?;
             Ok(Self {
-                id: manifest.project_id,
-                name: manifest.name,
+                id,
+                name: name.to_owned(),
                 root: directory.to_owned(),
+                game,
+                manifest_path,
             })
         })();
         if result.is_err() {
@@ -84,24 +194,36 @@ impl Project {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        if path.file_name() != Some(MANIFEST.as_ref()) || is_link(&fs::symlink_metadata(path)?) {
+        let legacy = path.file_name() == Some(OsStr::new(LEGACY_MANIFEST));
+        if !legacy
+            && !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("VICEPF"))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "请选择项目中的 vice.project.json 文件，而不是链接",
+                "Select a .VICEPF file or a legacy vice.project.json file.",
             ));
         }
-        let manifest: Manifest =
-            serde_json::from_reader(io::BufReader::new(fs::File::open(path)?))?;
-        if manifest.schema_version != 1 || manifest.name.trim().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "清单版本不受支持或缺少项目名称",
-            ));
+        let bytes = read_manifest(path)?;
+        let (id, game, name) = if legacy {
+            let manifest: LegacyManifest = serde_json::from_slice(&bytes)?;
+            if manifest.schema_version != 1 {
+                return Err(invalid_manifest("Unsupported legacy manifest version."));
+            }
+            (manifest.project_id, Game::Generic, manifest.name)
+        } else {
+            decode_vicepf(&bytes)?
+        };
+        if name.trim().is_empty() {
+            return Err(invalid_manifest("The project name is missing."));
         }
         Ok(Self {
-            id: manifest.project_id,
-            name: manifest.name,
+            id,
+            name,
             root: path.parent().unwrap().to_owned(),
+            game,
+            manifest_path: path.to_owned(),
         })
     }
 
@@ -111,14 +233,14 @@ impl Project {
             let Component::Normal(name) = component else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "路径不在项目内",
+                    "The path must be inside the project.",
                 ));
             };
             directory.push(name);
             if is_link(&fs::symlink_metadata(&directory)?) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "不跟随目录链接",
+                    "Cannot follow directory links.",
                 ));
             }
         }

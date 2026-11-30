@@ -1,28 +1,50 @@
 use crate::{
     NewProject, OpenProject,
     shell::{Page, Shell},
+    style::{Ink, apply_theme, meta_font, ui_font},
 };
 use gpui_kit::{
     component::{
-        ActiveTheme, Theme, ThemeMode,
+        Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
+        radio::RadioGroup,
     },
     prelude::FluentBuilder as _,
     *,
 };
+use std::path::Path;
+use vice_core::Game;
 
-fn column() -> Div {
-    div().flex().flex_col().gap_2()
+const FOLDER: &str = "icons/folder.svg";
+const OPEN: &str = "icons/folder-open.svg";
+const NEXT: &str = "icons/chevron-right.svg";
+
+fn icon(path: &'static str, size: f32) -> Icon {
+    Icon::default().path(path).with_size(px(size))
 }
-fn row() -> Div {
-    div().flex().items_center().gap_2().flex_wrap()
-}
-fn heading(title: impl Into<SharedString>) -> Div {
+
+fn metadata(path: &Path, ink: Ink) -> Div {
     div()
-        .text_xl()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(title.into())
+        .font(meta_font())
+        .text_size(px(12.))
+        .line_height(px(19.))
+        .text_color(ink.quiet)
+        .child(path.display().to_string())
 }
+
+fn section_title(label: &str, size: f32) -> Div {
+    div()
+        .text_size(px(size))
+        .line_height(px((size * 1.25).round()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label.to_owned())
+}
+
+#[unsafe(export_name = "KMFDM better than the best")]
+fn divider(ink: Ink) -> Div {
+    div().flex_none().w(px(1.)).h(px(17.)).bg(ink.line)
+}
+
 pub(crate) fn action(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -36,32 +58,240 @@ pub(crate) fn action(
 }
 
 impl Shell {
-    pub(crate) fn project_actions(&self, cx: &Context<Self>) -> Div {
-        row()
-            .child(
-                action("new", "新建项目", cx, |shell, _, cx| {
-                    shell.pick(true, cx)
-                })
-                .primary()
-                .tooltip("在新目录中创建项目 · Ctrl+Shift+N"),
-            )
-            .child(
-                action("open", "打开项目", cx, |shell, _, cx| {
-                    shell.pick(false, cx)
-                })
-                .tooltip("选择 vice.project.json · Ctrl+O"),
-            )
+    fn navigate_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = if page == Page::Workspace && self.selected_game.is_none() {
+            Page::Home
+        } else {
+            page
+        };
+        self.navigation_epoch += 1;
+        self.focus_workspace(window, cx);
+        cx.notify();
     }
 
-    fn projects(&self, cx: &Context<Self>) -> Div {
+    fn focus_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Workspace {
+            return;
+        }
+        if self.project.is_none() {
+            window.focus(&self.focus, cx);
+            return;
+        }
+        self.compact_pane = crate::shell::CompactPane::Content;
+        if self.show_editor
+            && let Some(editor) = &self.editor
+        {
+            editor.update(cx, |editor, cx| editor.focus_active(window, cx));
+        } else {
+            window.focus(&self.list_focus, cx);
+        }
+    }
+
+    fn navigation(&self, width: f32, ink: Ink, cx: &Context<Self>) -> TitleBar {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .pr(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .mr(px(12.))
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(
+                        Icon::new(IconName::SquareTerminal)
+                            .with_size(px(20.))
+                            .text_color(ink.text),
+                    )
+                    .child("VICE"),
+            )
+            .child(divider(ink))
+            .child(div().w(px(12.)));
+        for (page, label) in [
+            (Page::Home, "Home"),
+            (Page::Workspace, "Workspace"),
+            (Page::Projects, "Projects"),
+        ] {
+            let selected = self.page == page;
+            let inset = px(if width < 760. { 10. } else { 13. });
+            let button = action(label, label, cx, move |shell, window, cx| {
+                shell.navigate_to(page, window, cx)
+            })
+            .ghost()
+            // Exclude the button from the Kit title bar's native caption hit test.
+            .occlude()
+            .rounded(px(0.))
+            .h_full()
+            .px(inset)
+            .text_color(if selected { ink.text } else { ink.quiet })
+            .when(selected, |b| b.font_weight(FontWeight::SEMIBOLD));
+            bar = bar.child(div().h_full().mr(px(3.)).relative().child(button).when(
+                selected,
+                |tab| {
+                    tab.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(inset)
+                            .right(inset)
+                            .h(px(2.))
+                            .bg(ink.focus),
+                    )
+                },
+            ));
+        }
+        let bar = bar
+            .child(
+                div()
+                    .id("title-bar-drag")
+                    .test_support()
+                    .flex_1()
+                    .min_w(px(32.))
+                    .h_full(),
+            )
+            .when(width >= 960., |bar| {
+                bar.children(self.project.as_ref().map(|project| {
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .max_w(px(280.))
+                        .items_center()
+                        .gap(px(7.))
+                        .mr(px(12.))
+                        .text_size(px(12.))
+                        .text_color(ink.quiet)
+                        .child(icon(FOLDER, 16.))
+                        .child(div().truncate().child(project.name.clone()))
+                }))
+            })
+            .when(
+                width < 760. && self.page == Page::Workspace && self.project.is_some(),
+                |bar| {
+                    bar.child(
+                        Button::new("close-narrow")
+                            .icon(Icon::new(IconName::FolderClosed).with_size(px(16.)))
+                            .accessibility_label("Close Project")
+                            .tooltip("Close Project")
+                            .tab_stop(true)
+                            .ghost()
+                            .occlude()
+                            .size(px(28.))
+                            .mr_2()
+                            .on_click(cx.listener(|shell, _, _, cx| shell.close(cx))),
+                    )
+                },
+            )
+            .child(divider(ink))
+            .child(
+                Button::new("Settings")
+                    .accessibility_label("Settings")
+                    .tooltip("Settings")
+                    .tab_stop(true)
+                    .ghost()
+                    .occlude()
+                    .icon(Icon::new(IconName::Settings).with_size(px(16.)))
+                    .size(px(28.))
+                    .ml(px(12.))
+                    .text_color(if self.page == Page::Settings {
+                        ink.text
+                    } else {
+                        ink.quiet
+                    })
+                    .toggled(self.page == Page::Settings)
+                    .on_click(cx.listener(|shell, _, window, cx| {
+                        shell.navigate_to(Page::Settings, window, cx)
+                    })),
+            );
+        TitleBar::new()
+            .h(px(44.))
+            .bg(ink.chrome)
+            .border_color(ink.line)
+            // Windows sends WM_CLOSE. The Kit's client-side close fallback needs the same guard.
+            .on_close_window(cx.listener(|shell, _, window, cx| {
+                if shell.confirm_window_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
+            .child(bar)
+    }
+
+    pub(crate) fn project_actions(&self, cx: &Context<Self>) -> Div {
+        let starting = self.page == Page::Workspace && self.project.is_none();
         let home = self.page == Page::Home;
-        let mut body = column()
-            .p_5()
-            .child(heading(if home { "首页" } else { "项目" }))
-            .child(self.project_actions(cx))
-            .child(div().mt_4().child("最近项目"));
+        let open = action("open", "Open Project", cx, |shell, _, cx| {
+            shell.pick(false, cx)
+        })
+        .icon(icon(OPEN, 16.))
+        .h(px(34.))
+        .px_3()
+        .tooltip("Open a project file · Ctrl+O")
+        .when(home, |b| b.ghost())
+        .when(starting, |b| {
+            b.child(div().ml_1().text_size(px(12.)).child("Ctrl+O"))
+        });
+        let new = action("new", "New Project", cx, |shell, _, cx| {
+            shell.pick(true, cx)
+        })
+        .icon(icon("icons/plus.svg", 16.))
+        .h(px(34.))
+        .px_3()
+        .tooltip("Create a project in a new folder · Ctrl+Shift+N")
+        .when(starting, |b| {
+            b.primary()
+                .child(div().ml_1().text_size(px(12.)).child("Ctrl+Shift+N"))
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .when_some(self.project.as_ref().filter(|_| home), |row, project| {
+                row.child(
+                    action("resume", "Resume Project", cx, |shell, window, cx| {
+                        shell.navigate_to(Page::Workspace, window, cx)
+                    })
+                    .h(px(34.))
+                    .px_3()
+                    .tooltip(format!("Resume {}", project.name))
+                    .child(icon(NEXT, 16.)),
+                )
+            })
+            .when(!home, |row| row.child(new))
+            .child(open)
+    }
+
+    fn recent_projects(&self, home: bool, ink: Ink, cx: &Context<Self>) -> Div {
+        let mut list = div().flex().flex_col().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .mb(px(10.))
+                .pr(px(if home { 46. } else { 100. }))
+                .child(section_title("Recent Projects", 16.))
+                .when(!self.history.is_empty(), |head| {
+                    head.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(ink.quiet)
+                            .child("Last action"),
+                    )
+                }),
+        );
         if self.history.is_empty() {
-            body = body.child("还没有项目记录。新建项目，或打开已有的 vice.project.json。");
+            return list.child(
+                div()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(ink.line)
+                    .text_color(ink.quiet)
+                    .child("No recent projects"),
+            );
         }
         for (index, recent) in self
             .history
@@ -69,208 +299,332 @@ impl Shell {
             .take(if home { 5 } else { 16 })
             .enumerate()
         {
-            let path = recent.path.clone();
-            body = body.child(
-                column()
+            let manifest = recent.path.clone();
+            let directory = recent.path.parent().unwrap_or(&recent.path);
+            let item = Button::new(("recent", index))
+                .ghost()
+                .rounded(px(0.))
+                .tab_stop(true)
+                .flex_1()
+                .min_w_0()
+                .h(px(63.))
+                .px(px(14.))
+                .accessibility_label(format!("Open {}", recent.name))
+                .tooltip(recent.path.display().to_string())
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(icon(FOLDER, 18.).text_color(ink.quiet))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .when(home, |column| column.text_left())
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(recent.name.clone()),
+                                )
+                                .child(metadata(directory, ink).truncate()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(ink.quiet)
+                                .child(if recent.created { "Created" } else { "Opened" }),
+                        )
+                        .child(icon(NEXT, 16.).text_color(ink.quiet)),
+                )
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    if shell
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.manifest_path == manifest)
+                    {
+                        shell.navigate_to(Page::Workspace, window, cx);
+                    } else {
+                        shell.load(manifest.clone(), None, cx);
+                    }
+                }));
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .bg(ink.panel)
                     .border_t_1()
-                    .border_color(cx.theme().border)
-                    .py_2()
-                    .child(
-                        row()
-                            .child(
-                                action(
-                                    ("recent", index),
-                                    recent.name.clone(),
-                                    cx,
-                                    move |shell, _, cx| shell.load(path.clone(), false, cx),
-                                )
-                                .ghost(),
-                            )
-                            .child(if recent.created {
-                                "上次操作：创建"
-                            } else {
-                                "上次操作：打开"
+                    .border_color(ink.line)
+                    .child(item)
+                    .when(!home, |row| {
+                        row.child(
+                            action(("forget", index), "Remove", cx, move |shell, _, cx| {
+                                shell.forget(index, cx)
                             })
-                            .children((!home).then(|| {
-                                action(
-                                    ("forget", index),
-                                    "移除记录",
-                                    cx,
-                                    move |shell, _, cx| {
-                                        shell.forget(index, cx);
-                                    },
-                                )
-                                .ghost()
-                                .tooltip("仅移除本机记录，不删除项目文件")
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(recent.path.display().to_string()),
-                    ),
+                            .compact()
+                            .ghost()
+                            .mr_2()
+                            .tooltip("Remove from recent projects. Project files stay on disk."),
+                        )
+                    }),
             );
         }
-        body
+        list.border_b_1().border_color(ink.line)
     }
 
-    fn settings(&self, cx: &Context<Self>) -> Div {
-        column()
-            .p_5()
-            .child(heading("设置"))
-            .child("外观与布局")
-            .child(
-                row()
-                    .child(action(
-                        "theme",
-                        if self.prefs.dark {
-                            "主题：深色"
-                        } else {
-                            "主题：浅色"
-                        },
-                        cx,
-                        |shell, window, cx| {
-                            shell.prefs.dark = !shell.prefs.dark;
-                            Theme::change(
-                                if shell.prefs.dark {
-                                    ThemeMode::Dark
-                                } else {
-                                    ThemeMode::Light
-                                },
-                                Some(window),
-                                cx,
-                            );
-                            shell.save_prefs(cx);
-                        },
-                    ))
-                    .child(action(
-                        "density",
-                        if self.prefs.compact {
-                            "文件行距：紧凑"
-                        } else {
-                            "文件行距：标准"
-                        },
-                        cx,
-                        |shell, _, cx| {
-                            shell.prefs.compact = !shell.prefs.compact;
-                            shell.save_prefs(cx);
-                        },
-                    )),
-            )
-            .child(div().mt_4().child("默认项目父目录"))
-            .child(
-                self.prefs
-                    .default_directory
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "用户主目录".into()),
-            )
-            .child(
-                row().child(action("folder", "选择目录…", cx, |shell, _, cx| {
-                    shell.pick_existing(true, cx)
-                })),
-            )
-            .child(div().mt_4().child("本机设置与最近记录"))
-            .child(self.store.0.display().to_string())
+    pub(crate) fn home(&self, width: f32, ink: Ink, cx: &Context<Self>) -> Div {
+        let left_inset = 36.;
+        let right_inset = 24.;
+        let choices = div().flex().flex_wrap().gap_2().children(
+            [
+                ("game-gta-vi", Game::GtaVi),
+                ("game-generic", Game::Generic),
+            ]
+            .into_iter()
+            .map(|(id, game)| {
+                Button::new(id)
+                    .accessibility_label(game.label())
+                    .tab_stop(true)
+                    .toggled(self.selected_game == Some(game))
+                    .w(px(206.))
+                    .h(px(42.))
+                    .px_3()
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(game.label()))
+                            .child(icon(NEXT, 15.).text_color(ink.quiet)),
+                    )
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.select_game(game, cx);
+                        shell.focus_workspace(window, cx);
+                    }))
+            }),
+        );
+        div()
+            .w_full()
+            .max_w(px(880. + left_inset + right_inset))
+            .flex()
+            .flex_col()
+            .text_left()
+            .pl(px(left_inset))
+            .pr(px(right_inset))
+            .pt(px((width * 0.07).clamp(30., 80.)))
+            .pb(px(36.))
+            .child(section_title("Select a game", 32.))
+            .child(choices.mt_4())
+            .child(div().mt_4().child(self.project_actions(cx)))
+            .when(!self.history.is_empty(), |body| {
+                body.child(div().mt(px(48.)).child(self.recent_projects(true, ink, cx)))
+            })
     }
+
+    fn projects(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let mut body = div().child(section_title("Projects", 24.));
+        if let Some(project) = &self.project {
+            body = body.child(
+                preference_row(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(project.name.clone())
+                        .child(metadata(&project.root, ink)),
+                    action(
+                        "project-workspace",
+                        "Open Workspace",
+                        cx,
+                        |shell, window, cx| shell.navigate_to(Page::Workspace, window, cx),
+                    ),
+                    ink,
+                )
+                .mt_6(),
+            );
+        }
+        body.child(div().mt_6().child(self.project_actions(cx)))
+            .child(div().mt_6().child(self.recent_projects(false, ink, cx)))
+    }
+
+    fn settings(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let theme = RadioGroup::horizontal("theme")
+            .flex_none()
+            .child("Dark")
+            .child("Light")
+            .selected_index(Some(usize::from(!self.prefs.dark)))
+            .on_change(cx.listener(|shell, index, window, cx| {
+                let dark = *index == 0;
+                if shell.prefs.dark != dark {
+                    shell.prefs.dark = dark;
+                    apply_theme(dark, window, cx);
+                    shell.save_prefs(cx);
+                }
+            }));
+        let density = action(
+            "density",
+            if self.prefs.compact {
+                "Compact · 24 px"
+            } else {
+                "Standard · 28 px"
+            },
+            cx,
+            |shell, _, cx| {
+                shell.prefs.compact = !shell.prefs.compact;
+                shell.save_prefs(cx);
+            },
+        );
+        let directory = self
+            .prefs
+            .default_directory
+            .as_ref()
+            .map(|p| metadata(p, ink))
+            .unwrap_or_else(|| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(ink.quiet)
+                    .child("Home folder")
+            });
+        div().child(section_title("Settings", 24.)).child(
+            div()
+                .mt_6()
+                .child(preference_row("Theme", theme, ink))
+                .child(preference_row("File row spacing", density, ink))
+                .child(preference_row(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child("Default project location")
+                        .child(directory),
+                    action("folder", "Choose folder…", cx, |shell, _, cx| {
+                        shell.pick_existing(true, cx)
+                    }),
+                    ink,
+                ))
+                .child(
+                    div()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(ink.line)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child("Local settings and project history")
+                        .child(metadata(&self.store.0, ink)),
+                ),
+        )
+    }
+
+    fn status_bar(&self, ink: Ink) -> Div {
+        let scope = if self.page == Page::Workspace
+            && let Some(project) = &self.project
+        {
+            let context = if self.show_editor {
+                "Text Editor".to_owned()
+            } else {
+                self.scope()
+            };
+            format!("{} · {context}", project.game.label())
+        } else {
+            "Local workspace".to_owned()
+        };
+        let feedback = if self.notice.is_empty() {
+            self.project
+                .as_ref()
+                .map(|project| project.name.as_str())
+                .unwrap_or("No project open")
+        } else {
+            &self.notice
+        };
+        div()
+            .flex_none()
+            .flex()
+            .min_h(px(25.))
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py(px(3.))
+            .border_t_1()
+            .border_color(ink.line)
+            .bg(ink.panel)
+            .text_size(px(11.))
+            .line_height(px(17.))
+            .text_color(ink.quiet)
+            .child(icon(OPEN, 13.))
+            .child(div().flex_none().child(scope))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("shell-feedback")
+                    .role(Role::Status)
+                    .min_w_0()
+                    .child(feedback.to_owned()),
+            )
+    }
+}
+
+fn preference_row(label: impl IntoElement, control: impl IntoElement, ink: Ink) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .py_3()
+        .border_t_1()
+        .border_color(ink.line)
+        .child(div().flex_1().min_w_0().child(label))
+        .child(control)
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut nav = row()
-            .flex_none()
-            .px_3()
-            .py_2()
-            .bg(cx.theme().secondary)
-            .child(div().mr_3().font_weight(FontWeight::BOLD).child("VICE"));
-        for (page, label) in [
-            (Page::Home, "首页"),
-            (Page::Workspace, "工作区"),
-            (Page::Projects, "项目"),
-            (Page::Settings, "设置"),
-        ] {
-            nav = nav.child(
-                action(label, label, cx, move |shell, window, cx| {
-                    shell.page = page;
-                    shell.navigation_epoch += 1;
-                    if page == Page::Workspace && shell.project.is_some() {
-                        shell.narrow_inspector = false;
-                        window.focus(&shell.list_focus, cx);
-                    }
-                    cx.notify();
-                })
-                .ghost()
-                .toggled(self.page == page),
-            );
-        }
-        if self.page == Page::Workspace
-            && self.project.is_some()
-            && window.viewport_size().width < px(760.)
-        {
-            nav = nav.child(
-                action("close-narrow", "关闭项目", cx, |shell, _, cx| {
-                    shell.close(cx)
-                })
-                .compact()
-                .ghost(),
-            );
-        }
+        let width = f32::from(window.viewport_size().width);
+        let ink = Ink::new(self.prefs.dark, cx);
+        let workspace = self.page == Page::Workspace && self.project.is_some();
         let content = match self.page {
             Page::Workspace => self.workspace(window, cx),
-            Page::Settings => self.settings(cx).into_any_element(),
-            _ => self.projects(cx).into_any_element(),
-        };
-        let status = self
-            .project
-            .as_ref()
-            .map(|project| project.name.as_str())
-            .unwrap_or("未打开项目");
-        let scope = if self.page == Page::Workspace && self.project.is_some() {
-            self.scope()
-        } else {
-            format!("本地工作区   /   {status}")
+            Page::Home => self.home(width, ink, cx).into_any_element(),
+            Page::Projects | Page::Settings => div()
+                .pt(px(42.))
+                .pb_6()
+                .px(px(((width - 720.) / 2.).max(32.)))
+                .child(if self.page == Page::Projects {
+                    self.projects(ink, cx)
+                } else {
+                    self.settings(ink, cx)
+                })
+                .into_any_element(),
         };
         div()
             .key_context("Vice")
             .track_focus(&self.focus)
             .on_action(cx.listener(|shell, _: &NewProject, _, cx| shell.pick(true, cx)))
             .on_action(cx.listener(|shell, _: &OpenProject, _, cx| shell.pick(false, cx)))
+            .size_full()
             .flex()
             .flex_col()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(nav)
+            .font(ui_font())
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .bg(ink.canvas)
+            .text_color(ink.text)
+            .child(self.navigation(width, ink, cx))
             .child(
                 div()
                     .id("content")
                     .flex_1()
                     .min_h_0()
-                    .when(
-                        self.page == Page::Workspace && self.project.is_some(),
-                        |container| container.overflow_hidden(),
-                    )
-                    .when(
-                        self.page != Page::Workspace || self.project.is_none(),
-                        |container| container.overflow_y_scroll(),
-                    )
+                    .when(workspace, |view| view.overflow_hidden())
+                    .when(!workspace, |view| view.overflow_y_scroll())
                     .child(content),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .px_3()
-                    .py_1()
-                    .text_sm()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .min_h(px(24.))
-                    .child(scope)
-                    .child(self.notice.clone()),
-            )
+            .child(self.status_bar(ink))
     }
 }

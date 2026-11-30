@@ -1,13 +1,15 @@
 use crate::{
     browser::{Directory, TreeRow, TreeRowKind},
-    shell::Shell,
+    shell::{CompactPane, Shell},
+    style::{Ink, meta_font, ui_font},
     views::action,
 };
 use chrono::{DateTime, Utc};
+use gpui_kit::assets::IconName;
 use gpui_kit::{
     component::{
-        ActiveTheme,
-        button::ButtonVariants,
+        Icon,
+        button::{Button, ButtonVariants},
         menu::{ContextMenuExt, PopupMenuItem},
         resizable::{h_resizable, resizable_panel},
     },
@@ -17,47 +19,8 @@ use gpui_kit::{
 use std::{path::Path, time::SystemTime};
 use vice_core::{Entry, EntryKind};
 
-const MONO: &str = "Cascadia Mono";
 const TREE_BREAK: f32 = 760.;
 const INSPECTOR_BREAK: f32 = 960.;
-
-#[derive(Clone, Copy)]
-struct Ink {
-    canvas: Hsla,
-    panel: Hsla,
-    text: Hsla,
-    quiet: Hsla,
-    line: Hsla,
-    selected: Hsla,
-    focus: Hsla,
-}
-
-impl Ink {
-    fn new(dark: bool, cx: &App) -> Self {
-        if dark {
-            Self {
-                canvas: rgb(0x17191d).into(),
-                panel: rgb(0x1c1f24).into(),
-                text: rgb(0xe7e9ed).into(),
-                quiet: rgb(0xa8afb9).into(),
-                line: rgb(0x343941).into(),
-                selected: rgb(0x29394c).into(),
-                focus: rgb(0x8db5e8).into(),
-            }
-        } else {
-            let theme = cx.theme();
-            Self {
-                canvas: theme.background,
-                panel: theme.secondary,
-                text: theme.foreground,
-                quiet: theme.muted_foreground,
-                line: theme.border,
-                selected: theme.accent,
-                focus: rgb(0x24578a).into(),
-            }
-        }
-    }
-}
 
 fn name(path: &Path) -> String {
     path.file_name()
@@ -66,16 +29,20 @@ fn name(path: &Path) -> String {
 }
 fn kind(entry: &Entry) -> String {
     match entry.kind {
-        EntryKind::Directory => "目录".into(),
-        EntryKind::Link => "链接".into(),
-        EntryKind::Unavailable => "未知".into(),
+        EntryKind::Directory => "Folder".into(),
+        EntryKind::Link => "Link".into(),
+        EntryKind::Unavailable => "Unknown".into(),
         EntryKind::File => entry
             .relative
             .extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_uppercase())
-            .unwrap_or_else(|| "文件".into()),
+            .unwrap_or_else(|| "File".into()),
     }
+}
+fn item_count(count: usize) -> String {
+    let unit = if count == 1 { "item" } else { "items" };
+    format!("{count} {unit}")
 }
 fn bytes(value: Option<u64>) -> String {
     match value {
@@ -95,13 +62,9 @@ fn bytes(value: Option<u64>) -> String {
         }
     }
 }
-fn modified(value: Option<SystemTime>) -> String {
+fn modified(value: Option<SystemTime>, format: &str) -> String {
     value
-        .map(|value| {
-            DateTime::<Utc>::from(value)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
+        .map(|value| DateTime::<Utc>::from(value).format(format).to_string())
         .unwrap_or_else(|| "—".into())
 }
 fn panel(ink: Ink) -> Div {
@@ -111,6 +74,7 @@ fn panel(ink: Ink) -> Div {
         .flex()
         .flex_col()
         .bg(ink.panel)
+        .font(ui_font())
         .text_size(px(13.))
         .line_height(px(20.))
         .text_color(ink.text)
@@ -121,36 +85,80 @@ fn bar(ink: Ink) -> Div {
         .items_center()
         .justify_between()
         .gap_1()
-        .h(px(38.))
+        .h(px(36.))
         .flex_none()
-        .px_2()
+        .px(px(12.))
+        .text_size(px(12.))
+        .text_color(ink.quiet)
         .border_b_1()
         .border_color(ink.line)
 }
 fn meta(value: String) -> Div {
-    static FALLBACKS: std::sync::LazyLock<FontFallbacks> = std::sync::LazyLock::new(|| {
-        FontFallbacks::from_fonts(vec!["Consolas".into(), "Microsoft YaHei UI".into()])
-    });
     div()
-        .font(Font {
-            fallbacks: Some(FALLBACKS.clone()),
-            ..font(MONO)
-        })
+        .font(meta_font())
         .text_size(px(12.))
         .line_height(px(18.))
         .child(value)
+}
+
+fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
+    Icon::new(name).size(px(size)).text_color(color)
+}
+
+fn utility(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    label: impl Into<SharedString>,
+    cx: &Context<Shell>,
+    run: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .icon(glyph)
+        .accessibility_label(label.clone())
+        .tooltip(label)
+        .ghost()
+        .compact()
+        .size(px(26.))
+        .tab_stop(true)
+        .on_click(cx.listener(move |shell, _, window, cx| run(shell, window, cx)))
+}
+
+fn entry_icon(kind: EntryKind) -> IconName {
+    match kind {
+        EntryKind::Directory => IconName::Folder,
+        EntryKind::File => IconName::File,
+        EntryKind::Link => IconName::ExternalLink,
+        EntryKind::Unavailable => IconName::TriangleAlert,
+    }
+}
+
+// UniformList lays out each item as a root. Resolve its width against the list
+// viewport so the flexible name cell gets the same space as the header's.
+fn table_row(name: Div, kind: Div, size: Div, time: Option<Div>) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .px(px(14.))
+        .child(name.flex_1().min_w_0().overflow_hidden())
+        .child(kind.w(px(51.)).flex_none().truncate())
+        .child(size.w(px(76.)).flex_none().text_right().whitespace_nowrap())
+        .children(time.map(|cell| cell.w(px(106.)).pl(px(10.)).flex_none().whitespace_nowrap()))
 }
 
 impl Shell {
     pub fn scope(&self) -> String {
         match self.browser.folders.get(&self.browser.current) {
             Some(Directory::Ready(rows)) => format!(
-                "当前目录 · {} 项，已选 {} 项",
-                rows.len(),
+                "Current folder · {}, {} selected",
+                item_count(rows.len()),
                 usize::from(self.browser.selected.is_some())
             ),
-            Some(Directory::Failed(_)) => "当前目录 · 读取失败".into(),
-            _ => "当前目录 · 读取中…".into(),
+            Some(Directory::Failed(_)) => "Couldn’t read folder".into(),
+            _ => "Loading folder…".into(),
         }
     }
 
@@ -162,22 +170,24 @@ impl Shell {
         cx.notify();
     }
 
-    fn directory_row(&self, item: &TreeRow, cx: &Context<Self>) -> Div {
+    fn directory_row(&self, item: &TreeRow, ink: Ink, cx: &Context<Self>) -> Div {
         let path = item.path.as_path();
         let row = div()
+            .w_full()
+            .rounded(px(3.))
             .flex()
             .items_center()
             .h(px(if self.prefs.compact { 24. } else { 28. }))
             .pl(px(4. + item.depth.min(10) as f32 * 12.))
             .overflow_hidden();
         match item.kind {
-            TreeRowKind::Loading => return row.child("正在读取目录…"),
+            TreeRowKind::Loading => return row.child("Loading folder…"),
             TreeRowKind::Retry => {
                 let retry = path.to_owned();
                 return row.child(
                     action(
                         SharedString::from(format!("retry-dir:{}", path.display())),
-                        "读取失败 · 重试",
+                        "Read failed · Retry",
                         cx,
                         move |shell, _, cx| {
                             shell.browser.folders.remove(&retry);
@@ -199,38 +209,80 @@ impl Shell {
         let target = path.to_owned();
         let folder = target.clone();
         let key = SharedString::from(format!("dir:{}", path.display()));
-        let toggle = action(
+        let current = self.browser.current == path;
+        let toggle = utility(
             SharedString::from(format!("fold:{}", path.display())),
-            if expanded { "▾" } else { "▸" },
+            if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            },
+            if expanded {
+                format!("Collapse {label}")
+            } else {
+                format!("Expand {label}")
+            },
             cx,
             move |shell, _, cx| {
                 let expanded = !shell.browser.expanded.contains(&target);
                 shell.set_tree_expanded(&target, expanded, cx);
             },
         )
-        .compact()
-        .ghost()
-        .aria_expanded(expanded)
-        .accessibility_label(format!("展开或折叠 {label}"));
+        .w(px(18.))
+        .h(px(22.))
+        .aria_expanded(expanded);
         let keyboard_folder = folder.clone();
-        row.on_key_down(cx.listener(move |shell, event: &KeyDownEvent, _, cx| {
-            let expanded = match event.keystroke.key.as_str() {
-                "right" => true,
-                "left" => false,
-                _ => return,
-            };
-            shell.set_tree_expanded(&keyboard_folder, expanded, cx);
-            cx.stop_propagation();
-        }))
-        .child(toggle)
-        .child(
-            action(key, label, cx, move |shell, window, cx| {
-                shell.navigate(folder.clone(), window, cx)
-            })
-            .compact()
-            .ghost()
-            .toggled(self.browser.current == path),
-        )
+        row.when(current, |row| row.bg(ink.raised))
+            .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, _, cx| {
+                let expanded = match event.keystroke.key.as_str() {
+                    "right" => true,
+                    "left" => false,
+                    _ => return,
+                };
+                shell.set_tree_expanded(&keyboard_folder, expanded, cx);
+                cx.stop_propagation();
+            }))
+            .child(toggle)
+            .child(
+                Button::new(key)
+                    .tab_stop(true)
+                    .ghost()
+                    .compact()
+                    .accessibility_label(label.clone())
+                    .toggled(current)
+                    .h_full()
+                    .min_w_0()
+                    .flex_1()
+                    .px(px(3.))
+                    .when(current, |btn| btn.bg(ink.raised))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(icon(
+                                if current || expanded {
+                                    IconName::FolderOpen
+                                } else {
+                                    IconName::Folder
+                                },
+                                16.,
+                                if current { ink.focus } else { ink.quiet },
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(current || root, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .child(label),
+                            ),
+                    )
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.navigate(folder.clone(), window, cx)
+                    })),
+            )
     }
 
     fn asset_row(&self, index: usize, show_time: bool, ink: Ink, cx: &Context<Self>) -> AnyElement {
@@ -239,144 +291,212 @@ impl Shell {
         let copy = path.display().to_string();
         let kind_label = kind(entry);
         let directory = entry.kind == EntryKind::Directory;
+        let file = entry.kind == EntryKind::File;
         let selected = self.browser.selected.as_ref() == Some(&path);
-        div()
-            .id(("asset", index))
-            .role(Role::ListBoxOption)
-            .aria_selected(selected)
-            .aria_label(format!("{}，{}", path.display(), kind_label))
-            .h(px(if self.prefs.compact { 24. } else { 28. }))
+        let filename = div()
             .flex()
             .items_center()
-            .px_2()
-            .gap_2()
-            .cursor_pointer()
-            .when(selected, |row| {
-                row.bg(ink.selected).font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(!selected, |row| row.hover(move |row| row.bg(ink.panel)))
+            .gap(px(8.))
+            .child(icon(
+                entry_icon(entry.kind),
+                15.,
+                if selected { ink.focus } else { ink.quiet },
+            ))
             .child(
                 div()
                     .min_w_0()
-                    .flex_1()
                     .truncate()
                     .text_ellipsis_middle()
+                    .text_color(ink.text)
+                    .when(selected, |cell| cell.font_weight(FontWeight::SEMIBOLD))
                     .child(name(&path)),
-            )
-            .child(meta(kind_label).w(px(54.)).truncate().text_color(ink.quiet))
-            .child(
-                meta(bytes(entry.bytes))
-                    .w(px(76.))
-                    .text_right()
-                    .text_color(ink.quiet),
-            )
-            .when(show_time, |row| {
-                row.child(
-                    meta(modified(entry.modified))
-                        .w(px(132.))
-                        .text_right()
-                        .text_color(ink.quiet),
-                )
-            })
-            .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
-                if directory && event.click_count() == 2 {
-                    shell.navigate(path.clone(), window, cx);
+            );
+        table_row(
+            filename,
+            meta(kind_label.clone()).debug_selector(|| format!("asset-kind-{index}")),
+            meta(bytes(entry.bytes)),
+            show_time.then(|| meta(modified(entry.modified, "%m-%d %H:%M"))),
+        )
+        .id(("asset", index))
+        .role(Role::ListBoxOption)
+        .aria_selected(selected)
+        .aria_label(format!("{}, {}", path.display(), kind_label))
+        .h(px(if self.prefs.compact { 24. } else { 28. }))
+        .text_color(ink.quiet)
+        .cursor_pointer()
+        .when(selected, |row| row.bg(ink.selected))
+        .when(!selected, |row| row.hover(move |row| row.bg(ink.raised)))
+        .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
+            if directory && event.click_count() == 2 {
+                shell.navigate(path.clone(), window, cx);
+            } else {
+                shell.browser.select(index, path.clone());
+                if file && event.click_count() == 2 {
+                    shell.open_selected_text(window, cx);
                 } else {
-                    shell.browser.select(index, path.clone());
                     window.focus(&shell.list_focus, cx);
-                    cx.notify();
                 }
-            }))
-            .context_menu(move |menu, _, _| {
-                let copy = copy.clone();
-                menu.item(
-                    PopupMenuItem::new("复制相对路径").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                    }),
-                )
-            })
-            .into_any_element()
+                cx.notify();
+            }
+        }))
+        .context_menu(move |menu, _, _| {
+            let copy = copy.clone();
+            menu.item(
+                PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                }),
+            )
+        })
+        .into_any_element()
     }
 
-    fn assets(&self, ink: Ink, wide: bool, show_time: bool, cx: &Context<Self>) -> Div {
+    fn assets(
+        &self,
+        ink: Ink,
+        wide: bool,
+        show_tree_button: bool,
+        show_time: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let path = &self.browser.current;
         let project = &self.project.as_ref().unwrap().name;
-        let location = if path.as_os_str().is_empty() {
+        let mut crumbs = div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .overflow_hidden();
+        for crumb in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let root = crumb.as_os_str().is_empty();
+            let label = if root { project.clone() } else { name(crumb) };
+            if !root {
+                crumbs = crumbs.child(icon(IconName::ChevronRight, 12., ink.quiet));
+            }
+            crumbs = if crumb == path {
+                crumbs.child(div().min_w_0().truncate().text_color(ink.text).child(label))
+            } else {
+                let target = crumb.to_owned();
+                crumbs.child(
+                    action(
+                        SharedString::from(format!("crumb:{}", crumb.display())),
+                        label,
+                        cx,
+                        move |shell, window, cx| shell.navigate(target.clone(), window, cx),
+                    )
+                    .compact()
+                    .ghost()
+                    .min_w_0()
+                    .px(px(3.)),
+                )
+            };
+        }
+        let title = if path.as_os_str().is_empty() {
             project.clone()
         } else {
-            format!("{project}  /  {}", path.display())
+            name(path)
         };
-        let parent = path.parent().map(Path::to_owned);
-        let body = panel(ink).bg(ink.canvas).child(
-            bar(ink)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .children(parent.map(|parent| {
-                            action("parent", "上级", cx, move |shell, window, cx| {
-                                shell.navigate(parent.clone(), window, cx)
+        let body = panel(ink)
+            .bg(ink.canvas)
+            .child(
+                bar(ink)
+                    .when(show_tree_button, |bar| {
+                        bar.child(
+                            action("reveal-tree", "Folders", cx, |shell, window, cx| {
+                                shell.compact_pane = CompactPane::Tree;
+                                window.focus(&shell.inspector_focus, cx);
+                                cx.notify();
                             })
                             .ghost()
                             .compact()
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_ellipsis_start()
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .child(location),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .gap_1()
-                        .child(
-                            action("refresh", "刷新", cx, |shell, _, cx| shell.refresh(cx))
-                                .compact()
-                                .ghost(),
+                            .icon(IconName::PanelLeftOpen),
                         )
-                        .when(!wide || self.hide_inspector, |bar| {
-                            bar.child(
-                                action("properties", "属性", cx, move |shell, window, cx| {
-                                    if wide {
-                                        shell.hide_inspector = false;
-                                    } else {
-                                        shell.narrow_inspector = true;
-                                    }
-                                    window.focus(&shell.inspector_focus, cx);
-                                    cx.notify();
-                                })
-                                .compact(),
-                            )
-                        }),
-                ),
-        );
+                    })
+                    .children(path.parent().map(|parent| {
+                        let target = parent.to_owned();
+                        utility(
+                            "parent",
+                            IconName::ArrowUp,
+                            "Up One Level (Backspace)",
+                            cx,
+                            move |shell, window, cx| shell.navigate(target.clone(), window, cx),
+                        )
+                    }))
+                    .child(crumbs)
+                    .child(utility(
+                        "refresh",
+                        IconName::RefreshCw,
+                        "Refresh",
+                        cx,
+                        |shell, _, cx| shell.refresh(cx),
+                    ))
+                    .when(!wide || self.hide_inspector, |bar| {
+                        bar.child(utility(
+                            "properties",
+                            IconName::PanelRightOpen,
+                            "Properties",
+                            cx,
+                            move |shell, window, cx| {
+                                if wide {
+                                    shell.hide_inspector = false;
+                                } else {
+                                    shell.compact_pane = CompactPane::Inspector;
+                                }
+                                window.focus(&shell.inspector_focus, cx);
+                                cx.notify();
+                            },
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .flex_none()
+                    .px(px(17.))
+                    .pt(px(18.))
+                    .pb(px(14.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(23.))
+                            .line_height(px(28.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .when_some(
+                        self.browser.folders.get(path),
+                        |row, directory| match directory {
+                            Directory::Ready(entries) => row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(ink.quiet)
+                                    .child(item_count(entries.len())),
+                            ),
+                            _ => row,
+                        },
+                    ),
+            );
+        let header = table_row(
+            div().child("Name"),
+            div().child("Type").debug_selector(|| "header-kind".into()),
+            div().child("Size"),
+            show_time.then(|| div().child("Modified (UTC)")),
+        )
+        .h(px(34.))
+        .py(px(8.))
+        .flex_none()
+        .border_y_1()
+        .border_color(ink.line)
+        .bg(ink.panel)
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(ink.quiet);
         let contents = match self.browser.folders.get(path) {
             Some(Directory::Ready(entries)) if !entries.is_empty() => {
-                let header = div()
-                    .h(px(26.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(ink.line)
-                    .text_size(px(12.))
-                    .text_color(ink.quiet)
-                    .child(div().flex_1().child("名称"))
-                    .child(div().w(px(54.)).child("类型"))
-                    .child(div().w(px(76.)).text_right().child("大小"))
-                    .when(show_time, |row| {
-                        row.child(div().w(px(132.)).text_right().child("修改时间 · UTC"))
-                    });
                 let list = uniform_list(
                     "assets",
                     entries.len(),
@@ -387,7 +507,9 @@ impl Shell {
                     }),
                 )
                 .track_scroll(&self.list_scroll)
-                .size_full();
+                .w_full()
+                .flex_1()
+                .min_h_0();
                 div()
                     .flex()
                     .flex_col()
@@ -395,20 +517,25 @@ impl Shell {
                     .child(header)
                     .child(list)
             }
-            Some(Directory::Ready(_)) => div().p_4().child("此目录为空"),
+            Some(Directory::Ready(_)) => div().child(header).child(
+                div()
+                    .p_4()
+                    .text_color(ink.quiet)
+                    .child("This folder is empty."),
+            ),
             Some(Directory::Failed(error)) => div()
                 .p_4()
-                .child(format!("无法读取目录：{error}"))
-                .child(action("retry", "重试", cx, |shell, _, cx| {
+                .child(format!("Couldn’t read folder: {error}"))
+                .child(action("retry", "Retry", cx, |shell, _, cx| {
                     shell.refresh(cx)
                 })),
-            _ => div().p_4().child("正在读取目录…"),
+            _ => div().p_4().child("Loading folder…"),
         };
         body.child(
             div()
                 .id("asset-focus")
                 .role(Role::ListBox)
-                .aria_label("资产清单")
+                .aria_label("Assets")
                 .track_focus(&self.list_focus)
                 .tab_stop(true)
                 .flex_1()
@@ -426,10 +553,12 @@ impl Shell {
                             }
                         }
                         "enter" => {
-                            if let Some(entry) = shell.browser.selection()
-                                && entry.kind == EntryKind::Directory
-                            {
-                                shell.navigate(entry.relative.clone(), window, cx);
+                            if let Some(entry) = shell.browser.selection() {
+                                if entry.kind == EntryKind::Directory {
+                                    shell.navigate(entry.relative.clone(), window, cx);
+                                } else if entry.kind == EntryKind::File {
+                                    shell.open_selected_text(window, cx);
+                                }
                             }
                         }
                         "backspace" => {
@@ -470,34 +599,74 @@ impl Shell {
             path.display().to_string()
         };
         let copy = relative.clone();
+        let entry_kind = entry.map(|e| e.kind).unwrap_or(EntryKind::Directory);
+        let kind_label = match entry {
+            Some(e) if e.kind == EntryKind::File && e.relative.extension().is_some() => {
+                format!("{} file", kind(e))
+            }
+            Some(e) => kind(e),
+            None => "Folder".into(),
+        };
         let field = |label: &'static str, value: String| {
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(ink.quiet)
+                        .child(label),
+                )
+                .child(meta(value).min_w_0().text_right())
+        };
+        let section = || {
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .child(div().text_size(px(12.)).text_color(ink.quiet).child(label))
-                .child(meta(value))
+                .flex_none()
+                .border_t_1()
+                .border_color(ink.line)
+                .pt(px(14.))
         };
         panel(ink)
             .child(
-                bar(ink).child("属性").child(
-                    action(
-                        "hide-inspector",
-                        if wide { "收起" } else { "返回清单" },
+                bar(ink)
+                    .child(icon(IconName::Settings2, 15., ink.quiet))
+                    .child(div().flex_1().child("Properties"))
+                    .child(utility(
+                        "copy-relative",
+                        IconName::Copy,
+                        "Copy Relative Path",
                         cx,
-                        move |shell, window, cx| {
-                            if wide {
-                                shell.hide_inspector = true;
-                            }
-                            shell.narrow_inspector = false;
-                            window.focus(&shell.list_focus, cx);
-                            cx.notify();
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                         },
-                    )
-                    .track_focus(&self.inspector_focus)
-                    .compact()
-                    .ghost(),
-                ),
+                    ))
+                    .child(
+                        utility(
+                            "hide-inspector",
+                            IconName::PanelRightClose,
+                            if wide {
+                                "Hide Properties"
+                            } else {
+                                "Back to Assets"
+                            },
+                            cx,
+                            move |shell, window, cx| {
+                                if wide {
+                                    shell.hide_inspector = true;
+                                }
+                                shell.compact_pane = CompactPane::Content;
+                                window.focus(&shell.list_focus, cx);
+                                cx.notify();
+                            },
+                        )
+                        .track_focus(&self.inspector_focus),
+                    ),
             )
             .child(
                 div()
@@ -507,68 +676,199 @@ impl Shell {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .p_3()
-                    .gap_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(field(
-                        "类型",
-                        entry.map(kind).unwrap_or_else(|| "目录".into()),
-                    ))
-                    .child(field("项目相对路径", relative))
+                    .px(px(16.))
+                    .py(px(20.))
+                    .gap(px(19.))
                     .child(
-                        div().child(
-                            action(
-                                "copy-relative",
-                                "复制相对路径",
-                                cx,
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                                },
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .w(px(34.))
+                                    .h(px(36.))
+                                    .flex_none()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(ink.line)
+                                    .bg(ink.raised)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(entry_icon(entry_kind), 19., ink.text)),
                             )
-                            .compact(),
-                        ),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(ink.quiet)
+                                            .child(kind_label),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        section()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(ink.quiet)
+                                    .child("Project-relative path"),
+                            )
+                            .child(
+                                meta(relative)
+                                    .debug_selector(|| "inspector-relative".into())
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal(),
+                            ),
                     )
                     .when_some(entry, |body, entry| {
-                        body.when(entry.kind == EntryKind::File, |body| {
-                            body.child(field(
-                                "大小",
-                                entry
-                                    .bytes
-                                    .map(|bytes| format!("{bytes} B"))
-                                    .unwrap_or_else(|| "—".into()),
-                            ))
-                        })
-                        .child(field("修改时间 · UTC", modified(entry.modified)))
-                        .children(
-                            entry
-                                .metadata_error
-                                .as_ref()
-                                .map(|err| div().child(format!("属性读取失败：{err}"))),
+                        body.child(
+                            section()
+                                .gap(px(10.))
+                                .when(entry.kind == EntryKind::File, |rows| {
+                                    rows.when_some(entry.relative.extension(), |rows, ext| {
+                                        rows.child(field(
+                                            "Extension",
+                                            format!(".{}", ext.to_string_lossy()),
+                                        ))
+                                    })
+                                    .child(field("Size", bytes(entry.bytes)))
+                                    .child(field(
+                                        "Bytes",
+                                        entry
+                                            .bytes
+                                            .map(|n| format!("{n} B"))
+                                            .unwrap_or_else(|| "—".into()),
+                                    ))
+                                })
+                                .child(field(
+                                    "Modified",
+                                    modified(entry.modified, "%Y-%m-%d %H:%M UTC"),
+                                ))
+                                .children(entry.metadata_error.as_ref().map(|err| {
+                                    div().child(format!("Couldn’t read properties: {err}"))
+                                })),
                         )
+                        .when(entry.kind == EntryKind::File, |body| {
+                            body.child(
+                                div().child(
+                                    action("open-text", "Open as Text", cx, |shell, window, cx| {
+                                        shell.open_selected_text(window, cx)
+                                    })
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::FileText)
+                                    .text_color(ink.focus),
+                                ),
+                            )
+                        })
                     }),
             )
     }
 
+    fn tree_panel(&self, ink: Ink, narrow: bool, cx: &Context<Self>) -> Div {
+        let rows = self.browser.tree_rows();
+        panel(ink)
+            .child(
+                bar(ink)
+                    .child(icon(IconName::PanelLeft, 15., ink.quiet))
+                    .child(div().flex_1().child("Project Folders"))
+                    .when(narrow, |head| {
+                        head.child(
+                            action("hide-tree", "Back to Assets", cx, |shell, window, cx| {
+                                shell.compact_pane = CompactPane::Content;
+                                window.focus(&shell.list_focus, cx);
+                                cx.notify();
+                            })
+                            .ghost()
+                            .compact()
+                            .track_focus(&self.inspector_focus),
+                        )
+                    })
+                    .child(utility(
+                        "close-project",
+                        IconName::Close,
+                        "Close Project",
+                        cx,
+                        |shell, _, cx| shell.close(cx),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(6.))
+                    .py(px(10.))
+                    .child(
+                        uniform_list(
+                            "folder-tree",
+                            rows.len(),
+                            cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .map(|index| shell.directory_row(&rows[index], ink, cx))
+                                    .collect()
+                            }),
+                        )
+                        .flex_1()
+                        .w_full()
+                        .min_h_0(),
+                    ),
+            )
+    }
+
     pub fn workspace(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
-        if self.project.is_none() {
-            return div()
-                .p_5()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child("工作区")
-                .child("打开或创建项目以浏览本地资源。")
-                .child(self.project_actions(cx))
-                .into_any_element();
-        }
         let width = f32::from(window.viewport_size().width);
         let ink = Ink::new(self.prefs.dark, cx);
+        let Some(game) = self.selected_game else {
+            return self.home(width, ink, cx).into_any_element();
+        };
+        if self.project.is_none() {
+            return div()
+                .flex()
+                .flex_col()
+                .px(px(36.))
+                .pt(px((width * 0.07).clamp(30., 80.)))
+                .pb(px(36.))
+                .child(
+                    div()
+                        .text_size(px(32.))
+                        .line_height(px(40.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(game.label()),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .text_color(ink.quiet)
+                        .child("Create a project for this game or open an existing project."),
+                )
+                .child(div().mt_6().child(self.project_actions(cx)))
+                .into_any_element();
+        }
         let wide = width >= INSPECTOR_BREAK;
-        if !wide && self.narrow_inspector {
+        if !wide && self.compact_pane == CompactPane::Inspector {
             return self.inspector(ink, false, cx).into_any_element();
         }
         let tree = width >= TREE_BREAK;
-        let inspect = wide && !self.hide_inspector;
+        if !tree && self.compact_pane == CompactPane::Tree {
+            return self.tree_panel(ink, true, cx).into_any_element();
+        }
+        let inspect = wide && !self.hide_inspector && !self.show_editor;
         let tree_width = if tree {
             self.prefs
                 .explorer_width
@@ -583,30 +883,6 @@ impl Shell {
         };
         let mut group = h_resizable(("workspace-panes", tree as usize + 2 * inspect as usize));
         if tree {
-            let rows = self.browser.tree_rows();
-            let pane = panel(ink)
-                .child(
-                    bar(ink).child("项目目录").child(
-                        action("close-project", "关闭项目", cx, |shell, _, cx| {
-                            shell.close(cx)
-                        })
-                        .ghost()
-                        .compact(),
-                    ),
-                )
-                .child(
-                    uniform_list(
-                        "folder-tree",
-                        rows.len(),
-                        cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|index| shell.directory_row(&rows[index], cx))
-                                .collect()
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0(),
-                );
             group = group.child(
                 resizable_panel()
                     .size(px(tree_width))
@@ -614,14 +890,46 @@ impl Shell {
                         px(180.)..px((width - 420. - if inspect { 220. } else { 0. }).min(480.)),
                     )
                     .fixed()
-                    .child(pane),
+                    .child(self.tree_panel(ink, false, cx)),
             );
         }
         let show_time = width - tree_width - inspector_width >= 520.;
+        let mut center = panel(ink).bg(ink.canvas);
+        if let Some(editor) = &self.editor
+            && editor.read(cx).has_tabs()
+        {
+            center = center.child(
+                bar(ink)
+                    .child(if self.show_editor {
+                        "Text Editor"
+                    } else {
+                        "Assets"
+                    })
+                    .child(
+                        action(
+                            "switch-surface",
+                            if self.show_editor {
+                                "Back to Assets"
+                            } else {
+                                "Back to Editor"
+                            },
+                            cx,
+                            |shell, window, cx| shell.toggle_editor(window, cx),
+                        )
+                        .compact(),
+                    ),
+            );
+        }
+        let content = match (&self.editor, self.show_editor) {
+            (Some(editor), true) => editor.clone().into_any_element(),
+            _ => self
+                .assets(ink, wide, !tree, show_time, cx)
+                .into_any_element(),
+        };
         group = group.child(
             resizable_panel()
                 .size_range(px(420.)..px(10000.))
-                .child(self.assets(ink, wide, show_time, cx)),
+                .child(center.child(div().flex_1().min_h_0().size_full().child(content))),
         );
         if inspect {
             group = group.child(
@@ -662,8 +970,66 @@ mod tree_tests {
         AppContext, Bounds, Point, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point,
         px, size, test::TestWindowExt,
     };
-    use std::{fs, path::Path};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
     use vice_core::{Project, SettingsStore};
+
+    #[gpui_kit::test]
+    fn compact_tree_preserves_selection_and_long_paths_wrap_and_copy(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = PathBuf::from("x".repeat(150) + ".txt");
+        let root = Path::new("");
+        fs::write(project.root.join(&relative), "text").unwrap();
+        let entries = project.entries(root).unwrap();
+        let index = entries.iter().position(|e| e.relative == relative).unwrap();
+        cx.update(gpui_kit::init);
+        let (handle, shell) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Point::default(),
+                    size(px(660.), px(440.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |_, cx| {
+                cx.new(|cx| {
+                    let mut shell = Shell::new(SettingsStore(temp.path().join("settings")), cx);
+                    shell.page = Page::Workspace;
+                    shell.selected_game = Some(project.game);
+                    shell.project = Some(project);
+                    shell
+                        .browser
+                        .set_directory(root.into(), Directory::Ready(entries));
+                    shell.browser.select(index, relative.clone());
+                    shell
+                })
+            })
+            .unwrap()
+        });
+        let mut view = gpui_kit::VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dir:").is_none());
+            window.click("reveal-tree", cx);
+            assert!(window.find("dir:").visible());
+            assert_eq!(window.find("hide-tree").focused(), Some(true));
+            window.press("enter", cx);
+            assert!(shell.read(cx).list_focus.is_focused(window));
+            assert!(window.try_find("dir:").is_none());
+            assert_eq!(shell.read(cx).browser.selected.as_ref(), Some(&relative));
+            window.click("properties", cx);
+            window.click("copy-relative", cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                relative.to_str()
+            );
+            window.render_frame(cx);
+        });
+        assert!(view.debug_bounds("inspector-relative").unwrap().size.height > px(18.));
+    }
 
     #[gpui_kit::test]
     fn virtual_tree_retries_and_handles_arrow_keys(cx: &mut TestAppContext) {
@@ -679,7 +1045,7 @@ mod tree_tests {
         // The cached root lists a folder which disappears before its first expansion.
         fs::remove_dir(&assets).unwrap();
         cx.update(gpui_kit::init);
-        let (handle, _) = cx.update(|cx| {
+        let (handle, shell) = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Point::default(),
@@ -691,6 +1057,7 @@ mod tree_tests {
                 cx.new(|cx| {
                     let mut shell = Shell::new(SettingsStore(temp.path().join("settings")), cx);
                     shell.page = Page::Workspace;
+                    shell.selected_game = Some(project.game);
                     shell.project = Some(project);
                     shell.browser.set_expanded(root, true);
                     shell
@@ -731,9 +1098,30 @@ mod tree_tests {
             window.press("right", cx);
             assert_eq!(window.find("fold:assets").expanded(), Some(true));
             assert!(window.find(child).visible());
-            window.scroll("fold:assets", ScrollDelta::Pixels(point(px(0.), px(-4000.))), cx);
+            window.scroll(
+                "fold:assets",
+                ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+                cx,
+            );
             assert!(window.find("fold:dir-63").visible());
         })
         .unwrap();
+
+        let mut view = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let header = view.debug_bounds("header-kind").unwrap();
+        assert_eq!(
+            view.debug_bounds("asset-kind-0").unwrap().left(),
+            header.left()
+        );
+        view.update(|window, cx| {
+            let scroll = &shell.read(cx).list_scroll;
+            scroll.scroll_to_item(65, gpui_kit::ScrollStrategy::Nearest);
+            window.render_frame(cx);
+        });
+        // The project manifest has a longer name than the sibling folders.
+        for selector in ["asset-kind-64", "asset-kind-65"] {
+            let cell = view.debug_bounds(selector).unwrap();
+            assert_eq!((cell.left(), cell.right()), (header.left(), header.right()));
+        }
     }
 }

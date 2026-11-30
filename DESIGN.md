@@ -4,7 +4,7 @@
 
 ## Workbench layout — three columns, four regions
 
-Keep the system title bar and the Home / Workspace / Project / Settings navigation in the application shell, outside the four workbench regions. Keep the workspace free of additional activity icon bars. All dimensions below use logical pixels, independent of physical screen pixels.
+The application shell uses one title bar for Home, Workspace, Projects, Settings and the Windows caption controls. Use GPUI Kit icons. Navigation and window controls accept clicks, and the free space between them supports dragging and double-clicking to maximize or restore the window. The bar follows the selected theme on every page. All dimensions below use logical pixels.
 
 | Region | Initial dimensions | Purpose and behavior |
 |---|---|---|
@@ -21,9 +21,11 @@ The selected tree item shows the **current location**. The selected list row ide
 
 A single click on a regular file selects it. It does not open an editor, run a script, or display a preview. Copy Relative Path in the context menu acts on the row the user right-clicked. The inspector offers the same command for keyboard users. Once a working parser is integrated, a preview will occupy a center tab only when the user explicitly opens it. Returning to the list preserves the directory, selection, and scroll position. Unavailable previews take up no tabs.
 
+Text documents share the center pane with the asset list. A single click still inspects; Enter, double-click, or **Open as Text** opens an editor tab. Opening the same project-relative path again reuses its buffer. Switching surfaces keeps the list selection and open drafts; closing a modified tab requires a decision. An unsuccessful save leaves the draft in place.
+
 ## Shared design tokens
 
-Use Zed’s emphasis on content, Linear’s understated interface hierarchy, and Unreal’s property inspection workflow as references. Avoid copying their branding. Dark is the default theme. The existing light theme continues to use the same semantic roles. Avoid GTA-style neon, gradients, glowing edges, large rounded cards, and motion that serves no function.
+Use Zed’s emphasis on content, Linear’s understated interface hierarchy, and Unreal’s property inspection workflow as references. Avoid copying their branding. Dark is the initial theme. Settings presents Dark and Light side by side. Selecting either applies it immediately and restores that choice on the next launch. Both palettes use the same semantic roles.
 
 | Token | Default value | Usage |
 |---|---|---|
@@ -37,11 +39,12 @@ Use Zed’s emphasis on content, Linear’s understated interface hierarchy, and
 | tree.indent / icon.size | 12 / 16 | Indent each level by 12 and use 16 px monochrome icons. Keep names visible even in deeply nested directories. The inspector provides the full path. |
 | space.scale / radius | 4, 8, 12, 16, 24 / 0, 4 | Keep panel corners square. Inputs, buttons, and menus have a maximum corner radius of 4 px. |
 
-Use the UI font for filenames, field labels, and Chinese descriptions. Use monospace for paths, extensions, byte counts, and timestamps. Make file sizes easy to scan in the list and give the exact byte count in the inspector. Show zero bytes as 0 B and an unknown value as “—”. If a read fails, also give the reason. Long paths can use a middle ellipsis. Preserve filename extensions wherever possible and make full values accessible without hovering.
+Write interface labels, descriptions, and application messages in English. Show user-supplied names and paths in their original language. Use the UI font for filenames, field labels, and descriptions. Use monospace for paths, extensions, byte counts, and timestamps. Make file sizes easy to scan in the list and give the exact byte count in the inspector. Show zero bytes as 0 B and an unknown value as “—”. If a read fails, also give the reason. Long paths can use a middle ellipsis. Preserve filename extensions wherever possible and make full values accessible without hovering.
 
 ## States and implementation constraints
 
-- **First use.** Keep New Project, Open Project, and valid entries in the recent projects list on the Home screen. Show “This directory is empty” for an empty directory. Wait for the read to finish before reporting zero items, and show a read failure as an error.
+- **First use.** Home opens with a left-aligned game selector. Selecting a game enters its workspace, where New Project and Open Project are available. Keep recent projects accessible from Home. Opening a project restores its game selection.
+- **Directory states.** Show “This directory is empty” for an empty directory. Wait for the read to finish before reporting zero items, and show a read failure as an error.
 - **Local data.** Read relative paths, entry kinds, file sizes, and modification times when a directory is requested. Reuse those values in the list and inspector. Identify links without following them. A file extension alone does not verify a game asset’s type.
 - **GPUI-Kit 0.11.** Reuse the existing Theme / ActiveTheme, h_resizable / resizable_panel, and ContextMenuExt. Map global colors to theme roles. Define tree row heights, column widths, and metadata fonts as workbench-level tokens so views share the same values. Evaluate the kit’s tree / table components first for keyboard navigation and rendering visible rows. Avoid adding a docking framework just for the three-column layout.
 - **State ownership.** The workspace owns the current directory and selected path. All three panels read the same selection. No panel keeps its own “current file”. Apply asynchronously loaded properties only if their file is still selected. Save panel widths and density. Temporarily collapsing a side panel must preserve user preferences.

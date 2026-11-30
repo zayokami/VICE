@@ -1,4 +1,4 @@
-use crate::{MANIFEST, Project};
+use crate::Project;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, io, path::PathBuf};
 use uuid::Uuid;
@@ -46,7 +46,7 @@ impl Recent {
             Self {
                 id: project.id,
                 name: project.name.clone(),
-                path: project.root.join(MANIFEST),
+                path: project.manifest_path.clone(),
                 created,
             },
         );
@@ -72,7 +72,7 @@ impl SettingsStore {
         if value.version != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "存储格式版本不受支持",
+                "Unsupported storage format version.",
             ));
         }
         Ok(value.data)
