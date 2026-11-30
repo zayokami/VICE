@@ -7,6 +7,8 @@ resolver = "3"
 edition = "2024"
 version = "0.1.0"
 publish = false
+authors = ["zayoka"]
+license = "MIT"
 
 [profile.dev]
 debug = 0

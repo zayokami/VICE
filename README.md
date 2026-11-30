@@ -62,3 +62,7 @@ Run the strict checks from PowerShell:
 ```
 
 The script checks formatting, runs Clippy across all workspace targets with warnings treated as errors, runs the workspace tests including ignored cases, and builds the Windows Release executable. It exits on the first failed stage. The Windows filesystem tests use an NTFS temporary directory and require permission to create file symlinks (available with Windows Developer Mode).
+
+## License
+
+VICE is licensed under the [MIT License](LICENSE). Copyright © 2026 zayoka.
