@@ -1,26 +1,38 @@
-# VICE · VI Command and Edit
+# VICE — VI Command and Edit
 
-Windows 本地模组项目工作台。当前里程碑只管理项目并只读浏览文件，不要求安装游戏，不读取游戏安装目录。
+VICE is a native Windows workbench for PC game mod authors, built with Rust, GPUI, and GPUI-Kit. Browse a mod project, find the file you need, and copy its project-relative path into a script or configuration file.
 
-## 开发
+VICE works with ordinary folders. You can start a project without installing a game, move it to another drive, and reopen it from its manifest. GTA VI on PC is a future integration target for this game-independent workspace.
 
-使用 Rust MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK 和 CMake。在仓库根目录运行：
+## Run from source
+
+On Windows, install the Rust MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and CMake. From the repository root, run:
 
 ```powershell
 cargo run --locked -p vice-app
+```
+
+## Browse your first project
+
+1. Press **Ctrl+Shift+N**, choose a parent directory, and enter a new folder name. VICE creates the folder and its `vice.project.json` manifest.
+2. Add your mod files using Windows File Explorer, then refresh the VICE workspace. Expand a directory and right-click a file to copy its relative path.
+3. Drag the Explorer divider to fit long filenames. In Settings, you can adjust row spacing, switch themes, or choose a default location for new projects.
+4. Next time, reopen the project from Home. If you moved it, press **Ctrl+O** and select the manifest in its new location.
+
+The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`.
+
+## Design direction
+
+The planned workspace puts the directory tree on the left, the file list in the center, and the inspector on the right. As you move through files with the arrow keys, the inspector updates without taking keyboard focus. Previews open on demand, leaving the list available for the next comparison.
+
+See [DESIGN.md](DESIGN.md) for the workspace specification and [PRODUCT.md](PRODUCT.md) for the product scope.
+
+## Development
+
+- `crates/vice-app` — the native window, navigation, file picker, and workspace views.
+- `crates/vice-core` — project manifests, directory browsing, preferences, and recent projects. Independent of the UI.
+
+```powershell
 cargo test --locked --workspace
 cargo fmt --all -- --check
 ```
-
-`vice-app` 通过 GPUI-Kit 0.11 的 facade 使用 GPUI，负责原生窗口、焦点、命令和异步目录树；`vice-core` 不依赖 UI，可单独运行 `cargo test --locked -p vice-core`。
-
-## 首次使用与验收
-
-1. 首页选择“新建项目”（Ctrl+Shift+N）。选择父目录，输入**尚不存在**的目录名。VICE 创建目录及其 `vice.project.json`，不会接管现有目录。
-2. 使用系统文件管理器向项目添加子目录和文本文件，回到工作区刷新，展开目录并选择文件。支持右键复制相对路径，不跟随链接。
-3. 拖动资源浏览器分隔条；在设置中切换深浅主题、行距和默认父目录。关闭窗口再启动，从首页的最近项目继续。
-4. 项目移动后，用“打开项目”（Ctrl+O）选择新位置的清单。项目 ID 不随位置变化。打开损坏的清单应报告错误，并保留原项目。
-
-项目清单属于项目本身。本机偏好和最近项目分别位于 `%LOCALAPPDATA%\VICE\settings.json`、`history.json`。如果本机记录损坏，应用提示错误并保留原文件，不自动覆盖。移除或修复出错文件后重启可恢复写入。
-
-当前没有文本编辑、游戏部署或插件执行能力。
