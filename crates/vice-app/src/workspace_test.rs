@@ -507,6 +507,71 @@ fn assert_visible_assets(shell: &Entity<Shell>, cx: &App, expected: &[&Path]) {
     }
 }
 
+#[gpui_kit::test]
+fn asset_size_header_sorts_both_directions_and_preserves_selection(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 3);
+    let assets = temp.path().join("demo/assets");
+    fs::write(assets.join("shot-00.dat"), b"12345").unwrap();
+    fs::write(assets.join("shot-01.dat"), b"x").unwrap();
+    fs::write(assets.join("shot-02.dat"), b"123").unwrap();
+
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let selected = Path::new("assets/shot-02.dat");
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(selected.into()), cx);
+        window.click("sort-size", cx);
+    })
+    .unwrap();
+    let ascending = [
+        Path::new("assets/shot-01.dat"),
+        Path::new("assets/shot-02.dat"),
+        Path::new("assets/shot-00.dat"),
+    ];
+    cx.read(|cx| {
+        assert_visible_assets(&shell, cx, &ascending);
+        assert_eq!(
+            shell.read(cx).browser.selection().unwrap().relative,
+            selected
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| window.click("sort-size", cx))
+        .unwrap();
+    let descending = [
+        Path::new("assets/shot-00.dat"),
+        Path::new("assets/shot-02.dat"),
+        Path::new("assets/shot-01.dat"),
+    ];
+    cx.read(|cx| {
+        assert_visible_assets(&shell, cx, &descending);
+        assert_eq!(
+            shell.read(cx).browser.selection().unwrap().relative,
+            selected
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| window.click("sort-name", cx))
+        .unwrap();
+    cx.read(|cx| {
+        assert_visible_assets(
+            &shell,
+            cx,
+            &[
+                Path::new("assets/shot-00.dat"),
+                Path::new("assets/shot-01.dat"),
+                Path::new("assets/shot-02.dat"),
+            ],
+        );
+        assert_eq!(
+            shell.read(cx).browser.selection().unwrap().relative,
+            selected
+        );
+    });
+}
+
 fn click_menu_item(window: &mut Window, label: &str, cx: &mut App) {
     window.render_frame(cx);
     let mut menu = window.within("popup-menu");

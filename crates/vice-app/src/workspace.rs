@@ -1,5 +1,5 @@
 use crate::{
-    browser::{Directory, TreeRow, TreeRowKind},
+    browser::{Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, ui_font},
     views::action,
@@ -190,6 +190,50 @@ fn table_row(name: Div, kind: Div, size: Div, time: Option<Div>) -> Div {
         .child(kind.w(px(51.)).flex_none().truncate())
         .child(size.w(px(76.)).flex_none().text_right().whitespace_nowrap())
         .children(time.map(|cell| cell.w(px(106.)).pl(px(10.)).flex_none().whitespace_nowrap()))
+}
+
+fn sort_header(
+    shell: &Shell,
+    label: &'static str,
+    id: &'static str,
+    column: SortColumn,
+    cx: &Context<Shell>,
+) -> Div {
+    let active = shell.browser.sort_column == column;
+    let direction = shell.browser.sort_direction;
+    let indicator = match (active, direction) {
+        (true, SortDirection::Ascending) => " ↑",
+        (true, SortDirection::Descending) => " ↓",
+        (false, _) => "",
+    };
+    let state = match (active, direction) {
+        (true, SortDirection::Ascending) => "ascending",
+        (true, SortDirection::Descending) => "descending",
+        (false, _) => "unsorted",
+    };
+    let accessible_label = if column == SortColumn::Modified {
+        format!("Sort by modification time in UTC, {state}")
+    } else {
+        format!("Sort by {label}, {state}")
+    };
+    div().flex().items_center().child(
+        Button::new(id)
+            .label(format!("{label}{indicator}"))
+            .accessibility_label(accessible_label.clone())
+            .tooltip(accessible_label)
+            .compact()
+            .ghost()
+            .tab_stop(true)
+            .on_click(cx.listener(move |shell, _, window, cx| {
+                if let Some(index) = shell.browser.sort_by(column) {
+                    shell
+                        .list_scroll
+                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                }
+                window.focus(&shell.list_focus, cx);
+                cx.notify();
+            })),
+    )
 }
 
 impl Shell {
@@ -575,10 +619,24 @@ impl Shell {
                 )
             });
         let header = table_row(
-            div().child("Name"),
-            div().child("Type").debug_selector(|| "header-kind".into()),
-            div().child("Size"),
-            show_time.then(|| div().child("Modified (UTC)")),
+            sort_header(self, "Name", "sort-name", SortColumn::Name, cx)
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden(),
+            sort_header(self, "Type", "sort-type", SortColumn::Type, cx)
+                .w(px(51.))
+                .flex_none()
+                .debug_selector(|| "header-kind".into()),
+            sort_header(self, "Size", "sort-size", SortColumn::Size, cx)
+                .w(px(76.))
+                .flex_none()
+                .justify_end(),
+            show_time.then(|| {
+                sort_header(self, "Modified", "sort-modified", SortColumn::Modified, cx)
+                    .w(px(106.))
+                    .flex_none()
+                    .justify_end()
+            }),
         )
         .h(px(34.))
         .py(px(8.))

@@ -1,8 +1,10 @@
 use std::{
     cell::OnceCell,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::Rc,
+    time::SystemTime,
 };
 use vice_core::{Entry, EntryKind};
 
@@ -25,13 +27,40 @@ pub struct TreeRow {
     pub kind: TreeRowKind,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Type,
+    Size,
+    Modified,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum SortDirection {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+struct EntrySortKey {
+    index: usize,
+    kind: EntryKind,
+    name: String,
+    extension: String,
+    bytes: Option<u64>,
+    modified: Option<SystemTime>,
+}
+
 #[derive(Default)]
 pub struct Browser {
     pub current: PathBuf,
     pub selected: Option<PathBuf>,
     selected_index: Option<usize>,
     filter: String,
-    // Raw row indices in listing order. An empty filter indexes rows directly.
+    pub sort_column: SortColumn,
+    pub sort_direction: SortDirection,
+    // Raw row indices in the current sort and filter order.
     visible_indices: Vec<usize>,
     pub folders: BTreeMap<PathBuf, Directory>,
     pub expanded: BTreeSet<PathBuf>,
@@ -130,42 +159,97 @@ impl Browser {
         self.restore_selection()
     }
 
-    fn rebuild_visible_indices(&mut self) {
-        self.visible_indices.clear();
-        if self.filter.is_empty() {
-            return;
+    pub fn sort_by(&mut self, column: SortColumn) -> Option<usize> {
+        if self.sort_column == column {
+            self.sort_direction = match self.sort_direction {
+                SortDirection::Ascending => SortDirection::Descending,
+                SortDirection::Descending => SortDirection::Ascending,
+            };
+        } else {
+            self.sort_column = column;
+            self.sort_direction = SortDirection::Ascending;
         }
+        self.rebuild_visible_indices();
+        self.restore_selection()
+    }
+
+    fn rebuild_visible_indices(&mut self) {
         let query = self.filter.to_lowercase();
-        let matches = |path: &Path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&query))
+        let Some(Directory::Ready(rows)) = self.folders.get(&self.current) else {
+            self.visible_indices.clear();
+            if self
+                .selected
+                .as_deref()
+                .is_some_and(|path| !matches_filter(path, &query))
+            {
+                self.selected = None;
+                self.selected_index = None;
+            }
+            return;
         };
-        if let Some(Directory::Ready(rows)) = self.folders.get(&self.current) {
-            self.visible_indices.extend(
-                rows.iter()
-                    .enumerate()
-                    .filter_map(|(index, entry)| matches(&entry.relative).then_some(index)),
-            );
-        } else if self.selected.as_deref().is_some_and(|path| !matches(path)) {
+        let sort_column = self.sort_column;
+        let sort_direction = self.sort_direction;
+        let mut keys: Vec<EntrySortKey> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| matches_filter(&entry.relative, &query))
+            .map(|(index, entry)| EntrySortKey {
+                index,
+                kind: entry.kind,
+                name: entry
+                    .relative
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
+                extension: entry
+                    .relative
+                    .extension()
+                    .map(|extension| extension.to_string_lossy().to_lowercase())
+                    .unwrap_or_else(|| "file".into()),
+                bytes: entry.bytes,
+                modified: entry.modified,
+            })
+            .collect();
+        keys.sort_by(|left, right| {
+            let kind = left.kind.cmp(&right.kind);
+            if kind != Ordering::Equal {
+                return kind;
+            }
+
+            let value = match sort_column {
+                SortColumn::Name => left.name.cmp(&right.name),
+                SortColumn::Type => left.extension.cmp(&right.extension),
+                SortColumn::Size => compare_optional(left.bytes, right.bytes, sort_direction),
+                SortColumn::Modified => {
+                    compare_optional(left.modified, right.modified, sort_direction)
+                }
+            };
+            let value = if matches!(sort_column, SortColumn::Size | SortColumn::Modified) {
+                value
+            } else if sort_direction == SortDirection::Descending {
+                value.reverse()
+            } else {
+                value
+            };
+            value
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.index.cmp(&right.index))
+        });
+        self.visible_indices = keys.into_iter().map(|key| key.index).collect();
+        if self.selected.is_some() && !self.filter.is_empty() && self.visible_indices.is_empty() {
             // A query edit can hide the pending selection even during a refresh.
             self.selected = None;
+            self.selected_index = None;
         }
     }
 
     pub fn visible_len(&self) -> usize {
-        if self.filter.is_empty() {
-            self.rows().len()
-        } else {
-            self.visible_indices.len()
-        }
+        self.visible_indices.len()
     }
 
     pub fn visible_row(&self, index: usize) -> Option<&Entry> {
-        let raw_index = if self.filter.is_empty() {
-            index
-        } else {
-            *self.visible_indices.get(index)?
-        };
+        let raw_index = *self.visible_indices.get(index)?;
         self.rows().get(raw_index)
     }
 
@@ -198,13 +282,10 @@ impl Browser {
         let Some(Directory::Ready(rows)) = self.folders.get(&self.current) else {
             return None;
         };
-        self.selected_index = if self.filter.is_empty() {
-            rows.iter().position(|entry| &entry.relative == path)
-        } else {
-            self.visible_indices
-                .iter()
-                .position(|&index| &rows[index].relative == path)
-        };
+        self.selected_index = self
+            .visible_indices
+            .iter()
+            .position(|&index| &rows[index].relative == path);
         if self.selected_index.is_none() {
             self.selected = None;
         }
@@ -225,7 +306,9 @@ impl Browser {
             self.set_expanded(ancestor, true);
         }
         self.current = path;
-        self.set_filter("")
+        self.filter.clear();
+        self.rebuild_visible_indices();
+        self.restore_selection()
     }
 
     pub fn step(&mut self, down: bool) -> Option<usize> {
@@ -242,9 +325,37 @@ impl Browser {
     }
 }
 
+fn matches_filter(path: &Path, query: &str) -> bool {
+    query.is_empty()
+        || path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(query))
+}
+
+fn compare_optional<T: Ord>(
+    left: Option<T>,
+    right: Option<T>,
+    direction: SortDirection,
+) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            let ordering = left.cmp(&right);
+            if direction == SortDirection::Descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
     use vice_core::EntryKind;
 
     fn entry(path: &str, kind: EntryKind) -> Entry {
@@ -255,6 +366,31 @@ mod tests {
             modified: None,
             metadata_error: None,
         }
+    }
+
+    fn file(path: &str, bytes: Option<u64>, modified: Option<u64>) -> Entry {
+        Entry {
+            relative: path.into(),
+            kind: EntryKind::File,
+            bytes,
+            modified: modified.map(|seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            metadata_error: None,
+        }
+    }
+
+    fn visible_names(browser: &Browser) -> Vec<String> {
+        (0..browser.visible_len())
+            .map(|index| {
+                browser
+                    .visible_row(index)
+                    .unwrap()
+                    .relative
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
     }
 
     #[test]
@@ -306,7 +442,7 @@ mod tests {
                 entry("night.png", EntryKind::File),
             ]),
         );
-        browser.select(3, "night.png".into());
+        browser.select(2, "night.png".into());
         assert_eq!(browser.set_filter(".PNG"), Some(1));
         assert_eq!(browser.navigate(PathBuf::new()), Some(1));
         assert_eq!(browser.filter(), ".PNG");
@@ -318,7 +454,7 @@ mod tests {
         assert_eq!(browser.step(false), Some(0));
         assert_eq!(browser.selection().unwrap().relative, Path::new("day.png"));
         browser.select(1, "night.png".into());
-        assert_eq!(browser.set_filter(""), Some(3));
+        assert_eq!(browser.set_filter(""), Some(2));
 
         assert_eq!(browser.set_filter("txt"), None);
         assert!(browser.selected.is_none());
@@ -335,6 +471,90 @@ mod tests {
         assert_eq!(
             browser.selection().unwrap().relative,
             Path::new("notes.txt")
+        );
+    }
+
+    #[test]
+    fn sorts_asset_properties_with_missing_values_last_and_preserves_selection() {
+        let mut browser = Browser::default();
+        browser.set_directory(
+            PathBuf::new(),
+            Directory::Ready(vec![
+                file("c.txt", Some(10), Some(20)),
+                entry("folder", EntryKind::Directory),
+                file("unknown.bin", None, None),
+                file("b.dds", Some(1), Some(10)),
+                file("a.dds", Some(5), Some(30)),
+                file("README", Some(2), Some(15)),
+            ]),
+        );
+        assert_eq!(
+            visible_names(&browser),
+            ["folder", "a.dds", "b.dds", "c.txt", "README", "unknown.bin"]
+        );
+
+        browser.select(1, "a.dds".into());
+        assert_eq!(browser.sort_by(SortColumn::Type), Some(2));
+        assert_eq!(
+            visible_names(&browser),
+            ["folder", "unknown.bin", "a.dds", "b.dds", "README", "c.txt"]
+        );
+        assert_eq!(browser.selection().unwrap().relative, Path::new("a.dds"));
+
+        assert_eq!(browser.sort_by(SortColumn::Size), Some(3));
+        assert_eq!(
+            visible_names(&browser),
+            ["folder", "b.dds", "README", "a.dds", "c.txt", "unknown.bin"]
+        );
+        assert_eq!(browser.selection().unwrap().relative, Path::new("a.dds"));
+
+        assert_eq!(browser.sort_by(SortColumn::Size), Some(2));
+        assert_eq!(
+            visible_names(&browser),
+            ["folder", "c.txt", "a.dds", "README", "b.dds", "unknown.bin"]
+        );
+        assert_eq!(browser.selection().unwrap().relative, Path::new("a.dds"));
+
+        assert_eq!(browser.sort_by(SortColumn::Modified), Some(4));
+        assert_eq!(
+            visible_names(&browser),
+            ["folder", "b.dds", "README", "c.txt", "a.dds", "unknown.bin"]
+        );
+        assert_eq!(browser.selection().unwrap().relative, Path::new("a.dds"));
+    }
+
+    #[test]
+    fn sorting_is_applied_inside_the_filtered_listing() {
+        let mut browser = Browser::default();
+        browser.set_directory(
+            PathBuf::new(),
+            Directory::Ready(vec![
+                file("scene-3.dds", Some(3), None),
+                file("scene-1.dds", Some(1), None),
+                file("other.dds", Some(0), None),
+                file("scene-2.dds", Some(2), None),
+            ]),
+        );
+        browser.set_filter("SCENE");
+        browser.select(1, "scene-2.dds".into());
+
+        assert_eq!(browser.sort_by(SortColumn::Size), Some(1));
+        assert_eq!(
+            visible_names(&browser),
+            ["scene-1.dds", "scene-2.dds", "scene-3.dds"]
+        );
+        assert_eq!(
+            browser.selection().unwrap().relative,
+            Path::new("scene-2.dds")
+        );
+        assert_eq!(browser.sort_by(SortColumn::Size), Some(1));
+        assert_eq!(
+            visible_names(&browser),
+            ["scene-3.dds", "scene-2.dds", "scene-1.dds"]
+        );
+        assert_eq!(
+            browser.selection().unwrap().relative,
+            Path::new("scene-2.dds")
         );
     }
 
@@ -457,14 +677,14 @@ mod tests {
     #[test]
     fn returning_to_an_ancestor_selects_its_immediate_child() {
         let mut browser = Browser::default();
-        browser.folders.insert(
+        browser.set_directory(
             "assets".into(),
             Directory::Ready(vec![
                 entry("assets/audio", EntryKind::Directory),
                 entry("assets/models", EntryKind::Directory),
             ]),
         );
-        browser.folders.insert(
+        browser.set_directory(
             PathBuf::new(),
             Directory::Ready(vec![entry("assets", EntryKind::Directory)]),
         );
@@ -484,14 +704,14 @@ mod tests {
     #[test]
     fn keyboard_navigation_selects_the_same_filename_in_different_folders() {
         let mut browser = Browser::default();
-        browser.folders.insert(
+        browser.set_directory(
             "day".into(),
             Directory::Ready(vec![
                 entry("day/intro.txt", EntryKind::File),
                 entry("day/scene.txt", EntryKind::File),
             ]),
         );
-        browser.folders.insert(
+        browser.set_directory(
             "night".into(),
             Directory::Ready(vec![
                 entry("night/scene.txt", EntryKind::File),
@@ -525,7 +745,7 @@ mod tests {
     fn empty_loading_and_failed_listings_have_no_selectable_rows() {
         let mut browser = Browser::default();
         browser.navigate("assets".into());
-        browser.folders.insert(
+        browser.set_directory(
             "assets".into(),
             Directory::Ready(vec![entry("assets/scene.txt", EntryKind::File)]),
         );
@@ -539,7 +759,7 @@ mod tests {
             Directory::Loading,
             Directory::Failed("access denied".into()),
         ] {
-            browser.folders.insert("assets".into(), directory);
+            browser.set_directory("assets".into(), directory);
             assert!(browser.rows().is_empty());
             assert!(browser.selection().is_none());
             assert_eq!(browser.restore_selection(), None);
@@ -547,7 +767,7 @@ mod tests {
             assert_eq!(browser.step(false), None);
         }
 
-        browser.folders.insert(
+        browser.set_directory(
             "assets".into(),
             Directory::Ready(vec![
                 entry("assets/intro.txt", EntryKind::File),
@@ -569,9 +789,7 @@ mod tests {
         assert!(browser.selection().is_none());
         assert_eq!(browser.restore_selection(), Some(0));
 
-        browser
-            .folders
-            .insert("assets".into(), Directory::Ready(vec![]));
+        browser.set_directory("assets".into(), Directory::Ready(vec![]));
         assert_eq!(browser.restore_selection(), None);
         assert!(browser.selected.is_none());
         assert_eq!(browser.step(true), None);

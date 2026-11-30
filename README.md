@@ -28,7 +28,7 @@ If a recent project has moved, click its entry and use **Choose Project File…*
 
 Press **Ctrl+F** in the asset browser to filter the current folder. Type part of a filename or an extension such as `.dds`. Matching ignores case and includes folders. Press **Enter** to move focus to the results, then use the arrow keys to select a match. **Esc** clears the filter. Refresh keeps the query, and entering another folder starts with its full listing.
 
-Use **Up** and **Down** in the file list to compare entries without leaving the keyboard. The inspector shows the selected path, file size in bytes, and last modification time in UTC. Press **Ctrl+C** to copy the selected entry’s project-relative path. In a narrow window, open **Properties** to inspect a file and return to the same selection.
+Use **Up** and **Down** in the file list to compare entries without leaving the keyboard. Click **Name**, **Type**, **Size**, or **Modified** to sort the current folder. Click the active heading again to reverse its order. Folders remain grouped first, and entries with unavailable metadata remain last. The inspector shows the selected path, file size in bytes, and last modification time in UTC. Press **Ctrl+C** to copy the selected entry’s project-relative path. In a narrow window, open **Properties** to inspect a file and return to the same selection.
 
 Right-click a file to open it as text or copy its project-relative path. The same menu on a folder, in the list or the tree, offers **Open Folder**. Right-click the empty area of the list to refresh it.
 
