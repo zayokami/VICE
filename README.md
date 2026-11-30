@@ -15,15 +15,15 @@ cargo run --locked -p vice-app
 ## Browse your first project
 
 1. Press **Ctrl+Shift+N**, choose a parent directory, and enter a new folder name. VICE creates the folder and its `vice.project.json` manifest.
-2. Add your mod files using Windows File Explorer, then refresh the VICE workspace. Expand a directory and right-click a file to copy its relative path.
+2. Add your mod files using Windows File Explorer, then refresh the VICE workspace. Select a folder in the tree to list its contents. Double-click a directory in the list (or press **Enter**) to browse it; **Backspace** returns to its parent.
 3. Drag the Explorer divider to fit long filenames. In Settings, you can adjust row spacing, switch themes, or choose a default location for new projects.
 4. Next time, reopen the project from Home. If you moved it, press **Ctrl+O** and select the manifest in its new location.
 
 The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`.
 
-## Design direction
+## Inspect assets
 
-The planned workspace puts the directory tree on the left, the file list in the center, and the inspector on the right. As you move through files with the arrow keys, the inspector updates without taking keyboard focus. Previews open on demand, leaving the list available for the next comparison.
+Use **Up** and **Down** in the file list to compare entries without leaving the keyboard. The inspector shows the selected path, file size in bytes, and last modification time in UTC. Press **Ctrl+C** to copy the selected entry’s project-relative path. In a narrow window, open **Properties** to inspect a file and return to the same selection.
 
 See [DESIGN.md](DESIGN.md) for the workspace specification and [PRODUCT.md](PRODUCT.md) for the product scope.
 

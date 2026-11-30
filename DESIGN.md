@@ -1,54 +1,54 @@
-# VICE 工作台设计规范
+# VICE Workbench Design Specification
 
-**方向已确认：优先资源浏览与核对。** 本文定义下一轮 UI 的目标，不描述已交付的界面。默认中心是当前目录的资产清单，而不是模型视口。没有游戏、解析器或预览图时，工作台依然完整可用。
+**Browsing and verifying assets is the confirmed priority.** This specification defines the workbench and its acceptance criteria. Reserve the default center pane for the current directory’s asset list. Keep the model viewport out of the default workspace. The full workbench must be usable without a game, a parser, or preview images.
 
-## 工作台：三栏、四区
+## Workbench layout — three columns, four regions
 
-保留系统标题栏与「首页 / 工作区 / 项目 / 设置」导航；它们是应用外壳，不占工作台四区名额。工作区内不再加活动图标栏。以下尺寸都是逻辑像素，不是物理屏幕像素。
+Keep the system title bar and the Home / Workspace / Project / Settings navigation in the application shell, outside the four workbench regions. Keep the workspace free of additional activity icon bars. All dimensions below use logical pixels, independent of physical screen pixels.
 
-| 区域 | 初始几何 | 主责与内容 |
+| Region | Initial dimensions | Purpose and behavior |
 |---|---|---|
-| ① 目录树 | 左栏 240，拖动范围 180–480 | 回答“去哪里”。只列目录；展开箭头只展开，选中目录才导航。显示当前目录及其祖先，避免重复列出中央已有的文件。 |
-| ② 资产清单 | 中栏吃剩余宽度，优先保留 420 | 回答“这里有什么”。顶部为可返回上级的面包屑，下方列名称、类型、大小、修改时间。名称向左、大小向右。目录也可从此进入。 |
-| ③ 检查器 | 右栏默认 280，可调宽、可收起 | 回答“这是不是我要的文件”。按名称与类型、项目相对路径、实际可读属性排列。路径完整可复制；按需换行。未选文件时显示当前目录信息，不显示一屏空字段。 |
-| ④ 状态行 | 底边，常态高 24 | 左侧显示范围：“当前目录 · 128 项，已选 1 项”（示例）。右侧按需显示读取、只读限制等反馈。详细错误和「重试」留在受影响区域，不靠一闪即逝的提示。 |
+| ① Directory tree | Left column, initially 240 wide, drag to resize within 180–480 | Answers “Where can I go?” Show directories only. The disclosure arrow only expands or collapses a branch. Selecting a directory navigates to it. Show the current directory and its ancestors. Leave files in the center list. |
+| ② Asset list | Center column, fills the remaining width, aim to keep 420 available | Answers “What’s here?” Put breadcrumbs at the top with a way back to the parent directory. Below them, show Name, Type, Size, and Modified. Left-align names and right-align sizes. Users can also open directories from this list. |
+| ③ Inspector | Right column, 280 wide by default, resizable and collapsible | Answers “Is this the file I need?” Show the name and type first, then the project-relative path, then the properties VICE can actually read. Wrap the path as needed and let users copy it in full. When no file is selected, show information about the current directory and omit empty fields. |
+| ④ Status line | Bottom edge, normally 24 high | Show the scope on the left, for example “Current directory · 128 items, 1 selected”. Use the right side for feedback as needed, such as read progress or read-only restrictions. Keep detailed errors and the Retry action in the affected region. A transient notification alone is insufficient. |
 
-在 1050 × 680 默认窗口下显示三栏；宽度不足时先隐藏“修改时间”列，再收起侧栏，不先挤掉文件名。宽度低于 960 时检查器默认收起，从「属性」按需进入；低于 760 时目录树也可收起，保留面包屑和上级入口。窄窗打开属性可临时替换中央区域，返回时恢复原行焦点。自动收起不覆盖用户保存的面板宽度，变宽后恢复原布局。660 × 440 下仍须走通整个核对流程。
+Show all three columns in the default 1050 × 680 window. When space gets tight, hide the Modified column first, then collapse side panels to preserve room for filenames. Below a window width of 960, collapse the inspector by default and let users open it through Properties. Below 760, the directory tree can collapse too. Keep the breadcrumbs and the way back to the parent directory accessible. In a narrow window, Properties can temporarily replace the center pane. Returning to the list restores focus to the original row. Preserve the user’s saved panel widths when panels collapse automatically, and restore the previous layout when the window widens. The entire verification workflow must still work at 660 × 440.
 
-## 一次选择，三个视图
+## One selection, three views
 
-目录树选中项表示**当前位置**；清单选中项表示**检查对象**；焦点框表示**下一次按键发往哪里**。三者不可混为一态。上下键切换清单行时，右栏原地更新，焦点和滚动位置留在清单。Tab 才移动区域焦点；树用左右键折叠、展开。打开目录后可返回上一层并定位刚才进入的目录。
+The selected tree item shows the **current location**. The selected list row identifies the **item being inspected**. The focus ring shows **where the next keystroke goes**. Keep all three states distinct. When the user moves between list rows with the Up and Down arrow keys, update the inspector in place and keep focus and scroll position in the list. Only Tab moves focus between regions. In the tree, Left collapses a branch and Right expands it. After opening a directory, users can return to its parent and locate the directory they just entered.
 
-单击普通文件只选中，不打开编辑器、执行脚本或弹出预览。右键菜单中的「复制相对路径」作用于右击行；检查器提供同一命令供键盘使用。未来接入真实解析器后，用户主动打开预览才占用中央标签；返回清单保留目录、选择与滚动位置。尚不可用的预览不占标签位。
+A single click on a regular file selects it. It does not open an editor, run a script, or display a preview. Copy Relative Path in the context menu acts on the row the user right-clicked. The inspector offers the same command for keyboard users. Once a working parser is integrated, a preview will occupy a center tab only when the user explicitly opens it. Returning to the list preserves the directory, selection, and scroll position. Unavailable previews take up no tabs.
 
-## 统一 Token
+## Shared design tokens
 
-以 Zed 的内容优先、Linear 的弱化界面层级、Unreal 的属性检查工作流为方向参照，不复制品牌元素。深色默认；已有浅色主题继续使用相同语义角色。避免 GTA 霓虹、渐变、发光边缘、大圆角卡片与无功能动效。
+Use Zed’s emphasis on content, Linear’s understated interface hierarchy, and Unreal’s property inspection workflow as references. Avoid copying their branding. Dark is the default theme. The existing light theme continues to use the same semantic roles. Avoid GTA-style neon, gradients, glowing edges, large rounded cards, and motion that serves no function.
 
-| Token | 默认值 | 使用契约 |
+| Token | Default value | Usage |
 |---|---|---|
-| surface.canvas / panel / raised | #17191D / #1C1F24 / #262A30 | 中央内容、侧栏、菜单。面板靠明度和单道分隔线区分。 |
-| text.primary / secondary | #E7E9ED / #A8AFB9 | 文件名和字段值 / 列头和说明。正常元数据不可套用禁用态。 |
-| border.separator / control | #343941 / #727D8A | 静态分隔线 / 需要被识别的交互轮廓；不为每个字段画框。 |
-| selection.fill / accent.focus | #29394C / #8DB5E8 | 行选中底色 / 2 px 键盘焦点环。选中项辅以名称字重，失焦后保留选择。 |
-| feedback.warning / error | #E6BC79 / #F49A99 | 搭配“权限受限”“读取失败”等文字；不按文件扩展名分配告警色。 |
-| type.ui / meta | 13/20；12/18 | 字号/行高。界面用系统无衬线，中文优先系统中文字体。元数据用 Cascadia Mono → Consolas → 系统中文回退。 |
-| tree.row.default / compact | 28 / 24 | 树和清单共享行高与基线。整行可选；展开箭头命中区至少 24 × 24，图形本身无需放大。 |
-| tree.indent / icon.size | 12 / 16 | 每级缩进 / 单色图标。深目录不得把名称完全挤走；完整路径由检查器提供。 |
-| space.scale / radius | 4、8、12、16、24 / 0、4 | 面板直角；输入、按钮和菜单至多 4 px 圆角。 |
+| surface.canvas / panel / raised | #17191D / #1C1F24 / #262A30 | Use for the center content, side panels, and menus, respectively. Distinguish panels with differences in lightness and a single divider. |
+| text.primary / secondary | #E7E9ED / #A8AFB9 | Use primary text for filenames and field values, and secondary text for column headers and descriptions. Never apply disabled styling to ordinary metadata. |
+| border.separator / control | #343941 / #727D8A | Use separator for static dividers and control for outlines that identify interactive elements. Avoid boxing every field. |
+| selection.fill / accent.focus | #29394C / #8DB5E8 | Use a fill for the selected row and a 2 px ring for keyboard focus. Also distinguish the selected name by font weight. Keep the selection when focus moves away. |
+| feedback.warning / error | #E6BC79 / #F49A99 | Pair these colors with text such as “Restricted access” or “Read failed”. Never assign warning colors by file extension. |
+| type.ui / meta | 13/20, 12/18 | Values are font size/line height. Use the system sans serif for the UI, preferring the system Chinese font for Chinese text. For metadata, use Cascadia Mono → Consolas → system Chinese fallback. |
+| tree.row.default / compact | 28 / 24 | The tree and list share row heights and baselines. Make the whole row selectable. Give the disclosure arrow a hit area of at least 24 × 24. The glyph itself can stay small. |
+| tree.indent / icon.size | 12 / 16 | Indent each level by 12 and use 16 px monochrome icons. Keep names visible even in deeply nested directories. The inspector provides the full path. |
+| space.scale / radius | 4, 8, 12, 16, 24 / 0, 4 | Keep panel corners square. Inputs, buttons, and menus have a maximum corner radius of 4 px. |
 
-文件名、字段标签和中文说明使用 UI 字体。路径、扩展名、字节数和时间戳用等宽字；文件大小在清单中便于扫读，在检查器中给出精确字节数。零字节显示为 0 B；未知显示「—」，读取失败另附原因。长路径可中段省略，文件名尽量保留扩展名；不得让悬停提示成为获取完整值的唯一方式。
+Use the UI font for filenames, field labels, and Chinese descriptions. Use monospace for paths, extensions, byte counts, and timestamps. Make file sizes easy to scan in the list and give the exact byte count in the inspector. Show zero bytes as 0 B and an unknown value as “—”. If a read fails, also give the reason. Long paths can use a middle ellipsis. Preserve filename extensions wherever possible and make full values accessible without hovering.
 
-## 状态与实现边界
+## States and implementation constraints
 
-- **首次使用：** 首页保留「新建项目」「打开项目」及有效最近记录。空目录显示「此目录为空」；读取中不提前报告零项，失败不伪装成空目录。
-- **本地数据：** 当前核心枚举提供相对路径和条目种类；大小、时间必须按需从文件系统取得。链接可辨识但不跟随。不把扩展名当作已经验证的游戏资源类型。
-- **GPUI-Kit 0.11：** 延用现有 Theme / ActiveTheme、h_resizable / resizable_panel 和 ContextMenuExt。全局色值映射到主题角色；树行高、栏宽和元数据字体由工作台级 Token 管理，不散写到各视图。优先评估 Kit 的 tree / table 承载键盘导航与可视行渲染，不为了三栏布局引入停靠框架。
-- **状态归属：** 当前目录、选中路径属于工作区；三面板读取同一选择，不各自保留“当前文件”。异步返回的属性只能更新仍被选中的文件；保存宽度和密度，但临时收起侧栏不改用户偏好。
+- **First use.** Keep New Project, Open Project, and valid entries in the recent projects list on the Home screen. Show “This directory is empty” for an empty directory. Wait for the read to finish before reporting zero items, and show a read failure as an error.
+- **Local data.** Read relative paths, entry kinds, file sizes, and modification times when a directory is requested. Reuse those values in the list and inspector. Identify links without following them. A file extension alone does not verify a game asset’s type.
+- **GPUI-Kit 0.11.** Reuse the existing Theme / ActiveTheme, h_resizable / resizable_panel, and ContextMenuExt. Map global colors to theme roles. Define tree row heights, column widths, and metadata fonts as workbench-level tokens so views share the same values. Evaluate the kit’s tree / table components first for keyboard navigation and rendering visible rows. Avoid adding a docking framework just for the three-column layout.
+- **State ownership.** The workspace owns the current directory and selected path. All three panels read the same selection. No panel keeps its own “current file”. Apply asynchronously loaded properties only if their file is still selected. Save panel widths and density. Temporarily collapsing a side panel must preserve user preferences.
 
-## 实施后的验收
+## Acceptance criteria after implementation
 
-1. 只用键盘，在两个目录中依次找到同名文件；从检查器分辨位置，复制相对路径，返回后焦点仍在原行。
-2. 长中文目录、长扩展名、0 字节文件、无权限条目分别能读清楚；不能把 0 B、未知和失败渲染成同一结果。
-3. 在 1050 × 680 与 660 × 440、不同 Windows 显示缩放下完成同一流程；收起检查器不丢选择，恢复宽窗不丢已保存宽度。
-4. 在深浅两种主题实测正文对比度至少 4.5:1、关键交互边界和焦点至少 3:1；验证右键命令也有键盘入口。这些是验收目标，不是本轮渲染测试结果。
+1. Using only the keyboard, find a file in one directory and then a file with the same name in another. Use the inspector to tell their locations apart and copy the relative path. On return, focus is still on the original row.
+2. Check that long Chinese directory names, long file extensions, 0-byte files, and entries the user lacks permission to read are each legible. Verify that 0 B, an unknown value, and a read failure are distinguishable.
+3. Complete the same workflow at 1050 × 680 and 660 × 440 with different Windows display scaling settings. Collapsing the inspector preserves the selection. Widening the window restores the saved panel widths.
+4. Measure contrast in both light and dark themes. Body text must reach at least 4.5:1, and key interactive boundaries and the focus indicator must reach at least 3:1. Verify that the context menu command is also accessible by keyboard. These are targets to verify after implementation. They do not describe measured rendering results from this iteration.

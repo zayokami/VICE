@@ -27,12 +27,16 @@ pub enum EntryKind {
     Directory,
     File,
     Link,
+    Unavailable,
 }
 
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub relative: PathBuf,
     pub kind: EntryKind,
+    pub bytes: Option<u64>,
+    pub modified: Option<std::time::SystemTime>,
+    pub metadata_error: Option<String>,
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {
@@ -121,7 +125,19 @@ impl Project {
         let mut entries = fs::read_dir(directory)?
             .map(|entry| {
                 let entry = entry?;
-                let metadata = fs::symlink_metadata(entry.path())?;
+                let relative = relative.join(entry.file_name());
+                let metadata = match fs::symlink_metadata(entry.path()) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        return Ok(Entry {
+                            relative,
+                            kind: EntryKind::Unavailable,
+                            bytes: None,
+                            modified: None,
+                            metadata_error: Some(error.to_string()),
+                        });
+                    }
+                };
                 let kind = if is_link(&metadata) {
                     EntryKind::Link
                 } else if metadata.is_dir() {
@@ -129,9 +145,13 @@ impl Project {
                 } else {
                     EntryKind::File
                 };
+                let modified = metadata.modified();
                 Ok(Entry {
-                    relative: relative.join(entry.file_name()),
+                    relative,
                     kind,
+                    bytes: (kind == EntryKind::File).then(|| metadata.len()),
+                    metadata_error: modified.as_ref().err().map(ToString::to_string),
+                    modified: modified.ok(),
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;

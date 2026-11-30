@@ -1,9 +1,7 @@
+use crate::browser::{Browser, Directory};
 use gpui_kit::*;
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
-use vice_core::{Entry, Preferences, Project, Recent, SettingsStore};
+use std::path::{Path, PathBuf};
+use vice_core::{Preferences, Project, Recent, SettingsStore};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -17,8 +15,12 @@ pub struct Shell {
     pub page: Page,
     pub focus: FocusHandle,
     pub project: Option<Project>,
-    pub tree: BTreeMap<PathBuf, Vec<Entry>>,
-    pub selected: Option<PathBuf>,
+    pub browser: Browser,
+    pub list_focus: FocusHandle,
+    pub inspector_focus: FocusHandle,
+    pub list_scroll: UniformListScrollHandle,
+    pub narrow_inspector: bool,
+    pub hide_inspector: bool,
     pub prefs: Preferences,
     pub history: Vec<Recent>,
     pub notice: String,
@@ -26,6 +28,8 @@ pub struct Shell {
     pub prefs_writable: bool,
     history_writable: bool,
     generation: u64,
+    open_request: u64,
+    pub navigation_epoch: u64,
 }
 
 impl Shell {
@@ -58,8 +62,12 @@ impl Shell {
             page: Page::Home,
             focus: cx.focus_handle(),
             project: None,
-            tree: BTreeMap::new(),
-            selected: None,
+            browser: Browser::default(),
+            list_focus: cx.focus_handle().tab_stop(true),
+            inspector_focus: cx.focus_handle().tab_stop(true),
+            list_scroll: UniformListScrollHandle::new(),
+            narrow_inspector: false,
+            hide_inspector: false,
             prefs_writable: prefs.is_ok(),
             history_writable: history.is_ok(),
             prefs: prefs.unwrap_or_default(),
@@ -67,6 +75,8 @@ impl Shell {
             store,
             notice: errors.join("  "),
             generation: 0,
+            open_request: 0,
+            navigation_epoch: 0,
         }
     }
 
@@ -146,8 +156,9 @@ impl Shell {
     }
 
     pub fn load(&mut self, path: PathBuf, create: bool, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
+        self.open_request += 1;
+        let request = self.open_request;
+        let navigation_epoch = self.navigation_epoch;
         let task = cx.background_executor().spawn(async move {
             if create {
                 Project::create(&path)
@@ -158,7 +169,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
+                if this.open_request != request {
                     return;
                 }
                 match result {
@@ -174,9 +185,11 @@ impl Shell {
                             "历史记录仅保留在本次会话".into()
                         };
                         this.project = Some(project);
-                        this.selected = None;
-                        this.tree.clear();
-                        this.page = Page::Workspace;
+                        this.reset_browser();
+                        this.browser.set_expanded(Path::new(""), true);
+                        if this.navigation_epoch == navigation_epoch {
+                            this.page = Page::Workspace;
+                        }
                         this.expand(PathBuf::new(), cx);
                     }
                     Err(err) => this.notice = format!("项目未切换：{err}"),
@@ -191,6 +204,11 @@ impl Shell {
         let Some(project) = self.project.clone() else {
             return;
         };
+        if self.browser.folders.contains_key(&path) {
+            return;
+        }
+        self.browser.set_directory(path.clone(), Directory::Loading);
+        cx.notify();
         let generation = self.generation;
         let folder = path.clone();
         let task = cx
@@ -202,11 +220,15 @@ impl Shell {
                 if generation != this.generation {
                     return;
                 }
-                match result {
-                    Ok(entries) => {
-                        this.tree.insert(path, entries);
-                    }
-                    Err(err) => this.notice = format!("无法读取目录，请检查权限并刷新：{err}"),
+                let listing = match result {
+                    Ok(entries) => Directory::Ready(entries),
+                    Err(err) => Directory::Failed(err.to_string()),
+                };
+                let is_current = path == this.browser.current;
+                this.browser.set_directory(path, listing);
+                if is_current && let Some(index) = this.browser.restore_selection() {
+                    this.list_scroll
+                        .scroll_to_item(index, ScrollStrategy::Nearest);
                 }
                 cx.notify();
             });
@@ -216,17 +238,39 @@ impl Shell {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
-        self.tree.clear();
-        self.selected = None;
-        self.expand(Path::new("").into(), cx);
+        self.browser.clear_directories();
+        let mut paths = self.browser.expanded.clone();
+        paths.insert(self.browser.current.clone());
+        for path in paths {
+            self.expand(path, cx);
+        }
         cx.notify();
     }
 
-    pub fn close(&mut self, cx: &mut Context<Self>) {
+    pub fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_index = self.browser.navigate(path.clone());
+        self.list_scroll = UniformListScrollHandle::new();
+        self.expand(path, cx);
+        if let Some(index) = selected_index {
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        self.narrow_inspector = false;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    fn reset_browser(&mut self) {
         self.generation += 1;
+        self.browser = Browser::default();
+        self.list_scroll = UniformListScrollHandle::new();
+        self.narrow_inspector = false;
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.open_request += 1;
+        self.reset_browser();
         self.project = None;
-        self.selected = None;
-        self.tree.clear();
         self.notice.clear();
         cx.notify();
     }

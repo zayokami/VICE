@@ -2,17 +2,14 @@ use crate::{
     NewProject, OpenProject,
     shell::{Page, Shell},
 };
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::{
     component::{
         ActiveTheme, Theme, ThemeMode,
         button::{Button, ButtonVariants},
-        resizable::{h_resizable, resizable_panel},
     },
+    prelude::FluentBuilder as _,
     *,
 };
-use std::path::{Path, PathBuf};
-use vice_core::EntryKind;
 
 fn column() -> Div {
     div().flex().flex_col().gap_2()
@@ -26,7 +23,7 @@ fn heading(title: impl Into<SharedString>) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .child(title.into())
 }
-fn action(
+pub(crate) fn action(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     cx: &Context<Shell>,
@@ -39,7 +36,7 @@ fn action(
 }
 
 impl Shell {
-    fn project_actions(&self, cx: &Context<Self>) -> Div {
+    pub(crate) fn project_actions(&self, cx: &Context<Self>) -> Div {
         row()
             .child(
                 action("new", "新建项目", cx, |shell, _, cx| {
@@ -177,143 +174,10 @@ impl Shell {
             .child(div().mt_4().child("本机设置与最近记录"))
             .child(self.store.0.display().to_string())
     }
-
-    fn tree_rows(&self, folder: &Path, depth: usize, rows: &mut Vec<Div>, cx: &Context<Self>) {
-        let Some(entries) = self.tree.get(folder) else {
-            return;
-        };
-        for entry in entries {
-            let path = entry.relative.clone();
-            let kind = entry.kind;
-            let expanded = self.tree.contains_key(&path);
-            let prefix = match kind {
-                EntryKind::Directory if expanded => "▾ ",
-                EntryKind::Directory => "▸ ",
-                EntryKind::Link => "↗ ",
-                EntryKind::File => "",
-            };
-            let label = format!("{prefix}{}", path.file_name().unwrap().to_string_lossy());
-            let key = SharedString::from(format!("entry:{}", path.display()));
-            let selected = self.selected.as_ref() == Some(&path);
-            let mut button = action(key, label, cx, move |shell, _, cx| {
-                shell.selected = Some(path.clone());
-                if kind == EntryKind::Directory {
-                    if shell.tree.contains_key(&path) {
-                        shell.tree.retain(|item, _| !item.starts_with(&path));
-                    } else {
-                        shell.expand(path.clone(), cx);
-                    }
-                }
-                cx.notify();
-            })
-            .ghost()
-            .toggled(selected);
-            if self.prefs.compact {
-                button = button.compact();
-            }
-            let relative = entry.relative.display().to_string();
-            rows.push(
-                div().child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "menu:{}",
-                            entry.relative.display()
-                        )))
-                        .pl(px((depth.min(10) * 12) as f32))
-                        .child(button)
-                        .context_menu(move |menu, _, _| {
-                            let relative = relative.clone();
-                            menu.item(PopupMenuItem::new("复制相对路径").on_click(
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        relative.clone(),
-                                    ))
-                                },
-                            ))
-                        }),
-                ),
-            );
-            if expanded {
-                self.tree_rows(&entry.relative, depth + 1, rows, cx);
-            }
-        }
-    }
-
-    fn workspace(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(project) = &self.project else {
-            return column()
-                .p_5()
-                .child(heading("工作区"))
-                .child("尚未打开项目。创建或打开项目后，即可浏览本地资源。")
-                .child(self.project_actions(cx))
-                .into_any_element();
-        };
-        let mut rows = Vec::new();
-        self.tree_rows(Path::new(""), 0, &mut rows, cx);
-        let selected = self.selected.clone().unwrap_or_else(PathBuf::new);
-        let explorer =
-            column()
-                .size_full()
-                .p_2()
-                .child(row().child("资源浏览器").child(
-                    action("refresh", "刷新", cx, |shell, _, cx| shell.refresh(cx)).compact(),
-                ))
-                .child(
-                    column()
-                        .id("tree-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .children(rows),
-                );
-        let info = column()
-            .p_4()
-            .child(heading(project.name.clone()))
-            .child("项目目录")
-            .child(project.root.display().to_string())
-            .child(div().mt_4().child("当前选择"))
-            .child(if selected.as_os_str().is_empty() {
-                "从左侧选择文件或展开目录。".into()
-            } else {
-                selected.display().to_string()
-            })
-            .child(
-                row()
-                    .child(action("copy", "复制相对路径", cx, |shell, _, cx| {
-                        if let Some(path) = &shell.selected {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                path.display().to_string(),
-                            ));
-                        }
-                    }))
-                    .child(action("close", "关闭项目", cx, |shell, _, cx| {
-                        shell.close(cx)
-                    })),
-            );
-        let owner = cx.weak_entity();
-        h_resizable("workspace-split")
-            .child(
-                resizable_panel()
-                    .size(px(self.prefs.explorer_width))
-                    .size_range(px(180.)..px(480.))
-                    .fixed()
-                    .child(explorer),
-            )
-            .child(resizable_panel().child(info))
-            .on_resize(move |state, _, cx| {
-                if let Some(width) = state.read(cx).sizes().first().copied() {
-                    let _ = owner.update(cx, |shell, cx| {
-                        shell.prefs.explorer_width = f32::from(width).clamp(180., 480.);
-                        shell.save_prefs(cx);
-                    });
-                }
-            })
-            .into_any_element()
-    }
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut nav = row()
             .flex_none()
             .px_3()
@@ -327,16 +191,33 @@ impl Render for Shell {
             (Page::Settings, "设置"),
         ] {
             nav = nav.child(
-                action(label, label, cx, move |shell, _, cx| {
+                action(label, label, cx, move |shell, window, cx| {
                     shell.page = page;
+                    shell.navigation_epoch += 1;
+                    if page == Page::Workspace && shell.project.is_some() {
+                        shell.narrow_inspector = false;
+                        window.focus(&shell.list_focus, cx);
+                    }
                     cx.notify();
                 })
                 .ghost()
                 .toggled(self.page == page),
             );
         }
+        if self.page == Page::Workspace
+            && self.project.is_some()
+            && window.viewport_size().width < px(760.)
+        {
+            nav = nav.child(
+                action("close-narrow", "关闭项目", cx, |shell, _, cx| {
+                    shell.close(cx)
+                })
+                .compact()
+                .ghost(),
+            );
+        }
         let content = match self.page {
-            Page::Workspace => self.workspace(cx),
+            Page::Workspace => self.workspace(window, cx),
             Page::Settings => self.settings(cx).into_any_element(),
             _ => self.projects(cx).into_any_element(),
         };
@@ -345,6 +226,11 @@ impl Render for Shell {
             .as_ref()
             .map(|project| project.name.as_str())
             .unwrap_or("未打开项目");
+        let scope = if self.page == Page::Workspace && self.project.is_some() {
+            self.scope()
+        } else {
+            format!("本地工作区   /   {status}")
+        };
         div()
             .key_context("Vice")
             .track_focus(&self.focus)
@@ -361,7 +247,14 @@ impl Render for Shell {
                     .id("content")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .when(
+                        self.page == Page::Workspace && self.project.is_some(),
+                        |container| container.overflow_hidden(),
+                    )
+                    .when(
+                        self.page != Page::Workspace || self.project.is_none(),
+                        |container| container.overflow_y_scroll(),
+                    )
                     .child(content),
             )
             .child(
@@ -372,11 +265,12 @@ impl Render for Shell {
                     .px_3()
                     .py_1()
                     .text_sm()
-                    .child(if self.notice.is_empty() {
-                        format!("本地工作区   /   {status}")
-                    } else {
-                        self.notice.clone()
-                    }),
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_h(px(24.))
+                    .child(scope)
+                    .child(self.notice.clone()),
             )
     }
 }

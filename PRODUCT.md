@@ -2,17 +2,17 @@
 
 <!-- impeccable:product-schema 1 -->
 
-## 平台与定位
+## Platform and purpose
 
-VICE 面向 Windows PC，是以开源为方向的本地 Mod 与资产工作台。Rust 核心处理项目和文件；桌面应用使用 GPUI 与 GPUI-Kit。GTA VI PC 是未来的重要适配目标，不是启动条件。OpenIV 是用户熟悉的参照，不代表 VICE 已兼容其格式或覆盖其功能。
+VICE is a local workbench for mods and assets on Windows PCs, with open source as a project goal. The Rust core handles projects and files. The desktop app uses GPUI and GPUI-Kit. GTA VI on PC is a major target for future support, but VICE can launch without it. OpenIV is a familiar reference point for users. VICE makes no claim to support OpenIV’s formats or match its features.
 
-## 用户与首要任务
+## Users and primary task
 
-首要用户是 Mod 作者。已确认的优先级是**资源浏览与核对**：进入项目目录，找到候选文件，根据名称、位置和可取得的属性确认它是不是所需资源，并复制路径继续工作。模型、纹理预览与编辑是主动进入的后续任务，不占默认工作区。
+Mod authors are the primary users. The confirmed priority is **browsing and verifying assets**. An author opens a project directory, finds a candidate file, checks its name, location, and available properties to confirm it is the right asset, then copies its path to continue working. Previewing and editing models or textures are follow-up tasks that authors open explicitly. They take up no space in the default workspace.
 
-## 能力边界
+## Scope
 
-- 当前可创建／打开本地项目、浏览目录、复制相对路径、恢复偏好和最近记录。打开项目不意味着获准修改项目中的资产。
-- 普通目录无需游戏安装或解析器即可工作。未知格式仍可作为文件定位和核对；不可用的数据不推测。
-- 核对依赖可追溯的路径、明确的范围和可复制的值，不依赖缩略图或装饰性文件类型颜色。
-- Windows 桌面交互、键盘操作、中文文件名与混合语言路径属于基本使用场景。具体工作台规范见同目录 DESIGN.md。
+- Users can create and open local projects, browse directories, compare file sizes and modification times, copy relative paths, and restore preferences and recent projects. Opening a project does not modify its assets.
+- Ordinary directories work without a game installation or a parser. Users can still locate and check files in unknown formats. When data is unavailable, VICE does not guess.
+- Asset verification relies on traceable paths, a clear indication of which directory is in scope, and values users can copy. It must work without thumbnails or decorative file-type colors.
+- Windows desktop interaction, keyboard use, Chinese filenames, and mixed-language paths are basic use cases. The workbench specification is in [DESIGN.md](DESIGN.md).

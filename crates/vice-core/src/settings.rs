@@ -9,6 +9,8 @@ pub struct Preferences {
     pub dark: bool,
     pub compact: bool,
     pub explorer_width: f32,
+    #[serde(default = "default_inspector_width")]
+    pub inspector_width: f32,
     pub default_directory: Option<PathBuf>,
 }
 
@@ -17,10 +19,15 @@ impl Default for Preferences {
         Self {
             dark: true,
             compact: false,
-            explorer_width: 280.,
+            explorer_width: 240.,
+            inspector_width: default_inspector_width(),
             default_directory: None,
         }
     }
+}
+
+fn default_inspector_width() -> f32 {
+    280.
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +96,7 @@ impl SettingsStore {
     pub fn preferences(&self) -> io::Result<Preferences> {
         let mut prefs: Preferences = self.read("settings.json")?;
         prefs.explorer_width = prefs.explorer_width.clamp(180., 480.);
+        prefs.inspector_width = prefs.inspector_width.clamp(220., 420.);
         Ok(prefs)
     }
     pub fn save_preferences(&self, value: &Preferences) -> io::Result<()> {

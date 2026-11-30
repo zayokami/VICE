@@ -1,5 +1,9 @@
+mod browser;
 mod shell;
 mod views;
+mod workspace;
+#[cfg(test)]
+mod workspace_test;
 
 use gpui_kit::{
     component::{Theme, ThemeMode},
