@@ -8,8 +8,9 @@ use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     component::{
-        Icon,
+        Icon, Sizable,
         button::{Button, ButtonVariants},
+        input::{Escape, Input},
         menu::{ContextMenuExt, PopupMenuItem},
         resizable::{h_resizable, resizable_panel},
     },
@@ -150,11 +151,20 @@ fn table_row(name: Div, kind: Div, size: Div, time: Option<Div>) -> Div {
 }
 
 impl Shell {
+    fn asset_count(&self, total: usize) -> String {
+        let total = item_count(total);
+        if self.browser.filter().is_empty() {
+            total
+        } else {
+            format!("{} of {total}", self.browser.visible_len())
+        }
+    }
+
     pub fn scope(&self) -> String {
         match self.browser.folders.get(&self.browser.current) {
             Some(Directory::Ready(rows)) => format!(
                 "Current folder · {}, {} selected",
-                item_count(rows.len()),
+                self.asset_count(rows.len()),
                 usize::from(self.browser.selected.is_some())
             ),
             Some(Directory::Failed(_)) => "Couldn’t read folder".into(),
@@ -286,7 +296,7 @@ impl Shell {
     }
 
     fn asset_row(&self, index: usize, show_time: bool, ink: Ink, cx: &Context<Self>) -> AnyElement {
-        let entry = &self.browser.rows()[index];
+        let entry = self.browser.visible_row(index).unwrap();
         let path = entry.relative.clone();
         let copy = path.display().to_string();
         let kind_label = kind(entry);
@@ -424,6 +434,13 @@ impl Shell {
                     }))
                     .child(crumbs)
                     .child(utility(
+                        "filter-assets",
+                        IconName::Search,
+                        "Filter filenames in this folder (Ctrl+F)",
+                        cx,
+                        |shell, window, cx| shell.focus_asset_filter(window, cx),
+                    ))
+                    .child(utility(
                         "refresh",
                         IconName::RefreshCw,
                         "Refresh",
@@ -474,12 +491,41 @@ impl Shell {
                                     .flex_none()
                                     .text_size(px(12.))
                                     .text_color(ink.quiet)
-                                    .child(item_count(entries.len())),
+                                    .child(self.asset_count(entries.len())),
                             ),
                             _ => row,
                         },
                     ),
-            );
+            )
+            .when_some(self.asset_filter.as_ref(), |body, filter| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .px(px(14.))
+                        .pb_2()
+                        .on_action(cx.listener(|shell, _: &Escape, window, cx| {
+                            shell.close_asset_filter(window, cx)
+                        }))
+                        .child(
+                            Input::new(&filter.input)
+                                .id("asset-filter-input")
+                                .aria_label("Filter filenames in this folder")
+                                .small()
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(utility(
+                            "close-filter",
+                            IconName::Close,
+                            "Clear and close filter (Esc)",
+                            cx,
+                            |shell, window, cx| shell.close_asset_filter(window, cx),
+                        )),
+                )
+            });
         let header = table_row(
             div().child("Name"),
             div().child("Type").debug_selector(|| "header-kind".into()),
@@ -496,10 +542,10 @@ impl Shell {
         .line_height(px(16.))
         .text_color(ink.quiet);
         let contents = match self.browser.folders.get(path) {
-            Some(Directory::Ready(entries)) if !entries.is_empty() => {
+            Some(Directory::Ready(_)) if self.browser.visible_len() > 0 => {
                 let list = uniform_list(
                     "assets",
-                    entries.len(),
+                    self.browser.visible_len(),
                     cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
                         range
                             .map(|index| shell.asset_row(index, show_time, ink, cx))
@@ -517,12 +563,20 @@ impl Shell {
                     .child(header)
                     .child(list)
             }
-            Some(Directory::Ready(_)) => div().child(header).child(
+            Some(Directory::Ready(entries)) => {
                 div()
-                    .p_4()
-                    .text_color(ink.quiet)
-                    .child("This folder is empty."),
-            ),
+                    .child(header)
+                    .child(
+                        div()
+                            .p_4()
+                            .text_color(ink.quiet)
+                            .child(if entries.is_empty() {
+                                "This folder is empty."
+                            } else {
+                                "No filenames match this filter."
+                            }),
+                    )
+            }
             Some(Directory::Failed(error)) => div()
                 .p_4()
                 .child(format!("Couldn’t read folder: {error}"))
@@ -545,6 +599,9 @@ impl Shell {
                 .focus_visible(move |style| style.border_color(ink.focus))
                 .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
+                        "escape" if shell.asset_filter.is_some() => {
+                            shell.close_asset_filter(window, cx);
+                        }
                         "up" | "down" => {
                             if let Some(index) = shell.browser.step(event.keystroke.key == "down") {
                                 shell

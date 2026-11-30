@@ -1,7 +1,8 @@
 use crate::shell::{Page, Shell};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Entity, MouseButton, MouseDownEvent, MouseUpEvent,
-    Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Entity, Focusable, MouseButton, MouseDownEvent,
+    MouseUpEvent, Point, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px,
+    size,
     test::{TestEventExt, TestWindowExt},
 };
 use std::{fs, path::Path};
@@ -212,6 +213,98 @@ fn keyboard_selection_scrolls_to_a_virtual_row(cx: &mut TestAppContext) {
         assert_eq!(shell.read(cx).browser.selected.as_ref(), Some(&last));
     })
     .unwrap();
+}
+
+fn assert_visible_assets(shell: &Entity<Shell>, cx: &App, expected: &[&Path]) {
+    let browser = &shell.read(cx).browser;
+    assert_eq!(browser.visible_len(), expected.len());
+    for (index, &path) in expected.iter().enumerate() {
+        assert_eq!(browser.visible_row(index).unwrap().relative, path);
+    }
+}
+
+#[gpui_kit::test]
+fn toolbar_filter_routes_list_keys_to_matching_assets(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 13);
+    let first = Path::new("assets").join("shot-02.dat");
+    let second = Path::new("assets").join("shot-12.dat");
+    fs::write(temp.path().join("demo").join(&second), "twelfth shot").unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.click("filter-assets", cx);
+        let filter = shell.read(cx).asset_filter.as_ref().unwrap();
+        assert!(filter.input.focus_handle(cx).is_focused(window));
+        window.input("2.DaT", cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert_visible_assets(&shell, cx, &[&first, &second]);
+        window.press("enter", cx);
+    });
+    view.update(|window, cx| {
+        assert!(shell.read(cx).list_focus.is_focused(window));
+        window.press("down", cx);
+        assert_eq!(shell.read(cx).browser.selected.as_ref(), Some(&first));
+        window.press("down", cx);
+        assert_eq!(shell.read(cx).browser.selected.as_ref(), Some(&second));
+        window.press("up", cx);
+        assert_eq!(shell.read(cx).browser.selected.as_ref(), Some(&first));
+        window.press("ctrl-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            first.to_str()
+        );
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert!(shell.read(cx).show_editor);
+        window.press("ctrl-a", cx);
+        window.press("ctrl-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("twelfth shot")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn shortcut_filter_restores_all_assets_on_escape_and_close(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 3);
+    let all = [
+        Path::new("assets/shot-00.dat"),
+        Path::new("assets/shot-01.dat"),
+        Path::new("assets/shot-02.dat"),
+    ];
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        assert!(shell.read(cx).list_focus.is_focused(window));
+        window.press("ctrl-f", cx);
+        let filter = shell.read(cx).asset_filter.as_ref().unwrap();
+        assert!(filter.input.focus_handle(cx).is_focused(window));
+        window.input("01", cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert_visible_assets(&shell, cx, &[all[1]]);
+        window.press("escape", cx);
+    });
+    view.update(|window, cx| {
+        assert!(shell.read(cx).list_focus.is_focused(window));
+        assert!(window.try_find("close-filter").is_none());
+        assert_visible_assets(&shell, cx, &all);
+        window.press("ctrl-f", cx);
+        window.input("assets", cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert_visible_assets(&shell, cx, &[]);
+        window.click("close-filter", cx);
+    });
+    view.update(|_, cx| assert_visible_assets(&shell, cx, &all));
 }
 
 #[gpui_kit::test]
@@ -606,4 +699,43 @@ fn cancelling_window_close_restores_the_dirty_editor_from_home(cx: &mut TestAppC
     window.update(|window, cx| window.press("ctrl-s", cx));
     cx.run_until_parked();
     assert_eq!(fs::read(path).unwrap(), b"assetxy");
+}
+
+#[gpui_kit::test]
+fn workspace_navigation_requires_a_selected_game(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        for (label, page) in [("Projects", Page::Projects), ("Settings", Page::Settings)] {
+            window.click(label, cx);
+            assert!(shell.read(cx).page == page);
+            let workspace = window.find("Workspace");
+            assert!(workspace.visible());
+            assert_eq!(workspace.disabled(), Some(true));
+            window.click("Workspace", cx);
+            assert!(shell.read(cx).page == page);
+        }
+
+        // Tab from Home skips Workspace until a game has been selected.
+        window.focus(&shell.read(cx).focus.clone(), cx);
+        window.press("tab", cx);
+        assert_eq!(window.find("Home").focused(), Some(true));
+        window.press("tab", cx);
+        assert_eq!(window.find("Projects").focused(), Some(true));
+        window.press("enter", cx);
+        assert!(shell.read(cx).page == Page::Projects);
+
+        window.click("Home", cx);
+        window.click("game-generic", cx);
+        assert!(shell.read(cx).project.is_none());
+        window.click("Settings", cx);
+        assert_eq!(window.find("Workspace").disabled(), None);
+        window.focus(&shell.read(cx).focus.clone(), cx);
+        window.press("tab", cx);
+        window.press("tab", cx);
+        assert_eq!(window.find("Workspace").focused(), Some(true));
+        window.press("enter", cx);
+        assert!(shell.read(cx).page == Page::Workspace);
+    })
+    .unwrap();
 }

@@ -1,11 +1,11 @@
 use crate::{
-    NewProject, OpenProject,
+    FilterAssets, NewProject, OpenProject,
     shell::{Page, Shell},
     style::{Ink, apply_theme, meta_font, ui_font},
 };
 use gpui_kit::{
     component::{
-        Icon, IconName, Sizable, TitleBar,
+        Disableable, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         radio::RadioGroup,
     },
@@ -58,12 +58,15 @@ pub(crate) fn action(
 }
 
 impl Shell {
+    fn can_navigate_to(&self, page: Page) -> bool {
+        page != Page::Workspace || self.selected_game.is_some()
+    }
+
     fn navigate_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = if page == Page::Workspace && self.selected_game.is_none() {
-            Page::Home
-        } else {
-            page
-        };
+        if !self.can_navigate_to(page) {
+            return;
+        }
+        self.page = page;
         self.navigation_epoch += 1;
         self.focus_workspace(window, cx);
         cx.notify();
@@ -118,17 +121,21 @@ impl Shell {
             (Page::Projects, "Projects"),
         ] {
             let selected = self.page == page;
+            let enabled = self.can_navigate_to(page);
             let inset = px(if width < 760. { 10. } else { 13. });
             let button = action(label, label, cx, move |shell, window, cx| {
                 shell.navigate_to(page, window, cx)
             })
             .ghost()
+            .disabled(!enabled)
             // Exclude the button from the Kit title bar's native caption hit test.
             .occlude()
             .rounded(px(0.))
             .h_full()
             .px(inset)
-            .text_color(if selected { ink.text } else { ink.quiet })
+            .when(enabled, |b| {
+                b.text_color(if selected { ink.text } else { ink.quiet })
+            })
             .when(selected, |b| b.font_weight(FontWeight::SEMIBOLD));
             bar = bar.child(div().h_full().mr(px(3.)).relative().child(button).when(
                 selected,
@@ -603,8 +610,15 @@ impl Render for Shell {
                 .into_any_element(),
         };
         div()
-            .key_context("Vice")
+            .key_context(if workspace && !self.show_editor {
+                "Vice AssetBrowser"
+            } else {
+                "Vice"
+            })
             .track_focus(&self.focus)
+            .on_action(cx.listener(|shell, _: &FilterAssets, window, cx| {
+                shell.focus_asset_filter(window, cx)
+            }))
             .on_action(cx.listener(|shell, _: &NewProject, _, cx| shell.pick(true, cx)))
             .on_action(cx.listener(|shell, _: &OpenProject, _, cx| shell.pick(false, cx)))
             .size_full()

@@ -24,6 +24,8 @@ The manifest travels with the project. Preferences and recent projects stay on y
 
 ## Inspect assets
 
+Press **Ctrl+F** in the asset browser to filter the current folder. Type part of a filename or an extension such as `.dds`. Matching ignores case and includes folders. Press **Enter** to move focus to the results, then use the arrow keys to select a match. **Esc** clears the filter. Refresh keeps the query, and entering another folder starts with its full listing.
+
 Use **Up** and **Down** in the file list to compare entries without leaving the keyboard. The inspector shows the selected path, file size in bytes, and last modification time in UTC. Press **Ctrl+C** to copy the selected entry’s project-relative path. In a narrow window, open **Properties** to inspect a file and return to the same selection.
 
 See [DESIGN.md](DESIGN.md) for the workspace specification and [PRODUCT.md](PRODUCT.md) for the product scope.

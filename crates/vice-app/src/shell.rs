@@ -1,6 +1,9 @@
 use crate::browser::{Browser, Directory};
 use crate::editor::Editor;
-use gpui_kit::*;
+use gpui_kit::{
+    component::input::{InputEvent, InputState},
+    *,
+};
 use std::path::{Path, PathBuf};
 use vice_core::{Game, Preferences, Project, Recent, SettingsStore};
 
@@ -19,12 +22,18 @@ pub enum CompactPane {
     Inspector,
 }
 
+pub struct AssetFilterInput {
+    pub input: Entity<InputState>,
+    _events: Subscription,
+}
+
 pub struct Shell {
     pub page: Page,
     pub focus: FocusHandle,
     pub selected_game: Option<Game>,
     pub project: Option<Project>,
     pub browser: Browser,
+    pub asset_filter: Option<AssetFilterInput>,
     pub editor: Option<Entity<Editor>>,
     pub show_editor: bool,
     close_prompt_pending: bool,
@@ -79,6 +88,7 @@ impl Shell {
             selected_game: None,
             project: None,
             browser: Browser::default(),
+            asset_filter: None,
             editor: None,
             show_editor: false,
             close_prompt_pending: false,
@@ -291,9 +301,7 @@ impl Shell {
                     Ok(entries) => Directory::Ready(entries),
                     Err(err) => Directory::Failed(err.to_string()),
                 };
-                let is_current = path == this.browser.current;
-                this.browser.set_directory(path, listing);
-                if is_current && let Some(index) = this.browser.restore_selection() {
+                if let Some(index) = this.browser.set_directory(path, listing) {
                     this.list_scroll
                         .scroll_to_item(index, ScrollStrategy::Nearest);
                 }
@@ -317,6 +325,9 @@ impl Shell {
     pub fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.show_editor = false;
         self.text_request += 1;
+        if self.browser.current != path {
+            self.asset_filter = None;
+        }
         let selected_index = self.browser.navigate(path.clone());
         self.list_scroll = UniformListScrollHandle::new();
         self.expand(path, cx);
@@ -335,8 +346,47 @@ impl Shell {
         self.show_editor = false;
         self.generation += 1;
         self.browser = Browser::default();
+        self.asset_filter = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
+    }
+
+    pub fn focus_asset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compact_pane = CompactPane::Content;
+        let filter = self.asset_filter.get_or_insert_with(|| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by filename…"));
+            let events =
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    |shell, input, event, window, cx| match event {
+                        InputEvent::Change => shell.apply_asset_filter(&input.read(cx).value(), cx),
+                        InputEvent::PressEnter { .. } => window.focus(&shell.list_focus, cx),
+                        _ => {}
+                    },
+                );
+            AssetFilterInput {
+                input,
+                _events: events,
+            }
+        });
+        window.focus(&filter.input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn apply_asset_filter(&mut self, query: &str, cx: &mut Context<Self>) {
+        let selected = self.browser.set_filter(query);
+        if self.browser.visible_len() > 0 {
+            self.list_scroll
+                .scroll_to_item(selected.unwrap_or(0), ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    pub fn close_asset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asset_filter = None;
+        self.apply_asset_filter("", cx);
+        window.focus(&self.list_focus, cx);
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {

@@ -14,12 +14,13 @@ use shell::Shell;
 use std::path::PathBuf;
 use vice_core::SettingsStore;
 
-gpui_kit::actions!(vice, [NewProject, OpenProject]);
+gpui_kit::actions!(vice, [NewProject, OpenProject, FilterAssets]);
 
 fn bind_project_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-n", NewProject, Some("Vice")),
         KeyBinding::new("ctrl-o", OpenProject, Some("Vice")),
+        KeyBinding::new("ctrl-f", FilterAssets, Some("AssetBrowser")),
     ]);
 }
 

@@ -30,6 +30,9 @@ pub struct Browser {
     pub current: PathBuf,
     pub selected: Option<PathBuf>,
     selected_index: Option<usize>,
+    filter: String,
+    // Raw row indices in listing order. An empty filter indexes rows directly.
+    visible_indices: Vec<usize>,
     pub folders: BTreeMap<PathBuf, Directory>,
     pub expanded: BTreeSet<PathBuf>,
     tree_rows: OnceCell<Rc<[TreeRow]>>,
@@ -76,15 +79,24 @@ impl Browser {
         });
     }
 
-    pub fn set_directory(&mut self, path: PathBuf, directory: Directory) {
+    pub fn set_directory(&mut self, path: PathBuf, directory: Directory) -> Option<usize> {
         if self.expanded.contains(&path) {
             self.tree_rows.take();
         }
+        let is_current = path == self.current;
         self.folders.insert(path, directory);
+        if is_current {
+            self.rebuild_visible_indices();
+            self.restore_selection()
+        } else {
+            None
+        }
     }
 
     pub fn clear_directories(&mut self) {
         self.folders.clear();
+        self.visible_indices.clear();
+        self.selected_index = None;
         self.tree_rows.take();
     }
 
@@ -106,21 +118,70 @@ impl Browser {
         }
     }
 
-    fn cached_index(&self, rows: &[Entry]) -> Option<usize> {
-        let index = self.selected_index?;
-        let entry = rows.get(index)?;
-        (self.selected.as_ref() == Some(&entry.relative)).then_some(index)
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn set_filter(&mut self, query: &str) -> Option<usize> {
+        if self.filter() != query {
+            query.clone_into(&mut self.filter);
+            self.rebuild_visible_indices();
+        }
+        self.restore_selection()
+    }
+
+    fn rebuild_visible_indices(&mut self) {
+        self.visible_indices.clear();
+        if self.filter.is_empty() {
+            return;
+        }
+        let query = self.filter.to_lowercase();
+        let matches = |path: &Path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&query))
+        };
+        if let Some(Directory::Ready(rows)) = self.folders.get(&self.current) {
+            self.visible_indices.extend(
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| matches(&entry.relative).then_some(index)),
+            );
+        } else if self.selected.as_deref().is_some_and(|path| !matches(path)) {
+            // A query edit can hide the pending selection even during a refresh.
+            self.selected = None;
+        }
+    }
+
+    pub fn visible_len(&self) -> usize {
+        if self.filter.is_empty() {
+            self.rows().len()
+        } else {
+            self.visible_indices.len()
+        }
+    }
+
+    pub fn visible_row(&self, index: usize) -> Option<&Entry> {
+        let raw_index = if self.filter.is_empty() {
+            index
+        } else {
+            *self.visible_indices.get(index)?
+        };
+        self.rows().get(raw_index)
+    }
+
+    fn cached_index(&self) -> Option<usize> {
+        self.selection()?;
+        self.selected_index
     }
 
     pub fn selection(&self) -> Option<&Entry> {
-        let rows = self.rows();
-        rows.get(self.cached_index(rows)?)
+        self.visible_row(self.selected_index?)
+            .filter(|entry| self.selected.as_ref() == Some(&entry.relative))
     }
 
     pub fn select(&mut self, index: usize, path: PathBuf) {
         if self
-            .rows()
-            .get(index)
+            .visible_row(index)
             .is_some_and(|entry| entry.relative == path)
         {
             self.selected = Some(path);
@@ -128,8 +189,8 @@ impl Browser {
         }
     }
 
-    pub fn restore_selection(&mut self) -> Option<usize> {
-        if let Some(index) = self.cached_index(self.rows()) {
+    fn restore_selection(&mut self) -> Option<usize> {
+        if let Some(index) = self.cached_index() {
             return Some(index);
         }
         self.selected_index = None;
@@ -137,7 +198,13 @@ impl Browser {
         let Some(Directory::Ready(rows)) = self.folders.get(&self.current) else {
             return None;
         };
-        self.selected_index = rows.iter().position(|entry| &entry.relative == path);
+        self.selected_index = if self.filter.is_empty() {
+            rows.iter().position(|entry| &entry.relative == path)
+        } else {
+            self.visible_indices
+                .iter()
+                .position(|&index| &rows[index].relative == path)
+        };
         if self.selected_index.is_none() {
             self.selected = None;
         }
@@ -146,7 +213,7 @@ impl Browser {
 
     pub fn navigate(&mut self, path: PathBuf) -> Option<usize> {
         if self.current == path {
-            return self.cached_index(self.rows());
+            return self.cached_index();
         }
         self.selected = self
             .current
@@ -158,19 +225,19 @@ impl Browser {
             self.set_expanded(ancestor, true);
         }
         self.current = path;
-        self.restore_selection()
+        self.set_filter("")
     }
 
     pub fn step(&mut self, down: bool) -> Option<usize> {
-        let rows = self.rows();
-        let last = rows.len().checked_sub(1)?;
-        let next = match (self.cached_index(rows), down) {
+        let last = self.visible_len().checked_sub(1)?;
+        let next = match (self.cached_index(), down) {
             (Some(index), true) => (index + 1).min(last),
             (Some(index), false) => index.saturating_sub(1),
             (None, true) => 0,
             (None, false) => last,
         };
-        self.select(next, rows[next].relative.clone());
+        self.selected = Some(self.visible_row(next)?.relative.clone());
+        self.selected_index = Some(next);
         Some(next)
     }
 }
@@ -188,6 +255,132 @@ mod tests {
             modified: None,
             metadata_error: None,
         }
+    }
+
+    #[test]
+    fn filter_matches_unicode_basenames_and_leaves_tree_and_raw_rows_intact() {
+        let mut browser = Browser::default();
+        let folder = Path::new("über");
+        browser.set_directory(
+            PathBuf::new(),
+            Directory::Ready(vec![entry("über", EntryKind::Directory)]),
+        );
+        browser.navigate(folder.into());
+        browser.set_directory(
+            folder.into(),
+            Directory::Ready(vec![
+                entry("über/other", EntryKind::Directory),
+                entry("über/GrÜBER", EntryKind::Directory),
+                entry("über/notes.txt", EntryKind::File),
+                entry("über/überblick.txt", EntryKind::File),
+            ]),
+        );
+        let tree = browser.tree_rows();
+        assert_eq!(tree.len(), 4);
+
+        assert_eq!(browser.set_filter("ÜbE"), None);
+        assert_eq!(browser.filter(), "ÜbE");
+        assert_eq!(browser.rows().len(), 4);
+        assert_eq!(browser.visible_len(), 2);
+        assert!(std::ptr::eq(
+            browser.visible_row(0).unwrap(),
+            &browser.rows()[1]
+        ));
+        assert!(std::ptr::eq(
+            browser.visible_row(1).unwrap(),
+            &browser.rows()[3]
+        ));
+        assert!(browser.visible_row(2).is_none());
+        assert!(Rc::ptr_eq(&tree, &browser.tree_rows()));
+    }
+
+    #[test]
+    fn selection_uses_visible_indices_and_typing_never_picks_a_replacement() {
+        let mut browser = Browser::default();
+        browser.set_directory(
+            PathBuf::new(),
+            Directory::Ready(vec![
+                entry("intro.txt", EntryKind::File),
+                entry("day.png", EntryKind::File),
+                entry("notes.txt", EntryKind::File),
+                entry("night.png", EntryKind::File),
+            ]),
+        );
+        browser.select(3, "night.png".into());
+        assert_eq!(browser.set_filter(".PNG"), Some(1));
+        assert_eq!(browser.navigate(PathBuf::new()), Some(1));
+        assert_eq!(browser.filter(), ".PNG");
+        browser.select(0, "intro.txt".into());
+        assert_eq!(
+            browser.selection().unwrap().relative,
+            Path::new("night.png")
+        );
+        assert_eq!(browser.step(false), Some(0));
+        assert_eq!(browser.selection().unwrap().relative, Path::new("day.png"));
+        browser.select(1, "night.png".into());
+        assert_eq!(browser.set_filter(""), Some(3));
+
+        assert_eq!(browser.set_filter("txt"), None);
+        assert!(browser.selected.is_none());
+        assert!(browser.selection().is_none());
+        assert_eq!(browser.set_filter(".png"), None);
+        assert_eq!(browser.step(true), Some(0));
+        assert_eq!(browser.step(true), Some(1));
+        assert_eq!(browser.step(true), Some(1));
+        assert_eq!(browser.set_filter("missing"), None);
+        assert_eq!(browser.visible_len(), 0);
+        assert_eq!(browser.step(false), None);
+        assert_eq!(browser.set_filter("txt"), None);
+        assert_eq!(browser.step(false), Some(1));
+        assert_eq!(
+            browser.selection().unwrap().relative,
+            Path::new("notes.txt")
+        );
+    }
+
+    #[test]
+    fn refresh_restores_the_visible_index_and_changing_folder_resets_the_query() {
+        let mut browser = Browser::default();
+        let folder = Path::new("assets");
+        browser.navigate(folder.into());
+        browser.set_directory(
+            folder.into(),
+            Directory::Ready(vec![entry("assets/scene.txt", EntryKind::File)]),
+        );
+        browser.set_filter(".txt");
+        browser.step(true);
+        browser.clear_directories();
+        browser.set_directory(folder.into(), Directory::Loading);
+        assert_eq!(browser.visible_len(), 0);
+        assert!(browser.visible_row(0).is_none());
+        assert!(browser.selection().is_none());
+        browser.set_directory(
+            PathBuf::new(),
+            Directory::Ready(vec![entry("assets", EntryKind::Directory)]),
+        );
+        assert_eq!(browser.restore_selection(), None);
+        browser.set_directory(
+            folder.into(),
+            Directory::Ready(vec![
+                entry("assets/audio", EntryKind::Directory),
+                entry("assets/intro.txt", EntryKind::File),
+                entry("assets/scene.txt", EntryKind::File),
+            ]),
+        );
+        assert_eq!(browser.filter(), ".txt");
+        assert_eq!(browser.visible_len(), 2);
+        assert_eq!(
+            browser.selection().unwrap().relative,
+            Path::new("assets/scene.txt")
+        );
+        assert_eq!(browser.restore_selection(), Some(1));
+
+        browser.set_directory(folder.into(), Directory::Loading);
+        assert_eq!(browser.set_filter("audio"), None);
+        assert!(browser.selected.is_none());
+        assert_eq!(browser.navigate(PathBuf::new()), Some(0));
+        assert!(browser.filter().is_empty());
+        assert_eq!(browser.selection().unwrap().relative, folder);
     }
 
     #[test]
