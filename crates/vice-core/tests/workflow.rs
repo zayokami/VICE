@@ -1,6 +1,8 @@
 use std::{fs, io::ErrorKind, path::Path};
 use tempfile::tempdir;
-use vice_core::{EntryKind, Game, MANIFEST, Preferences, Project, Recent, SettingsStore};
+use vice_core::{
+    EntryKind, Game, MANIFEST, Preferences, Project, Recent, SettingsStore, VicepfView,
+};
 
 const LEGACY: &str = "vice.project.json";
 const LEGACY_JSON: &[u8] = br#"{ "schemaVersion": 1, "projectId": "00112233-4455-6677-8899-aabbccddeeff", "name": "Old project" }
@@ -36,6 +38,66 @@ fn moved_project_reopens_its_renamed_manifest_without_rewriting_it() {
     assert_eq!(history[0].path, renamed);
     assert_eq!(Project::open(&history[0].path).unwrap().game, Game::GtaVi);
     assert_eq!(fs::read(renamed).unwrap(), bytes);
+}
+
+#[test]
+fn vicepf_view_borrows_uuid_and_utf8_name_even_from_an_unaligned_slice() {
+    let dir = tempdir().unwrap();
+    let project = Project::create_for_game(&dir.path().join("café"), Game::GtaVi).unwrap();
+    let mut buffer = vec![0];
+    buffer.extend(fs::read(&project.manifest_path).unwrap());
+    let record = &buffer[1..];
+    let view = VicepfView::parse(record).unwrap();
+    assert_eq!(view.id, &project.id);
+    assert_eq!(view.id.as_bytes().as_ptr(), record[8..].as_ptr());
+    assert_eq!(view.name, "café");
+    assert_eq!(view.name.as_ptr(), record[26..].as_ptr());
+    assert_eq!(view.game, Game::GtaVi);
+}
+
+#[cfg(windows)]
+#[test]
+fn mapped_vicepf_denies_writers_only_while_the_view_is_in_use() {
+    use std::fs::OpenOptions;
+    use vice_core::with_vicepf;
+    use windows_sys::Win32::{
+        Foundation::ERROR_SHARING_VIOLATION,
+        System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery},
+    };
+
+    let dir = tempdir().unwrap();
+    let project = Project::create(&dir.path().join("harbor")).unwrap();
+    let path = &project.manifest_path;
+    let open_writer = || OpenOptions::new().write(true).open(path);
+    with_vicepf(path, |view| {
+        let mut region = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: The address belongs to the live view and region is a valid output buffer.
+        let written = unsafe {
+            VirtualQuery(
+                view.name.as_ptr().cast(),
+                &mut region,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_eq!(written, size_of::<MEMORY_BASIC_INFORMATION>());
+        assert_eq!(region.Type, MEM_MAPPED);
+        assert_eq!(region.Protect, PAGE_READONLY);
+        assert_eq!(view.name, "harbor");
+        assert_eq!(view.id, &project.id);
+        assert_eq!(
+            open_writer().unwrap_err().raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32)
+        );
+        assert_eq!(Project::open(path).unwrap().id, project.id);
+    })
+    .unwrap();
+    let writer = open_writer().unwrap();
+    assert_eq!(
+        Project::open(path).unwrap_err().raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION as i32)
+    );
+    drop(writer);
+    assert_eq!(Project::open(path).unwrap().id, project.id);
 }
 
 #[test]

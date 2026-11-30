@@ -7550,6 +7550,7 @@ dependencies = [
 name = "vice-core"
 version = "0.1.0"
 dependencies = [
+ "memmap2",
  "rustix",
  "serde",
  "serde_json",

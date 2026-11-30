@@ -81,8 +81,7 @@ fn invalid_manifest(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn read_manifest(path: &Path) -> io::Result<Vec<u8>> {
-    let mut options = fs::File::options();
+fn open_manifest(path: &Path, mut options: fs::OpenOptions) -> io::Result<(fs::File, usize)> {
     options.read(true);
     #[cfg(windows)]
     {
@@ -113,42 +112,95 @@ fn read_manifest(path: &Path) -> io::Result<Vec<u8>> {
             "The project manifest must be a regular file.",
         ));
     }
-    let too_large = || invalid_manifest("The project manifest exceeds the 64 KiB limit.");
     if metadata.len() > MAX_MANIFEST_BYTES as u64 {
-        return Err(too_large());
+        return Err(invalid_manifest(
+            "The project manifest exceeds the 64 KiB limit.",
+        ));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    Ok((file, metadata.len() as usize))
+}
+
+fn read_manifest(path: &Path) -> io::Result<Vec<u8>> {
+    let (file, len) = open_manifest(path, fs::File::options())?;
+    let mut bytes = Vec::with_capacity(len);
     file.take(MAX_MANIFEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(too_large());
+        return Err(invalid_manifest(
+            "The project manifest exceeds the 64 KiB limit.",
+        ));
     }
     Ok(bytes)
 }
 
-fn decode_vicepf(bytes: &[u8]) -> io::Result<(Uuid, Game, String)> {
-    let (header, name) = bytes
-        .split_first_chunk::<HEADER_LEN>()
-        .ok_or_else(|| invalid_manifest("Incomplete VICEPF header."))?;
-    if !header.starts_with(MAGIC) {
-        return Err(invalid_manifest("Invalid VICEPF signature."));
+/// A validated VICEPF record whose variable-length data and UUID borrow the input bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct VicepfView<'a> {
+    pub id: &'a Uuid,
+    pub game: Game,
+    pub name: &'a str,
+}
+
+impl<'a> VicepfView<'a> {
+    /// Parses a complete v1 record from a byte slice, including a slice of a memory map.
+    pub fn parse(bytes: &'a [u8]) -> io::Result<Self> {
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(invalid_manifest(
+                "The project manifest exceeds the 64 KiB limit.",
+            ));
+        }
+        let (header, name) = bytes
+            .split_first_chunk::<HEADER_LEN>()
+            .ok_or_else(|| invalid_manifest("Incomplete VICEPF header."))?;
+        if !header.starts_with(MAGIC) {
+            return Err(invalid_manifest("Invalid VICEPF signature."));
+        }
+        if header[6] != VERSION {
+            return Err(invalid_manifest("Unsupported VICEPF version."));
+        }
+        let game = match header[7] {
+            0 => Game::Generic,
+            1 => Game::GtaVi,
+            _ => return Err(invalid_manifest("Unknown VICEPF game identifier.")),
+        };
+        let id = Uuid::from_bytes_ref(header[8..24].try_into().unwrap());
+        if name.len() != usize::from(u16::from_le_bytes([header[24], header[25]])) {
+            return Err(invalid_manifest("Incorrect VICEPF project name length."));
+        }
+        let name = std::str::from_utf8(name)
+            .map_err(|_| invalid_manifest("The project name is not valid UTF-8."))?;
+        if name.trim().is_empty() {
+            return Err(invalid_manifest("The project name is missing."));
+        }
+        Ok(Self { id, game, name })
     }
-    if header[6] != VERSION {
-        return Err(invalid_manifest("Unsupported VICEPF version."));
-    }
-    let game = match header[7] {
-        0 => Game::Generic,
-        1 => Game::GtaVi,
-        _ => return Err(invalid_manifest("Unknown VICEPF game identifier.")),
+}
+
+/// Inspects a binary project record. On Windows the view borrows read-only mapped pages.
+/// Other platforms read a bounded snapshot so independent writers cannot invalidate the view.
+pub fn with_vicepf<R>(path: &Path, inspect: impl FnOnce(VicepfView<'_>) -> R) -> io::Result<R> {
+    #[cfg(windows)]
+    let (file, len) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+        let mut options = fs::File::options();
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        open_manifest(path, options)?
     };
-    let mut id = [0; 16];
-    id.copy_from_slice(&header[8..24]);
-    if name.len() != usize::from(u16::from_le_bytes([header[24], header[25]])) {
-        return Err(invalid_manifest("Incorrect VICEPF project name length."));
-    }
-    let name = std::str::from_utf8(name)
-        .map_err(|_| invalid_manifest("The project name is not valid UTF-8."))?;
-    Ok((Uuid::from_bytes(id), game, name.to_owned()))
+    // SAFETY: The read handle denies competing writes and truncation. It stays open
+    // until after the borrowed view and its mapping have both been dropped.
+    #[cfg(windows)]
+    let bytes = unsafe {
+        memmap2::MmapOptions::new()
+            .len(len)
+            .no_probe_handle()
+            .map(&file)?
+    };
+    #[cfg(not(windows))]
+    let bytes = read_manifest(path)?;
+
+    Ok(inspect(VicepfView::parse(&bytes)?))
 }
 
 impl Project {
@@ -205,19 +257,18 @@ impl Project {
                 "Select a .VICEPF file or a legacy vice.project.json file.",
             ));
         }
-        let bytes = read_manifest(path)?;
         let (id, game, name) = if legacy {
-            let manifest: LegacyManifest = serde_json::from_slice(&bytes)?;
+            let manifest: LegacyManifest = serde_json::from_slice(&read_manifest(path)?)?;
             if manifest.schema_version != 1 {
                 return Err(invalid_manifest("Unsupported legacy manifest version."));
             }
+            if manifest.name.trim().is_empty() {
+                return Err(invalid_manifest("The project name is missing."));
+            }
             (manifest.project_id, Game::Generic, manifest.name)
         } else {
-            decode_vicepf(&bytes)?
+            with_vicepf(path, |view| (*view.id, view.game, view.name.to_owned()))?
         };
-        if name.trim().is_empty() {
-            return Err(invalid_manifest("The project name is missing."));
-        }
         Ok(Self {
             id,
             name,

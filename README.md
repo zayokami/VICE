@@ -41,6 +41,8 @@ Press **Ctrl+S** to save the active document or **Ctrl+W** to close its tab. If 
 - `crates/vice-app` — the native window, navigation, file picker, and workspace views.
 - `crates/vice-core` — project manifests, directory browsing, preferences, and recent projects. Independent of the UI.
 
+Use `vice_core::with_vicepf` to inspect a binary manifest. On Windows, the callback borrows the project UUID and UTF-8 name directly from a read-only file mapping. `VicepfView::parse` accepts an existing byte slice. Opening a workspace keeps an owned project summary and releases the mapping when loading finishes.
+
 ```powershell
 cargo test --locked --workspace
 cargo fmt --all -- --check
