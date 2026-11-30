@@ -1,0 +1,103 @@
+use crate::{MANIFEST, Project};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{fs, io, path::PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preferences {
+    pub dark: bool,
+    pub compact: bool,
+    pub explorer_width: f32,
+    pub default_directory: Option<PathBuf>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            compact: false,
+            explorer_width: 280.,
+            default_directory: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recent {
+    pub id: Uuid,
+    pub name: String,
+    pub path: PathBuf,
+    pub created: bool,
+}
+
+impl Recent {
+    pub fn record(history: &mut Vec<Self>, project: &Project, created: bool) {
+        history.retain(|item| item.id != project.id);
+        history.insert(
+            0,
+            Self {
+                id: project.id,
+                name: project.name.clone(),
+                path: project.root.join(MANIFEST),
+                created,
+            },
+        );
+        history.truncate(16);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Versioned<T> {
+    version: u32,
+    data: T,
+}
+
+pub struct SettingsStore(pub PathBuf);
+
+impl SettingsStore {
+    fn read<T: Default + DeserializeOwned>(&self, name: &str) -> io::Result<T> {
+        let file = match fs::File::open(self.0.join(name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+            other => other?,
+        };
+        let value: Versioned<T> = serde_json::from_reader(io::BufReader::new(file))?;
+        if value.version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "存储格式版本不受支持",
+            ));
+        }
+        Ok(value.data)
+    }
+
+    fn write<T: Serialize>(&self, name: &str, value: T) -> io::Result<()> {
+        fs::create_dir_all(&self.0)?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
+        serde_json::to_writer_pretty(
+            &mut file,
+            &Versioned {
+                version: 1,
+                data: value,
+            },
+        )?;
+        file.as_file().sync_all()?;
+        file.persist(self.0.join(name))?;
+        Ok(())
+    }
+
+    pub fn preferences(&self) -> io::Result<Preferences> {
+        let mut prefs: Preferences = self.read("settings.json")?;
+        prefs.explorer_width = prefs.explorer_width.clamp(180., 480.);
+        Ok(prefs)
+    }
+    pub fn save_preferences(&self, value: &Preferences) -> io::Result<()> {
+        self.write("settings.json", value)
+    }
+    pub fn history(&self) -> io::Result<Vec<Recent>> {
+        self.read("history.json")
+    }
+    pub fn save_history(&self, value: &[Recent]) -> io::Result<()> {
+        self.write("history.json", value)
+    }
+}
