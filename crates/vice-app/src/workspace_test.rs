@@ -1,4 +1,4 @@
-use crate::shell::{Page, Shell};
+use crate::shell::{Feedback, Page, Shell};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, ElementId, Entity, Focusable, MouseButton,
     MouseDownEvent, MouseUpEvent, Point, TestAppContext, VisualTestContext, Window, WindowBounds,
@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use std::{fs, path::Path};
 use tempfile::tempdir;
-use vice_core::{Game, MANIFEST, Project, SettingsStore};
+use vice_core::{Game, MANIFEST, Project, Recent, SettingsStore};
 
 fn open_shell(cx: &mut TestAppContext, directory: &Path) -> (AnyWindowHandle, Entity<Shell>) {
     cx.update(|cx| {
@@ -86,7 +86,9 @@ fn new_project_shortcut_on_home_requests_a_game_without_creating_files(cx: &mut 
         assert!(shell.page == Page::Home);
         assert_eq!(shell.selected_game, None);
         assert!(shell.project.is_none());
-        assert!(shell.notice.contains("Select a game"));
+        assert!(
+            matches!(shell.feedback, Feedback::Status(message) if message.contains("Select a game"))
+        );
     });
     assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
 }
@@ -183,6 +185,288 @@ fn opening_a_manifest_restores_its_game_over_the_picker_selection(cx: &mut TestA
         assert_eq!(active.id, saved.id);
         assert_eq!(active.manifest_path, saved.manifest_path);
     });
+}
+
+fn error_message(shell: &Shell) -> &str {
+    match &shell.feedback {
+        Feedback::Error { message, .. } => message,
+        _ => panic!("expected a workspace error"),
+    }
+}
+
+fn assert_history(actual: &[Recent], expected: &[Recent]) {
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.name, expected.name);
+        assert_eq!(actual.path, expected.path);
+        assert_eq!(actual.created, expected.created);
+    }
+}
+
+#[gpui_kit::test]
+fn missing_recent_can_be_reopened_at_its_new_path_or_removed(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let active = Project::create_for_game(&temp.path().join("active"), Game::GtaVi).unwrap();
+    let moved = Project::create(&temp.path().join("harbor")).unwrap();
+    let mut history = Vec::new();
+    Recent::record(&mut history, &moved, true);
+    let store = SettingsStore(temp.path().join("settings"));
+    store.save_history(&history).unwrap();
+    let new_manifest = moved.root.join("relocated.VICEPF");
+    fs::rename(&moved.manifest_path, &new_manifest).unwrap();
+
+    let (handle, shell) = open_shell(cx, temp.path());
+    shell.update(cx, |shell, cx| {
+        shell.load(active.manifest_path.clone(), None, cx)
+    });
+    cx.run_until_parked();
+    let history = shell.read_with(cx, |shell, _| shell.history.clone());
+    let history_file = store.0.join("history.json");
+    let saved_history = fs::read(&history_file).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Projects", cx);
+        window.click(("recent", 1usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = shell.read(cx);
+        assert_eq!(state.project.as_ref().unwrap().id, active.id);
+        assert_eq!(state.history.len(), 2);
+        assert!(error_message(state).contains("could not be found"));
+        assert!(error_message(state).contains(&moved.manifest_path.display().to_string()));
+        assert!(window.find("remove-missing-project").visible());
+        window.click("choose-project-file", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = shell.read(cx);
+        let project = state.project.as_ref().unwrap();
+        assert!(state.page == Page::Projects);
+        assert_eq!(state.selected_game, Some(active.game));
+        assert_eq!(project.id, active.id);
+        assert_eq!(project.manifest_path, active.manifest_path);
+        assert_history(&state.history, &history);
+        assert_eq!(fs::read(&history_file).unwrap(), saved_history);
+        assert!(window.find("remove-missing-project").visible());
+        window.click("choose-project-file", cx);
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![new_manifest.clone()]));
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.project.as_ref().unwrap().id, moved.id);
+        assert_eq!(shell.store.history().unwrap()[0].path, new_manifest);
+        assert_eq!(shell.history.len(), 2);
+    });
+    fs::remove_file(&new_manifest).unwrap();
+    shell.update(cx, |shell, cx| shell.close(cx));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Projects", cx);
+        window.click(("recent", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("remove-missing-project", cx)
+    })
+    .unwrap();
+    shell.read_with(cx, |shell, _| {
+        assert_history(&shell.history, &history[..1]);
+        assert_history(&shell.store.history().unwrap(), &history[..1]);
+        assert!(moved.root.is_dir());
+    });
+}
+
+#[gpui_kit::test]
+fn corrupt_recent_offers_a_file_picker_without_missing_project_removal(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let project = Project::create(&temp.path().join("harbor")).unwrap();
+    let manifest = fs::read(&project.manifest_path).unwrap();
+    fs::write(&project.manifest_path, b"broken").unwrap();
+    let store = SettingsStore(temp.path().join("settings"));
+    let mut history = Vec::new();
+    Recent::record(&mut history, &project, true);
+    store.save_history(&history).unwrap();
+
+    let (handle, shell) = open_shell(cx, temp.path());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.click("Projects", cx);
+        window.click(("recent", 0usize), cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        let state = shell.read(cx);
+        let message = error_message(state);
+        assert!(message.contains(&project.manifest_path.display().to_string()));
+        assert!(message.contains("Incomplete VICEPF header"));
+        assert!(window.find("choose-project-file").visible());
+        assert!(window.find("dismiss-error").visible());
+        assert!(window.try_find("remove-missing-project").is_none());
+        assert_history(&state.history, &history);
+        assert_history(&store.history().unwrap(), &history);
+        window.click("choose-project-file", cx);
+    });
+
+    assert!(cx.did_prompt_for_paths());
+    fs::write(&project.manifest_path, manifest).unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![project.manifest_path.clone()]));
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.project.as_ref().unwrap().id, project.id);
+        assert!(matches!(shell.feedback, Feedback::Idle));
+    });
+}
+
+#[gpui_kit::test]
+fn opening_a_deleted_asset_offers_refresh_and_drops_the_stale_row(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::remove_file(temp.path().join("demo/assets/shot-00.dat")).unwrap();
+    open_first_asset_with_enter(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        assert!(!shell.read(cx).show_editor);
+        let message = error_message(shell.read(cx));
+        assert!(message.contains("shot-00.dat") && message.contains("moved or deleted"));
+        window.click("refresh-after-error", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.browser.visible_len(), 0);
+        assert!(matches!(shell.feedback, Feedback::Idle));
+    });
+}
+
+#[gpui_kit::test]
+fn failed_creation_reopens_the_location_picker_without_changing_existing_files(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempdir().unwrap();
+    let existing = temp.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("keep.txt"), "original").unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("game-generic", cx);
+        window.click("new", cx);
+    })
+    .unwrap();
+    cx.simulate_new_path_selection(|_| Some(existing.clone()));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        assert!(error_message(shell.read(cx)).contains("already exists"));
+        window.click("choose-project-location", cx);
+    })
+    .unwrap();
+    let fresh = temp.path().join("fresh");
+    cx.simulate_new_path_selection(|_| Some(fresh.clone()));
+    cx.run_until_parked();
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.project.as_ref().unwrap().root.clone()),
+        fresh
+    );
+    assert!(!existing.join(MANIFEST).exists());
+    assert_eq!(fs::read(existing.join("keep.txt")).unwrap(), b"original");
+}
+
+#[gpui_kit::test]
+fn corrupt_settings_are_reported_and_preserved_when_preferences_change(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let folder = temp.path().join("settings");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("settings.json");
+    fs::write(&file, "{bad").unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        assert!(error_message(shell.read(cx)).contains(&file.display().to_string()));
+        window.click("dismiss-error", cx);
+        window.click("Settings", cx);
+        window.click("density", cx);
+        assert!(error_message(shell.read(cx)).contains("session only"));
+    })
+    .unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"{bad");
+}
+
+#[gpui_kit::test]
+fn preferences_write_failure_recovers_on_the_next_change(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let folder = temp.path().join("settings");
+    let (handle, shell) = open_shell(cx, temp.path());
+    fs::write(&folder, b"blocked").unwrap();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.click("Settings", cx);
+        window.click("density", cx);
+        let state = shell.read(cx);
+        assert!(state.prefs.compact);
+        let message = error_message(state);
+        assert!(message.contains("Could not save") && message.contains("session only"));
+        assert!(message.contains(&folder.join("settings.json").display().to_string()));
+        assert!(window.find("dismiss-error").visible());
+    });
+
+    fs::remove_file(&folder).unwrap();
+    view.update(|window, cx| window.click("folder", cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![temp.path().to_owned()]));
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dismiss-error").is_none());
+        let saved = shell.read(cx).store.preferences().unwrap();
+        assert!(saved.compact);
+        assert_eq!(saved.default_directory.as_deref(), Some(temp.path()));
+    });
+}
+
+#[gpui_kit::test]
+fn history_write_failure_recovers_without_restoring_removed_recents(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let folder = temp.path().join("settings");
+    let store = SettingsStore(folder.clone());
+    let mut history = Vec::new();
+    for name in ["keep", "second", "first"] {
+        let project = Project::create(&temp.path().join(name)).unwrap();
+        Recent::record(&mut history, &project, true);
+    }
+    store.save_history(&history).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    let backup = temp.path().join("settings-backup");
+    fs::rename(&folder, &backup).unwrap();
+    fs::write(&folder, b"blocked").unwrap();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.click("Projects", cx);
+        window.click(("forget", 0usize), cx);
+        let state = shell.read(cx);
+        let message = error_message(state);
+        assert!(message.contains("Could not save") && message.contains("session only"));
+        assert!(message.contains(&folder.join("history.json").display().to_string()));
+        assert!(window.find("dismiss-error").visible());
+        assert_history(&state.history, &history[1..]);
+    });
+
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&backup, &folder).unwrap();
+    assert_history(&store.history().unwrap(), &history);
+    view.update(|window, cx| {
+        window.click(("forget", 0usize), cx);
+        assert!(window.try_find("dismiss-error").is_none());
+        assert_history(&shell.read(cx).history, &history[2..]);
+    });
+    assert_history(&store.history().unwrap(), &history[2..]);
 }
 
 #[gpui_kit::test]
@@ -666,7 +950,9 @@ fn dirty_document_blocks_project_switch_and_close_from_the_list(cx: &mut TestApp
         window.click("close-project", cx);
         assert_eq!(shell.read(cx).project.as_ref().unwrap().root, original);
         assert!(shell.read(cx).show_editor);
-        assert!(shell.read(cx).notice.contains("Save"));
+        assert!(
+            matches!(shell.read(cx).feedback, Feedback::Status(message) if message.contains("Save"))
+        );
         assert!(editor_is_dirty(&shell, cx));
     })
     .unwrap();

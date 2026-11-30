@@ -627,7 +627,12 @@ impl Shell {
             }
             Some(Directory::Failed(error)) => div()
                 .p_4()
-                .child(format!("Couldn’t read folder: {error}"))
+                .child(
+                    div()
+                        .id("folder-error")
+                        .role(Role::Alert)
+                        .child(error.clone()),
+                )
                 .child(action("retry", "Retry", cx, |shell, _, cx| {
                     shell.refresh(cx)
                 })),

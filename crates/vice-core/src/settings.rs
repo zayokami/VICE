@@ -1,6 +1,10 @@
 use crate::Project;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Seek},
+    path::PathBuf,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,14 +72,32 @@ impl SettingsStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
             other => other?,
         };
-        let value: Versioned<T> = serde_json::from_reader(io::BufReader::new(file))?;
-        if value.version != 1 {
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+
+        let mut reader = io::BufReader::new(file);
+        let record = serde_json::from_reader::<_, Versioned<T>>(&mut reader);
+        let version = match &record {
+            Ok(record) => Some(record.version),
+            // On a payload mismatch, check the version alone on the same file handle.
+            Err(error) if error.is_data() && reader.rewind().is_ok() => {
+                serde_json::from_reader::<_, Version>(reader)
+                    .ok()
+                    .map(|header| header.version)
+            }
+            Err(_) => None,
+        };
+        if let Some(version) = version
+            && version != 1
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Unsupported storage format version.",
+                format!("Unsupported storage format version {version}."),
             ));
         }
-        Ok(value.data)
+        Ok(record?.data)
     }
 
     fn write<T: Serialize>(&self, name: &str, value: T) -> io::Result<()> {

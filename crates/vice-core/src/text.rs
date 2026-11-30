@@ -183,7 +183,7 @@ impl Project {
         let current = read_bytes(&mut file)?;
         if current != document.baseline {
             return Err(io::Error::other(
-                "The file has changed on disk. Reopen it before saving.",
+                "The file has changed on disk. Copy your edits somewhere safe before closing this draft, then reopen the file and merge your changes.",
             ));
         }
         if bytes != current {
@@ -191,7 +191,9 @@ impl Project {
             if let Err(write_error) = write_bytes(&mut file, &bytes) {
                 if let Err(restore_error) = write_bytes(&mut file, &current) {
                     return Err(io::Error::other(format!(
-                        "Write failed: {write_error}. Restoring the original file also failed: {restore_error}."
+                        "Writing failed ({}). Restoring the original file also failed ({}). Copy your edits somewhere safe and check the file on disk.",
+                        write_error.kind(),
+                        restore_error.kind(),
                     )));
                 }
                 return Err(write_error);

@@ -19,6 +19,7 @@ use gpui_kit::{
 use std::{
     cell::OnceCell,
     collections::HashMap,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 use vice_core::{Project, TextDocument};
@@ -41,6 +42,35 @@ pub fn init(cx: &mut App) {
 
 /// The project-relative path, emitted once after a successful `Project::save_text`.
 pub struct DocumentSaved(pub PathBuf);
+
+fn save_error_message(path: &Path, error: &io::Error) -> String {
+    const IN_USE: &str = "The file is in use. Close it in the other program, then save again.";
+    let detail = match error.kind() {
+        ErrorKind::NotFound => {
+            "The file was moved or deleted. Restore the original file at this path, then save again."
+        }
+        // Win32 ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+        #[cfg(windows)]
+        _ if matches!(error.raw_os_error(), Some(32 | 33)) => IN_USE,
+        ErrorKind::WouldBlock | ErrorKind::ResourceBusy => IN_USE,
+        ErrorKind::PermissionDenied => {
+            "Write access was denied. Check the read-only setting and your write permissions, then save again."
+        }
+        ErrorKind::ReadOnlyFilesystem => {
+            "The drive is read-only. Enable writing on the drive, then save again."
+        }
+        ErrorKind::StorageFull => "The drive is full. Free up space, then save again.",
+        // Core supplies English explanations for content, path and baseline checks.
+        _ if error.get_ref().is_some() => &error.to_string(),
+        _ => {
+            "A disk error interrupted the save. Copy your edits somewhere safe and check the file on disk before trying again."
+        }
+    };
+    format!(
+        "Save failed for “{}”. {detail} Your draft is still in this tab.",
+        path.display()
+    )
+}
 
 fn document_language(path: &Path) -> &'static str {
     let extension = path.extension().unwrap_or_default();
@@ -225,8 +255,10 @@ impl Editor {
             return false;
         };
         if tab.composing(window, cx) {
-            tab.error =
-                Some("Not saved. Finish or cancel text composition, then save again.".into());
+            tab.error = Some(format!(
+                "Save failed for “{}”. Finish or cancel text composition, then save again.",
+                tab.document.relative.display()
+            ));
             window.focus(&tab.buffer.focus_handle(cx), cx);
             cx.notify();
             return false;
@@ -242,7 +274,7 @@ impl Editor {
                 true
             }
             Err(error) => {
-                tab.error = Some(format!("Save failed: {error}"));
+                tab.error = Some(save_error_message(&tab.document.relative, &error));
                 cx.notify();
                 false
             }
@@ -471,6 +503,7 @@ impl Render for Editor {
                         bar.child(
                             div()
                                 .id("editor-error")
+                                .test_support()
                                 .role(Role::Alert)
                                 .text_color(cx.theme().danger)
                                 .child(error.clone()),
@@ -485,10 +518,30 @@ impl Render for Editor {
 mod tests {
     use super::{DocumentSaved, Editor};
     use gpui_kit::{
-        AppContext, EntityInputHandler, TestAppContext, WindowOptions, test::TestWindowExt,
+        AnyWindowHandle, AppContext, Entity, EntityInputHandler, TestAppContext, WindowOptions,
+        test::TestWindowExt,
     };
     use std::{cell::RefCell, fs, path::Path, rc::Rc};
     use vice_core::Project;
+
+    fn open_editor(
+        cx: &mut TestAppContext,
+        project: &Project,
+        relative: &Path,
+    ) -> (AnyWindowHandle, Entity<Editor>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|cx| Editor::new(project.clone(), cx));
+                view.update(cx, |editor, cx| {
+                    editor.open(project.open_text(relative).unwrap(), window, cx);
+                });
+                view
+            })
+            .unwrap()
+        })
+    }
 
     #[test]
     fn supported_extensions_produce_colored_tokens_in_both_themes() {
@@ -526,18 +579,7 @@ mod tests {
         let relative = Path::new("enabled.JSON");
         let file = project.root.join(relative);
         fs::write(&file, "").unwrap();
-        let (handle, editor) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            super::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let view = cx.new(|cx| Editor::new(project.clone(), cx));
-                view.update(cx, |editor, cx| {
-                    editor.open(project.open_text(relative).unwrap(), window, cx);
-                });
-                view
-            })
-            .unwrap()
-        });
+        let (handle, editor) = open_editor(cx, &project, relative);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
@@ -637,24 +679,91 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn save_after_file_disappears_keeps_the_draft_for_retry(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("maps").join("café.txt");
+        let path = project.root.join(&relative);
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, "original").unwrap();
+        let (handle, editor) = open_editor(cx, &project, &relative);
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let saved = saved.clone();
+            cx.subscribe(&editor, move |_, event: &DocumentSaved, _| {
+                saved.borrow_mut().push(event.0.clone());
+            })
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("end", cx);
+            window.input(" draft", cx);
+            fs::remove_file(&path).unwrap();
+            window.click("editor-save", cx);
+            assert!(window.find("editor-error").visible());
+            let tab = &editor.read(cx).tabs[0];
+            assert_eq!(tab.buffer.read(cx).text(), "original draft");
+            assert!(tab.dirty(cx));
+            let error = tab.error.as_deref().unwrap();
+            assert!(error.contains(relative.to_str().unwrap()));
+            assert!(error.contains("moved or deleted"));
+            assert!(error.contains("Restore the original file at this path"));
+            assert!(!path.try_exists().unwrap());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(saved.borrow().is_empty());
+
+        fs::write(&path, "original").unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("editor-save", cx);
+            assert!(window.try_find("editor-error").is_none());
+            assert!(!editor.read(cx).is_dirty(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(path).unwrap(), "original draft");
+        assert_eq!(saved.borrow().as_slice(), &[relative]);
+    }
+
+    #[test]
+    fn read_only_and_locked_files_offer_distinct_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("config.ini");
+        let path = project.root.join(relative);
+        fs::write(&path, "original").unwrap();
+        let mut document = project.open_text(relative).unwrap();
+
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only).unwrap();
+        let denied = project.save_text(&mut document, "draft").unwrap_err();
+        fs::set_permissions(&path, permissions).unwrap();
+        let message = super::save_error_message(relative, &denied);
+        assert!(message.contains("Write access was denied"));
+        assert!(message.contains("Check the read-only setting and your write permissions"));
+
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        #[cfg(unix)]
+        writer.try_lock().unwrap();
+        let locked = project.save_text(&mut document, "draft").unwrap_err();
+        let message = super::save_error_message(relative, &locked);
+        assert!(message.contains("in use"));
+        assert!(message.contains("Close it in the other program"));
+        drop(writer);
+        assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    }
+
+    #[gpui_kit::test]
     fn composition_and_failed_save_keep_the_tab_and_emit_only_on_success(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let project = Project::create(&temp.path().join("demo")).unwrap();
         let relative = Path::new("résumé.txt");
         let path = project.root.join(relative);
         fs::write(&path, "a\nb").unwrap();
-        let (handle, editor) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            super::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let view = cx.new(|cx| Editor::new(project.clone(), cx));
-                view.update(cx, |editor, cx| {
-                    editor.open(project.open_text(relative).unwrap(), window, cx);
-                });
-                view
-            })
-            .unwrap()
-        });
+        let (handle, editor) = open_editor(cx, &project, relative);
         let saved = Rc::new(RefCell::new(Vec::new()));
         let _subscription = cx.update(|cx| {
             let saved = saved.clone();
@@ -704,13 +813,11 @@ mod tests {
             window.click("editor-save-close", cx);
             assert_eq!(buffer.read(cx).text(), "résumé\nb");
             assert!(editor.read(cx).confirming.is_some());
-            assert!(
-                editor.read(cx).tabs[0]
-                    .error
-                    .as_deref()
-                    .unwrap()
-                    .contains("Save failed")
-            );
+            let error = editor.read(cx).tabs[0].error.as_deref().unwrap();
+            assert!(error.contains("Save failed for “résumé.txt”"));
+            assert!(error.contains("changed on disk"));
+            assert!(error.contains("Copy your edits somewhere safe before closing"));
+            assert!(error.contains("reopen the file and merge your changes"));
             assert_eq!(fs::read_to_string(&path).unwrap(), "external edit");
         })
         .unwrap();

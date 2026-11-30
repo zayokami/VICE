@@ -120,7 +120,7 @@ mod tests {
             })
             .unwrap()
         });
-        (handle.into(), editor, dir)
+        (handle, editor, dir)
     }
 
     fn choose(cx: &mut TestAppContext, handle: AnyWindowHandle, trigger: ElementId, label: &str) {

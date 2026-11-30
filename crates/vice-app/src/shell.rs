@@ -1,5 +1,8 @@
+mod feedback;
 use crate::browser::{Browser, Directory};
 use crate::editor::Editor;
+pub(crate) use feedback::{Feedback, Recovery};
+use feedback::{read_reason, storage_write_error};
 use gpui_kit::{
     component::input::{InputEvent, InputState},
     *,
@@ -45,7 +48,7 @@ pub struct Shell {
     pub hide_inspector: bool,
     pub prefs: Preferences,
     pub history: Vec<Recent>,
-    pub notice: String,
+    pub feedback: Feedback,
     pub store: SettingsStore,
     pub prefs_writable: bool,
     history_writable: bool,
@@ -57,15 +60,21 @@ pub struct Shell {
 impl Shell {
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
         self.history.remove(index);
-        self.notice = if self.history_writable {
-            match self.store.save_history(&self.history) {
-                Ok(()) => "Removed from recent projects".into(),
-                Err(err) => format!("Could not save recent projects: {err}"),
-            }
-        } else {
-            "Project history updated for this session only".into()
-        };
+        self.feedback = self.persist_history(Feedback::Status("Removed from recent projects"));
         cx.notify();
+    }
+
+    fn persist_history(&self, success: Feedback) -> Feedback {
+        if !self.history_writable {
+            return Feedback::error(format!(
+                "Project history applies to this session only. Check {} and restart VICE.",
+                self.store.0.join("history.json").display()
+            ));
+        }
+        match self.store.save_history(&self.history) {
+            Ok(()) => success,
+            Err(err) => storage_write_error(&self.store.0.join("history.json"), &err),
+        }
     }
 
     pub fn new(store: SettingsStore, cx: &mut Context<Self>) -> Self {
@@ -78,7 +87,7 @@ impl Shell {
         .into_iter()
         .filter_map(|(file, error)| {
             error.map(|err| {
-                format!("Could not load {file}: {err}. Repair the file and restart VICE.")
+                format!("Could not load {}. {} Check the file and restart VICE. Changes to it apply to this session only.", store.0.join(file).display(), read_reason(err))
             })
         })
         .collect::<Vec<_>>();
@@ -103,7 +112,11 @@ impl Shell {
             prefs: prefs.unwrap_or_default(),
             history: history.unwrap_or_default(),
             store,
-            notice: errors.join("  "),
+            feedback: if errors.is_empty() {
+                Feedback::Idle
+            } else {
+                Feedback::error(errors.join("\n"))
+            },
             generation: 0,
             open_request: 0,
             navigation_epoch: 0,
@@ -111,13 +124,16 @@ impl Shell {
     }
 
     pub fn save_prefs(&mut self, cx: &mut Context<Self>) {
-        self.notice = if self.prefs_writable {
+        self.feedback = if self.prefs_writable {
             match self.store.save_preferences(&self.prefs) {
-                Ok(()) => "Preferences saved".into(),
-                Err(err) => format!("Could not save preferences: {err}"),
+                Ok(()) => Feedback::Status("Preferences saved"),
+                Err(err) => storage_write_error(&self.store.0.join("settings.json"), &err),
             }
         } else {
-            "Preferences apply to this session only. Repair settings.json and restart VICE.".into()
+            Feedback::error(format!(
+                "Preferences apply to this session only. Check {} and restart VICE.",
+                self.store.0.join("settings.json").display()
+            ))
         };
         cx.notify();
     }
@@ -134,7 +150,7 @@ impl Shell {
         self.open_request += 1;
         self.navigation_epoch += 1;
         self.page = Page::Workspace;
-        self.notice.clear();
+        self.feedback = Feedback::Idle;
         cx.notify();
     }
 
@@ -146,7 +162,7 @@ impl Shell {
             let Some(game) = self.selected_game else {
                 self.page = Page::Home;
                 self.navigation_epoch += 1;
-                self.notice = "Select a game to start a new project.".into();
+                self.feedback = Feedback::Status("Select a game to start a new project.");
                 cx.notify();
                 return;
             };
@@ -168,8 +184,17 @@ impl Shell {
                     match result {
                         Ok(Ok(Some(path))) => this.load(path, Some(game), cx),
                         Ok(Ok(None)) => (),
-                        other => {
-                            this.notice = format!("Could not select a project location: {other:?}");
+                        Ok(Err(err)) => {
+                            this.feedback = Feedback::error(format!(
+                                "Could not select a project location. {err}"
+                            ));
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            this.feedback = Feedback::error(
+                                "The location picker closed unexpectedly. Try New Project again."
+                                    .into(),
+                            );
                             cx.notify();
                         }
                     }
@@ -214,8 +239,16 @@ impl Shell {
                     }
                 }
                 Ok(Ok(None)) => (),
-                other => {
-                    this.notice = format!("Could not open the file picker: {other:?}");
+                Ok(Err(err)) => {
+                    this.feedback =
+                        Feedback::error(format!("Could not open the file picker. {err}"));
+                    cx.notify();
+                }
+                Err(_) => {
+                    this.feedback = Feedback::error(
+                        "The file picker closed unexpectedly. Open it again to choose a location."
+                            .into(),
+                    );
                     cx.notify();
                 }
             });
@@ -231,10 +264,11 @@ impl Shell {
         let request = self.open_request;
         let navigation_epoch = self.navigation_epoch;
         let task = cx.background_executor().spawn(async move {
-            match new_game {
+            let result = match new_game {
                 Some(game) => Project::create_for_game(&path, game),
                 None => Project::open(&path),
-            }
+            };
+            result.map_err(|err| Feedback::project(&path, new_game.is_some(), &err))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -248,15 +282,7 @@ impl Shell {
                             return;
                         }
                         Recent::record(&mut this.history, &project, new_game.is_some());
-                        this.notice = if this.history_writable {
-                            this.store
-                                .save_history(&this.history)
-                                .err()
-                                .map(|err| format!("Could not save recent projects: {err}"))
-                                .unwrap_or_default()
-                        } else {
-                            "Recent projects are available for this session only".into()
-                        };
+                        this.feedback = this.persist_history(Feedback::Idle);
                         this.selected_game = Some(project.game);
                         this.project = Some(project);
                         this.reset_browser();
@@ -266,10 +292,7 @@ impl Shell {
                         }
                         this.expand(PathBuf::new(), cx);
                     }
-                    Err(err) => {
-                        let action = if new_game.is_some() { "create" } else { "open" };
-                        this.notice = format!("Could not {action} project: {err}");
-                    }
+                    Err(problem) => this.feedback = problem,
                 }
                 cx.notify();
             });
@@ -288,9 +311,15 @@ impl Shell {
         cx.notify();
         let generation = self.generation;
         let folder = path.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { project.entries(&folder) });
+        let task = cx.background_executor().spawn(async move {
+            project.entries(&folder).map_err(|err| {
+                format!(
+                    "Could not read {}. {}",
+                    project.root.join(&folder).display(),
+                    read_reason(&err)
+                )
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -299,7 +328,7 @@ impl Shell {
                 }
                 let listing = match result {
                     Ok(entries) => Directory::Ready(entries),
-                    Err(err) => Directory::Failed(err.to_string()),
+                    Err(message) => Directory::Failed(message),
                 };
                 if let Some(index) = this.browser.set_directory(path, listing) {
                     this.list_scroll
@@ -312,6 +341,7 @@ impl Shell {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.clear_asset_error();
         self.generation += 1;
         self.browser.clear_directories();
         let mut paths = self.browser.expanded.clone();
@@ -323,6 +353,7 @@ impl Shell {
     }
 
     pub fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_asset_error();
         self.show_editor = false;
         self.text_request += 1;
         if self.browser.current != path {
@@ -396,7 +427,7 @@ impl Shell {
         self.open_request += 1;
         self.reset_browser();
         self.project = None;
-        self.notice.clear();
+        self.feedback = Feedback::Idle;
         cx.notify();
     }
 
@@ -413,7 +444,8 @@ impl Shell {
         self.page = Page::Workspace;
         self.show_editor = true;
         self.compact_pane = CompactPane::Content;
-        self.notice = "Save or discard your changes before closing or switching projects.".into();
+        self.feedback =
+            Feedback::Status("Save or discard your changes before closing or switching projects.");
         cx.notify();
         true
     }
@@ -477,15 +509,23 @@ impl Shell {
         {
             self.show_editor = true;
             self.compact_pane = CompactPane::Content;
-            self.notice.clear();
+            self.feedback = Feedback::Idle;
             cx.notify();
             return;
         }
         let epoch = self.navigation_epoch;
-        let label = path.display().to_string();
         let read = cx.background_executor().spawn(async move {
-            let document = project.open_text(&path)?;
-            Ok::<_, std::io::Error>((project, document))
+            match project.open_text(&path) {
+                Ok(document) => Ok((project, document)),
+                Err(err) => Err(Feedback::Error {
+                    message: format!(
+                        "Could not open {} as text. {}",
+                        project.root.join(&path).display(),
+                        read_reason(&err)
+                    ),
+                    recovery: Recovery::RefreshAssets,
+                }),
+            }
         });
         cx.spawn_in(window, async move |owner, cx| {
             let result = read.await;
@@ -523,14 +563,26 @@ impl Shell {
                         editor.update(cx, |editor, cx| editor.open(document, window, cx));
                         shell.show_editor = true;
                         shell.compact_pane = CompactPane::Content;
-                        shell.notice.clear();
+                        shell.feedback = Feedback::Idle;
                     }
-                    Err(error) => shell.notice = format!("Could not edit {label}: {error}"),
+                    Err(problem) => shell.feedback = problem,
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn clear_asset_error(&mut self) {
+        if matches!(
+            self.feedback,
+            Feedback::Error {
+                recovery: Recovery::RefreshAssets,
+                ..
+            }
+        ) {
+            self.feedback = Feedback::Idle;
+        }
     }
 
     pub fn toggle_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {

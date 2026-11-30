@@ -153,34 +153,53 @@ fn opens_and_records_the_exact_legacy_manifest_without_migration() {
 }
 
 #[test]
+fn empty_vicepf_reports_an_incomplete_header() {
+    let home = tempdir().unwrap();
+    let path = home.path().join(MANIFEST);
+    fs::write(&path, []).unwrap();
+
+    let error = Project::open(&path).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "Incomplete VICEPF header.");
+    assert_eq!(fs::read(&path).unwrap(), b"");
+}
+
+#[test]
 fn rejects_corrupt_or_unsupported_binary_records_without_rewriting() {
     let home = tempdir().unwrap();
     let project = Project::create(&home.path().join("demo")).unwrap();
     let path = project.manifest_path;
     let valid = fs::read(&path).unwrap();
-    let reject = |bytes: &[u8]| {
+    let reject = |bytes: &[u8], reason: &str| {
         fs::write(&path, bytes).unwrap();
-        assert_eq!(
-            Project::open(&path).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
+        let error = Project::open(&path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(reason), "{error}");
         assert_eq!(fs::read(&path).unwrap(), bytes);
     };
-    for end in 0..valid.len() {
-        reject(&valid[..end]);
+    for end in 1..26 {
+        reject(&valid[..end], "Incomplete VICEPF header");
     }
-    // Bad signature, future version, unknown game, mismatched length, invalid UTF-8.
-    for (byte, value) in [(0, b'?'), (6, 2), (7, 255), (25, 1), (26, 0xff)] {
+    for end in 26..valid.len() {
+        reject(&valid[..end], "Incorrect VICEPF project name length");
+    }
+    for (byte, value, reason) in [
+        (0, b'?', "Invalid VICEPF signature"),
+        (6, 2, "Unsupported VICEPF version 2"),
+        (7, 255, "Unknown VICEPF game identifier"),
+        (25, 1, "Incorrect VICEPF project name length"),
+        (26, 0xff, "not valid UTF-8"),
+    ] {
         let mut corrupt = valid.clone();
         corrupt[byte] = value;
-        reject(&corrupt);
+        reject(&corrupt, reason);
     }
     let mut blank = valid.clone();
     blank[26..].fill(b' ');
-    reject(&blank);
+    reject(&blank, "project name is missing");
     let mut extra = valid;
     extra.push(0);
-    reject(&extra);
+    reject(&extra, "Incorrect VICEPF project name length");
 }
 
 #[test]
@@ -197,13 +216,16 @@ fn bounds_reads_for_both_formats() {
     binary[24..26].copy_from_slice(&((limit + 1 - 26) as u16).to_le_bytes());
     binary.push(b'x');
     let mut json = LEGACY_JSON.to_vec();
-    json.resize(limit + 1, b' ');
-    for (path, content) in [(path, binary), (home.path().join(LEGACY), json)] {
+    let legacy_path = home.path().join(LEGACY);
+    json.resize(limit, b' ');
+    fs::write(&legacy_path, &json).unwrap();
+    assert_eq!(Project::open(&legacy_path).unwrap().name, "Old project");
+    json.push(b' ');
+    for (path, content) in [(path, binary), (legacy_path, json)] {
         fs::write(&path, &content).unwrap();
-        assert_eq!(
-            Project::open(&path).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
+        let error = Project::open(&path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("64 KiB"), "{error}");
         assert_eq!(fs::read(path).unwrap(), content);
     }
 }
@@ -213,8 +235,43 @@ fn create_never_adopts_an_existing_directory() {
     let home = tempdir().unwrap();
     let original = home.path().join(MANIFEST);
     fs::write(&original, "original").unwrap();
-    assert!(Project::create(home.path()).is_err());
+    assert_eq!(
+        Project::create(home.path()).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
     assert_eq!(fs::read_to_string(original).unwrap(), "original");
+}
+
+#[test]
+fn competing_creators_leave_only_the_winning_project_manifest() {
+    use std::{sync::Barrier, thread};
+
+    let home = tempdir().unwrap();
+    let root = home.path().join("shared");
+    let start = Barrier::new(2);
+    let create = |game| {
+        start.wait();
+        Project::create_for_game(&root, game)
+    };
+    let results = thread::scope(|scope| {
+        let other = scope.spawn(|| create(Game::Generic));
+        [create(Game::GtaVi), other.join().unwrap()]
+    });
+    let (winner, loser) = match &results {
+        [Ok(project), Err(error)] | [Err(error), Ok(project)] => (project, error),
+        other => panic!("expected exactly one successful creation: {other:?}"),
+    };
+    assert_eq!(loser.kind(), ErrorKind::AlreadyExists);
+    let entries = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(entries, [root.join(MANIFEST)]);
+    let saved = Project::open(&entries[0]).unwrap();
+    assert_eq!(
+        (saved.id, saved.game, saved.name.as_str()),
+        (winner.id, winner.game, "shared")
+    );
 }
 
 #[test]
@@ -231,7 +288,13 @@ fn explorer_lists_real_children_and_rejects_parent_paths() {
         project.entries(Path::new("assets")).unwrap()[0].relative,
         Path::new("assets/test.txt")
     );
-    assert!(project.entries(Path::new("assets/../..")).is_err());
+    assert_eq!(
+        project
+            .entries(Path::new("assets/../.."))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
 }
 
 #[test]
@@ -329,7 +392,8 @@ fn preferences_and_history_survive_a_fresh_session() {
         dark: false,
         compact: true,
         explorer_width: 310.,
-        ..Default::default()
+        inspector_width: 350.,
+        default_directory: Some(home.path().join("projects")),
     };
     store.save_preferences(&Preferences::default()).unwrap();
     store.save_preferences(&settings).unwrap();
@@ -338,27 +402,93 @@ fn preferences_and_history_survive_a_fresh_session() {
     Recent::record(&mut history, &project, false);
     store.save_history(&history).unwrap();
     let reopened = SettingsStore(store.0);
-    assert_eq!(reopened.preferences().unwrap().explorer_width, 310.);
-    assert!(!reopened.preferences().unwrap().dark);
+    let prefs = reopened.preferences().unwrap();
+    assert_eq!(prefs.explorer_width, settings.explorer_width);
+    assert_eq!(prefs.inspector_width, settings.inspector_width);
+    assert_eq!(prefs.default_directory, settings.default_directory);
+    assert_eq!(
+        (prefs.dark, prefs.compact),
+        (settings.dark, settings.compact)
+    );
     let history = reopened.history().unwrap();
     assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, project.id);
+    assert_eq!(history[0].name, project.name);
+    assert_eq!(history[0].path, project.manifest_path);
+    assert!(!history[0].created);
     assert_eq!(Project::open(&history[0].path).unwrap().id, project.id);
 }
 
 #[test]
-fn unsupported_manifests_and_corrupt_preferences_are_preserved() {
+fn legacy_manifest_errors_identify_the_failure_and_preserve_the_file() {
     let home = tempdir().unwrap();
     let path = home.path().join(LEGACY);
-    let mut json: serde_json::Value = serde_json::from_slice(LEGACY_JSON).unwrap();
-    json["schemaVersion"] = 999.into();
-    fs::write(&path, json.to_string()).unwrap();
-    assert!(Project::open(&path).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), json.to_string());
+    for (record, kind, reason) in [
+        ("{", ErrorKind::UnexpectedEof, "EOF"),
+        ("broken", ErrorKind::InvalidData, "line 1"),
+        (
+            r#"{"name":42}"#,
+            ErrorKind::InvalidData,
+            "expected a string",
+        ),
+        (
+            r#"{"schemaVersion":1,"name":"old"}"#,
+            ErrorKind::InvalidData,
+            "projectId",
+        ),
+        (
+            r#"{"project":{"name":"new"},"schemaVersion":9}"#,
+            ErrorKind::InvalidData,
+            "Unsupported legacy manifest version 9",
+        ),
+    ] {
+        fs::write(&path, record).unwrap();
+        let error = Project::open(&path).unwrap_err();
+        assert_eq!(error.kind(), kind, "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), record.as_bytes());
+        assert!(!home.path().join(MANIFEST).exists());
+    }
+}
+
+#[test]
+fn settings_and_history_errors_identify_the_failure_and_preserve_the_file() {
+    let home = tempdir().unwrap();
     let store = SettingsStore(home.path().to_owned());
-    fs::write(store.0.join("settings.json"), "broken").unwrap();
-    assert!(store.preferences().is_err());
     assert_eq!(
-        fs::read_to_string(store.0.join("settings.json")).unwrap(),
-        "broken"
+        store.preferences().unwrap().dark,
+        Preferences::default().dark
     );
+    assert!(store.history().unwrap().is_empty());
+
+    for (file, invalid, missing_field) in [
+        ("settings.json", r#"{"version":1,"data":{}}"#, "dark"),
+        ("history.json", r#"{"version":1,"data":[{}]}"#, "id"),
+    ] {
+        let path = store.0.join(file);
+        for (record, kind, reason) in [
+            ("{", ErrorKind::UnexpectedEof, "EOF"),
+            ("broken", ErrorKind::InvalidData, "line 1"),
+            (
+                r#"{"data":false}"#,
+                ErrorKind::InvalidData,
+                "invalid type: boolean",
+            ),
+            (invalid, ErrorKind::InvalidData, missing_field),
+            (
+                r#"{"data":"new layout","version":7}"#,
+                ErrorKind::InvalidData,
+                "Unsupported storage format version 7",
+            ),
+        ] {
+            fs::write(&path, record).unwrap();
+            let error = match file {
+                "settings.json" => store.preferences().unwrap_err(),
+                _ => store.history().unwrap_err(),
+            };
+            assert_eq!(error.kind(), kind, "{file}: {error}");
+            assert!(error.to_string().contains(reason), "{file}: {error}");
+            assert_eq!(fs::read(&path).unwrap(), record.as_bytes());
+        }
+    }
 }

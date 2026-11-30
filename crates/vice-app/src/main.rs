@@ -11,7 +11,11 @@ mod workspace_test;
 
 use gpui_kit::{component::TitleBar, *};
 use shell::Shell;
+use std::cell::Cell;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::rc::Rc;
 use vice_core::SettingsStore;
 
 gpui_kit::actions!(vice, [NewProject, OpenProject, FilterAssets]);
@@ -24,10 +28,37 @@ fn bind_project_keys(cx: &mut App) {
     ]);
 }
 
-fn main() {
-    let data = std::env::var_os("LOCALAPPDATA")
+fn startup_error(message: &str) -> ExitCode {
+    let _ = writeln!(std::io::stderr(), "{message}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+        let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        // SAFETY: Both strings are null-terminated and live until the dialog closes.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                windows_sys::w!("VICE startup error"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    ExitCode::FAILURE
+}
+
+fn main() -> ExitCode {
+    let Some(data) = std::env::var_os("LOCALAPPDATA")
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .expect("VICE requires a Windows user profile with LOCALAPPDATA");
+    else {
+        return startup_error(
+            "VICE could not find your local app data folder. Check that LOCALAPPDATA is set, then reopen VICE.",
+        );
+    };
+    let startup_failure = Rc::new(Cell::new(None));
+    let window_failure = Rc::clone(&startup_failure);
     application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         gpui_kit::component::set_locale("en");
@@ -52,7 +83,7 @@ fn main() {
             window_min_size: Some(size(px(660.), px(440.))),
             ..TitleBar::window_options()
         };
-        gpui_kit::open_window(options, cx, |window, cx| {
+        if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| {
                 let shell = Shell::new(SettingsStore(data.join("VICE")), cx);
                 let owner = cx.weak_entity();
@@ -65,8 +96,17 @@ fn main() {
                 window.focus(&shell.focus, cx);
                 shell
             })
-        })
-        .expect("Could not open the VICE desktop window");
+        }) {
+            window_failure.set(Some(format!(
+                "VICE could not open its main window.\n\n{error:#}"
+            )));
+            cx.quit();
+            return;
+        }
         cx.activate(true);
     });
+    match startup_failure.take() {
+        Some(message) => startup_error(&message),
+        None => ExitCode::SUCCESS,
+    }
 }

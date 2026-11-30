@@ -39,6 +39,35 @@ struct LegacyManifest {
     name: String,
 }
 
+impl LegacyManifest {
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Version {
+            schema_version: u32,
+        }
+
+        let manifest = serde_json::from_slice::<Self>(bytes);
+        let version = match &manifest {
+            Ok(manifest) => Some(manifest.schema_version),
+            // A later schema can omit or change any of the v1 project fields.
+            Err(error) if error.is_data() => serde_json::from_slice::<Version>(bytes)
+                .ok()
+                .map(|header| header.schema_version),
+            Err(_) => None,
+        };
+        if let Some(version) = version
+            && version != 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported legacy manifest version {version}."),
+            ));
+        }
+        manifest.map_err(Into::into)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Project {
     pub id: Uuid,
@@ -156,7 +185,10 @@ impl<'a> VicepfView<'a> {
             return Err(invalid_manifest("Invalid VICEPF signature."));
         }
         if header[6] != VERSION {
-            return Err(invalid_manifest("Unsupported VICEPF version."));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported VICEPF version {}.", header[6]),
+            ));
         }
         let game = match header[7] {
             0 => Game::Generic,
@@ -258,10 +290,7 @@ impl Project {
             ));
         }
         let (id, game, name) = if legacy {
-            let manifest: LegacyManifest = serde_json::from_slice(&read_manifest(path)?)?;
-            if manifest.schema_version != 1 {
-                return Err(invalid_manifest("Unsupported legacy manifest version."));
-            }
+            let manifest = LegacyManifest::parse(&read_manifest(path)?)?;
             if manifest.name.trim().is_empty() {
                 return Err(invalid_manifest("The project name is missing."));
             }
@@ -322,7 +351,7 @@ impl Project {
                 Ok(Entry {
                     relative,
                     kind,
-                    bytes: (kind == EntryKind::File).then(|| metadata.len()),
+                    bytes: (kind == EntryKind::File).then_some(metadata.len()),
                     metadata_error: modified.as_ref().err().map(ToString::to_string),
                     modified: modified.ok(),
                 })

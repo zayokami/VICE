@@ -1,6 +1,6 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io::ErrorKind,
+    fs::{self, OpenOptions},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 use tempfile::{TempDir, tempdir};
@@ -8,12 +8,25 @@ use vice_core::{MANIFEST, Project};
 
 fn fixture(bytes: &[u8]) -> (TempDir, Project, PathBuf) {
     let tmp = tempdir().unwrap();
-    let project = Project::create(&tmp.path().join("Café Project")).unwrap();
+    // Some Unix temp directories have a symlink in their absolute path.
+    let parent = tmp.path();
+    #[cfg(unix)]
+    let parent = parent.canonicalize().unwrap();
+    let project = Project::create(&parent.join("Café Project")).unwrap();
     let relative = PathBuf::from("café/résumé.txt");
     let path = project.root.join(&relative);
     fs::create_dir(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
     (tmp, project, relative)
+}
+
+#[track_caller]
+fn assert_error(error: io::Error, kind: ErrorKind, cause: &str) {
+    assert_eq!(error.kind(), kind, "{error}");
+    assert!(
+        error.to_string().contains(cause),
+        "expected {cause:?} in {error:?}"
+    );
 }
 
 #[test]
@@ -45,19 +58,19 @@ fn round_trips_format_and_advances_baseline_after_each_save() {
 fn rejects_binary_invalid_utf8_and_ambiguous_line_endings() {
     let (_tmp, project, relative) = fixture(b"");
     let path = project.root.join(&relative);
-    for bytes in [
-        b"x\0y".as_slice(),
-        b"\xef\xbb\xbf\xff",
-        b"x\x1by",
-        b"one\rtwo",
-        b"\r\n\n",
+    for (bytes, cause) in [
+        (b"x\0y".as_slice(), "binary control"),
+        (b"\xef\xbb\xbf\xff", "not valid UTF-8"),
+        (b"x\x1by", "binary control"),
+        (b"one\rtwo", "lone CR"),
+        (b"\r\n\n", "mixed LF and CRLF"),
     ] {
         fs::write(&path, bytes).unwrap();
-        let error = project.open_text(&relative).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
-        if bytes == b"\r\n\n" {
-            assert!(error.to_string().contains("mixed"));
-        }
+        assert_error(
+            project.open_text(&relative).unwrap_err(),
+            ErrorKind::InvalidData,
+            cause,
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
@@ -70,23 +83,45 @@ fn limit_counts_encoded_bytes_including_signature_and_crlf() {
     let mut doc = project.open_text(&relative).unwrap();
     let exact = "a".repeat(LIMIT - 5) + "\n";
     project.save_text(&mut doc, &exact).unwrap();
-    let bytes = fs::read(&path).unwrap();
+    let bytes = format!("\u{feff}{}\r\n", "a".repeat(LIMIT - 5)).into_bytes();
     assert_eq!(bytes.len(), LIMIT);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(doc.text, exact);
     assert_eq!(project.open_text(&relative).unwrap().text, exact);
-    for bad_edit in [&(exact.clone() + "x"), "x\0", "x\r", "one\r\ntwo\n"] {
-        assert!(project.save_text(&mut doc, bad_edit).is_err());
+    let over_limit = exact.clone() + "x";
+    for (bad_edit, cause) in [
+        (over_limit.as_str(), "1 MiB"),
+        ("x\0", "binary control"),
+        ("x\r", "lone CR"),
+        ("one\r\ntwo\n", "mixed LF and CRLF"),
+    ] {
+        assert_error(
+            project.save_text(&mut doc, bad_edit).unwrap_err(),
+            ErrorKind::InvalidData,
+            cause,
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(doc.text, exact);
     }
-    File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_len(LIMIT as u64 + 1)
-        .unwrap();
-    assert!(project.open_text(&relative).is_err());
-    assert!(project.save_text(&mut doc, "short").is_err());
-    assert_eq!(fs::metadata(path).unwrap().len(), LIMIT as u64 + 1);
+    let mut oversized = bytes.clone();
+    oversized.push(b'x');
+    fs::write(&path, &oversized).unwrap();
+    assert_error(
+        project.open_text(&relative).unwrap_err(),
+        ErrorKind::InvalidData,
+        "1 MiB",
+    );
+    assert_error(
+        project.save_text(&mut doc, "short").unwrap_err(),
+        ErrorKind::InvalidData,
+        "1 MiB",
+    );
+    assert_eq!(fs::read(&path).unwrap(), oversized);
+    assert_eq!(doc.text, exact);
+    fs::write(&path, bytes).unwrap();
+    project.save_text(&mut doc, "short\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbfshort\r\n");
+    assert_eq!(doc.text, "short\n");
 }
 
 #[test]
@@ -103,19 +138,28 @@ fn compares_real_bytes_even_if_length_and_timestamp_match() {
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    assert!(project.save_text(&mut doc, "edit").is_err());
+    assert_error(
+        project.save_text(&mut doc, "edit").unwrap_err(),
+        ErrorKind::Other,
+        "changed on disk",
+    );
     assert_eq!(doc.text, "unsaved buffer");
     assert_eq!(fs::read(&path).unwrap(), b"change");
     fs::remove_file(&path).unwrap();
+    assert_error(
+        project.save_text(&mut doc, "edit").unwrap_err(),
+        ErrorKind::NotFound,
+        "deleted or moved",
+    );
     assert_eq!(
-        project.save_text(&mut doc, "edit").unwrap_err().kind(),
+        fs::symlink_metadata(&path).unwrap_err().kind(),
         ErrorKind::NotFound
     );
-    assert!(!path.exists());
     assert_eq!(doc.text, "unsaved buffer");
     fs::write(&path, b"before").unwrap();
     project.save_text(&mut doc, "retry").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"retry");
+    assert_eq!(doc.text, "retry");
 }
 
 #[test]
@@ -123,46 +167,97 @@ fn refuses_format_only_conflicts_and_stale_second_editor() {
     let (_tmp, project, relative) = fixture(b"x\r\n");
     let path = project.root.join(&relative);
     let mut doc = project.open_text(&relative).unwrap();
+    doc.text = "unsaved buffer".into();
     for external in [b"x\n".as_slice(), b"\xef\xbb\xbfx\r\n"] {
         fs::write(&path, external).unwrap();
-        assert!(project.save_text(&mut doc, "x\n").is_err());
+        assert_error(
+            project.save_text(&mut doc, "x\n").unwrap_err(),
+            ErrorKind::Other,
+            "changed on disk",
+        );
         assert_eq!(fs::read(&path).unwrap(), external);
+        assert_eq!(doc.text, "unsaved buffer");
     }
     let mut first = project.open_text(&relative).unwrap();
     let mut second = project.open_text(&relative).unwrap();
-    project.save_text(&mut first, "first").unwrap();
-    assert!(project.save_text(&mut second, "second").is_err());
-    assert_eq!(project.open_text(&relative).unwrap().text, "first");
+    second.text = "second draft".into();
+    project.save_text(&mut first, "first\n").unwrap();
+    assert_error(
+        project.save_text(&mut second, "second").unwrap_err(),
+        ErrorKind::Other,
+        "changed on disk",
+    );
+    assert_eq!(first.text, "first\n");
+    assert_eq!(second.text, "second draft");
+    assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbffirst\r\n");
+    assert_eq!(project.open_text(&relative).unwrap().text, "first\n");
 }
 
 #[test]
 fn paths_and_project_identity_cannot_retarget_a_buffer() {
     let (tmp, project, relative) = fixture(b"source");
+    let path = project.root.join(&relative);
     for invalid in [
         Path::new(""),
         Path::new("../else"),
         Path::new("café/../café/résumé.txt"),
-        Path::new("café"),
         tmp.path(),
     ] {
-        assert!(project.open_text(invalid).is_err(), "{invalid:?}");
+        assert_error(
+            project.open_text(invalid).unwrap_err(),
+            ErrorKind::InvalidInput,
+            "relative to the project",
+        );
     }
+    let directory_error = project.open_text(Path::new("café")).unwrap_err();
+    #[cfg(unix)]
+    assert_error(directory_error, ErrorKind::InvalidData, "regular files");
+    #[cfg(windows)]
+    assert_eq!(directory_error.kind(), ErrorKind::PermissionDenied);
+    #[cfg(windows)]
+    assert_eq!(
+        directory_error.raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
+    );
+
     let mut doc = project.open_text(&relative).unwrap();
+    doc.text = "unsaved buffer".into();
     let copied_root = tmp.path().join("copy");
     fs::create_dir_all(copied_root.join("café")).unwrap();
     fs::copy(project.root.join(MANIFEST), copied_root.join(MANIFEST)).unwrap();
     fs::write(copied_root.join(&relative), "source").unwrap();
     let copy = Project::open(&copied_root.join(MANIFEST)).unwrap();
     assert_eq!(copy.id, project.id);
-    assert!(copy.save_text(&mut doc, "bad").is_err());
-    assert_eq!(fs::read(copied_root.join(&relative)).unwrap(), b"source");
-    doc.relative = "other.txt".into();
-    fs::write(project.root.join(&doc.relative), "source").unwrap();
-    assert!(project.save_text(&mut doc, "bad").is_err());
-    assert_eq!(
-        fs::read(project.root.join(&doc.relative)).unwrap(),
-        b"source"
+    assert_error(
+        copy.save_text(&mut doc, "bad").unwrap_err(),
+        ErrorKind::InvalidInput,
+        "project or relative path",
     );
+    assert_eq!(fs::read(&path).unwrap(), b"source");
+    assert_eq!(fs::read(copied_root.join(&relative)).unwrap(), b"source");
+    assert_eq!(doc.relative, relative);
+    assert_eq!(doc.text, "unsaved buffer");
+
+    let other = Path::new("other.txt");
+    let other_path = project.root.join(other);
+    fs::write(&other_path, b"source").unwrap();
+    doc.relative = other.into();
+    assert_error(
+        project.save_text(&mut doc, "bad").unwrap_err(),
+        ErrorKind::InvalidInput,
+        "project or relative path",
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"source");
+    assert_eq!(fs::read(&other_path).unwrap(), b"source");
+    assert_eq!(doc.relative, other);
+    assert_eq!(doc.text, "unsaved buffer");
+
+    doc.relative = relative.clone();
+    project.save_text(&mut doc, "retry").unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"retry");
+    assert_eq!(doc.text, "retry");
+    assert_eq!(fs::read(other_path).unwrap(), b"source");
+    assert_eq!(fs::read(copied_root.join(relative)).unwrap(), b"source");
 }
 
 #[test]
@@ -174,34 +269,59 @@ fn preserves_readonly_and_refuses_writes_through_hard_links() {
     let mut readonly = permissions.clone();
     readonly.set_readonly(true);
     fs::set_permissions(&path, readonly).unwrap();
-    assert!(project.save_text(&mut doc, "bad").is_err());
+    let readonly_error = project.save_text(&mut doc, "bad").unwrap_err();
+    #[cfg(unix)]
+    assert_error(readonly_error, ErrorKind::PermissionDenied, "read-only");
+    #[cfg(windows)]
+    assert_eq!(readonly_error.kind(), ErrorKind::PermissionDenied);
+    #[cfg(windows)]
+    assert_eq!(
+        readonly_error.raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
+    );
     assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(doc.text, "original");
     fs::set_permissions(&path, permissions).unwrap();
     let external = tmp.path().join("external");
     fs::hard_link(&path, &external).unwrap();
-    assert!(project.save_text(&mut doc, "bad").is_err());
+    assert_error(
+        project.save_text(&mut doc, "bad").unwrap_err(),
+        ErrorKind::InvalidData,
+        "multiple hard links",
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"original");
     assert_eq!(fs::read(&external).unwrap(), b"original");
     assert_eq!(doc.text, "original");
+    fs::remove_file(external).unwrap();
+    project.save_text(&mut doc, "retry").unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"retry");
+    assert_eq!(doc.text, "retry");
 }
 
 #[cfg(windows)]
 #[test]
 fn dos_aliases_streams_and_parent_aliases_are_rejected() {
-    let (_tmp, project, _) = fixture(b"origin");
+    let (_tmp, project, relative) = fixture(b"origin");
     for path in [
         "café/CON.txt",
         "café/COM¹",
         "café/résumé.txt::$DATA",
         "café/résumé.txt.",
         "café/.. /vice.project.json",
-        "C:relative",
     ] {
-        assert_eq!(
-            project.open_text(Path::new(path)).unwrap_err().kind(),
+        assert_error(
+            project.open_text(Path::new(path)).unwrap_err(),
             ErrorKind::InvalidInput,
-            "{path}"
+            "Device names, aliases, and alternate data streams",
         );
     }
+    assert_error(
+        project.open_text(Path::new("C:relative")).unwrap_err(),
+        ErrorKind::InvalidInput,
+        "relative to the project",
+    );
+    assert_eq!(fs::read(project.root.join(relative)).unwrap(), b"origin");
 }
 
 #[cfg(windows)]
@@ -220,10 +340,11 @@ fn saves_while_a_directory_watcher_and_a_shared_file_reader_are_open() {
         .custom_flags(0x0200_0000)
         .open(&project.root)
         .unwrap();
-    let _reader = File::open(&path).unwrap();
+    let _reader = fs::File::open(&path).unwrap();
     let mut doc = project.open_text(&relative).unwrap();
     project.save_text(&mut doc, "after").unwrap();
     assert_eq!(fs::read(path).unwrap(), b"after");
+    assert_eq!(doc.text, "after");
 }
 
 #[cfg(windows)]
@@ -253,14 +374,26 @@ fn linked_parent_and_replaced_project_root_cannot_redirect_a_save() {
     let mut doc = project.open_text(&relative).unwrap();
     fs::rename(project.root.join("café"), &original).unwrap();
     link_dir(&external.join("café"), &project.root.join("café"));
-    assert!(project.open_text(&relative).is_err());
-    assert!(project.save_text(&mut doc, "wrong").is_err());
+    assert_link_error(project.open_text(&relative).unwrap_err());
+    assert_link_error(project.save_text(&mut doc, "wrong").unwrap_err());
+    assert_eq!(fs::read(external.join(&relative)).unwrap(), b"baseline");
+    assert_eq!(doc.text, "baseline");
     fs::rename(&project.root, tmp.path().join("moved")).unwrap();
     link_dir(&external, &project.root);
-    assert!(project.open_text(&relative).is_err());
-    assert!(project.save_text(&mut doc, "wrong").is_err());
-    assert_eq!(fs::read(external.join(relative)).unwrap(), b"baseline");
+    assert_link_error(project.open_text(&relative).unwrap_err());
+    assert_link_error(project.save_text(&mut doc, "wrong").unwrap_err());
+    assert_eq!(fs::read(external.join(&relative)).unwrap(), b"baseline");
     assert_eq!(doc.text, "baseline");
+}
+
+#[cfg(unix)]
+fn assert_link_error(error: io::Error) {
+    assert_eq!(error.kind(), ErrorKind::FilesystemLoop, "{error}");
+}
+
+#[cfg(windows)]
+fn assert_link_error(error: io::Error) {
+    assert_error(error, ErrorKind::InvalidData, "link or reparse point");
 }
 
 #[test]
@@ -275,12 +408,27 @@ fn refuses_a_leaf_replaced_with_a_file_symlink() {
     std::os::unix::fs::symlink(&external, &path).unwrap();
     #[cfg(windows)]
     match std::os::windows::fs::symlink_file(&external, &path) {
-        Err(e) if e.raw_os_error() == Some(1314) => return,
+        Err(error)
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32) =>
+        {
+            panic!(
+                "Windows file-symlink test requires Developer Mode or SeCreateSymbolicLinkPrivilege. Enable Developer Mode or grant that privilege to this test account, then rerun the test. {error}"
+            )
+        }
+        Err(error) => panic!("creating the Windows file symlink failed: {error}"),
         result => result.unwrap(),
     }
-    assert!(project.open_text(&relative).is_err());
-    assert!(project.save_text(&mut doc, "wrong").is_err());
+    assert_link_error(project.open_text(&relative).unwrap_err());
+    assert_link_error(project.save_text(&mut doc, "wrong").unwrap_err());
     assert_eq!(fs::read(external).unwrap(), b"baseline");
+    assert!(
+        fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(doc.text, "baseline");
 }
 
 #[cfg(windows)]
@@ -293,11 +441,17 @@ fn keeps_file_streams_and_refuses_a_competing_writer() {
     fs::write(&stream, "metadata").unwrap();
     let mut doc = project.open_text(&relative).unwrap();
     let writer = OpenOptions::new().write(true).open(&path).unwrap();
-    assert!(project.save_text(&mut doc, "replacement").is_err());
+    let error = project.save_text(&mut doc, "replacement").unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+    );
     assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(doc.text, "original");
     drop(writer);
     project.save_text(&mut doc, "replacement").unwrap();
     assert_eq!(fs::read(stream).unwrap(), b"metadata");
+    assert_eq!(doc.text, "replacement");
 }
 
 #[cfg(windows)]
@@ -318,9 +472,11 @@ fn honors_explicit_dacl_and_preserves_it_on_success() {
     // Everyone, Write Data. A temp-file replacement would bypass this deny ACE.
     icacls(&path, &["/deny", "*S-1-1-0:(WD)"]);
     let denied = icacls(&path, &[]);
+    let denied_error = project.save_text(&mut doc, "edit").unwrap_err();
+    assert_eq!(denied_error.kind(), ErrorKind::PermissionDenied);
     assert_eq!(
-        project.save_text(&mut doc, "edit").unwrap_err().kind(),
-        ErrorKind::PermissionDenied
+        denied_error.raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
     );
     assert_eq!(fs::read(&path).unwrap(), b"original");
     assert_eq!(doc.text, "original");
@@ -330,6 +486,7 @@ fn honors_explicit_dacl_and_preserves_it_on_success() {
     let allowed = icacls(&path, &[]);
     project.save_text(&mut doc, "edit").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"edit");
+    assert_eq!(doc.text, "edit");
     assert_eq!(icacls(&path, &[]), allowed);
 }
 
@@ -347,8 +504,22 @@ fn keeps_posix_permissions_and_rejects_non_regular_files() {
         0o640
     );
     fs::set_permissions(&path, fs::Permissions::from_mode(0o4640)).unwrap();
-    assert!(project.save_text(&mut doc, "z").is_err());
+    assert_error(
+        project.save_text(&mut doc, "z").unwrap_err(),
+        ErrorKind::InvalidData,
+        "special permission bits",
+    );
     assert_eq!(fs::read(&path).unwrap(), b"y");
+    assert_eq!(doc.text, "y");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    project.save_text(&mut doc, "z").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"z");
+    assert_eq!(doc.text, "z");
     let _socket = UnixListener::bind(project.root.join("socket")).unwrap();
-    assert!(project.open_text(Path::new("socket")).is_err());
+    let socket_error = project.open_text(Path::new("socket")).unwrap_err();
+    assert_eq!(socket_error.kind(), ErrorKind::Other);
+    assert_eq!(
+        socket_error.raw_os_error(),
+        Some(rustix::io::Errno::NXIO.raw_os_error())
+    );
 }

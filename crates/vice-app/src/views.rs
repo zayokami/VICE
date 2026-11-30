@@ -1,11 +1,11 @@
 use crate::{
     FilterAssets, NewProject, OpenProject,
-    shell::{Page, Shell},
+    shell::{Feedback, Page, Recovery, Shell},
     style::{Ink, apply_theme, meta_font, ui_font},
 };
 use gpui_kit::{
     component::{
-        Disableable, Icon, IconName, Sizable, TitleBar,
+        ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         radio::RadioGroup,
     },
@@ -529,6 +529,102 @@ impl Shell {
         )
     }
 
+    fn error_banner(&self, ink: Ink, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let Feedback::Error { message, recovery } = &self.feedback else {
+            return None;
+        };
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        match recovery {
+            Recovery::OpenProject { missing } => {
+                actions = actions.child(
+                    action(
+                        "choose-project-file",
+                        "Choose Project File…",
+                        cx,
+                        |shell, _, cx| shell.pick(false, cx),
+                    )
+                    .compact(),
+                );
+                if let Some(path) = missing
+                    && self.history.iter().any(|entry| entry.path == *path)
+                {
+                    let path = path.clone();
+                    actions = actions.child(
+                        action(
+                            "remove-missing-project",
+                            "Remove from Recents",
+                            cx,
+                            move |shell, _, cx| {
+                                if let Some(index) =
+                                    shell.history.iter().position(|entry| entry.path == path)
+                                {
+                                    shell.forget(index, cx);
+                                }
+                            },
+                        )
+                        .compact(),
+                    );
+                }
+            }
+            Recovery::CreateProject => {
+                actions = actions.child(
+                    action(
+                        "choose-project-location",
+                        "Choose Location…",
+                        cx,
+                        |shell, _, cx| shell.pick(true, cx),
+                    )
+                    .compact(),
+                )
+            }
+            Recovery::RefreshAssets => {
+                actions = actions.child(
+                    action(
+                        "refresh-after-error",
+                        "Refresh Files",
+                        cx,
+                        |shell, _, cx| shell.refresh(cx),
+                    )
+                    .compact(),
+                )
+            }
+            Recovery::Dismiss => {}
+        }
+        Some(
+            div()
+                .flex_none()
+                .bg(ink.panel)
+                .border_t_1()
+                .border_color(ink.line)
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .id("shell-error")
+                        .role(Role::Alert)
+                        .max_h(px(96.))
+                        .overflow_y_scroll()
+                        .border_l_2()
+                        .border_color(cx.theme().danger)
+                        .pl_2()
+                        .child(message.clone()),
+                )
+                .child(
+                    actions.child(
+                        action("dismiss-error", "Dismiss", cx, |shell, _, cx| {
+                            shell.feedback = Feedback::Idle;
+                            cx.notify();
+                        })
+                        .compact()
+                        .ghost(),
+                    ),
+                ),
+        )
+    }
+
     fn status_bar(&self, ink: Ink) -> Div {
         let scope = if self.page == Page::Workspace
             && let Some(project) = &self.project
@@ -542,13 +638,13 @@ impl Shell {
         } else {
             "Local workspace".to_owned()
         };
-        let feedback = if self.notice.is_empty() {
-            self.project
+        let feedback = match &self.feedback {
+            Feedback::Status(status) => *status,
+            _ => self
+                .project
                 .as_ref()
                 .map(|project| project.name.as_str())
-                .unwrap_or("No project open")
-        } else {
-            &self.notice
+                .unwrap_or("No project open"),
         };
         div()
             .flex_none()
@@ -639,6 +735,7 @@ impl Render for Shell {
                     .when(!workspace, |view| view.overflow_y_scroll())
                     .child(content),
             )
+            .children(self.error_banner(ink, cx))
             .child(self.status_bar(ink))
     }
 }

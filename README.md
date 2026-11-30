@@ -22,6 +22,8 @@ cargo run --locked -p vice-app
 
 The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`.
 
+If a recent project has moved, click its entry and use **Choose Project File…** to open the manifest at its new location. VICE updates the recent entry using the project ID. **Remove from Recents** drops the missing path from history and leaves the project files on disk.
+
 ## Inspect assets
 
 Press **Ctrl+F** in the asset browser to filter the current folder. Type part of a filename or an extension such as `.dds`. Matching ignores case and includes folders. Press **Enter** to move focus to the results, then use the arrow keys to select a match. **Esc** clears the filter. Refresh keeps the query, and entering another folder starts with its full listing.
@@ -53,7 +55,10 @@ Press **Ctrl+S** to save the active document or **Ctrl+W** to close its tab. If 
 
 Use `vice_core::with_vicepf` to inspect a binary manifest. On Windows, the callback borrows the project UUID and UTF-8 name directly from a read-only file mapping. `VicepfView::parse` accepts an existing byte slice. Opening a workspace keeps an owned project summary and releases the mapping when loading finishes.
 
+Run the strict checks from PowerShell:
+
 ```powershell
-cargo test --locked --workspace
-cargo fmt --all -- --check
+.\scripts\test-strict.ps1
 ```
+
+The script checks formatting, runs Clippy across all workspace targets with warnings treated as errors, runs the workspace tests including ignored cases, and builds the Windows Release executable. It exits on the first failed stage. The Windows filesystem tests use an NTFS temporary directory and require permission to create file symlinks (available with Windows Developer Mode).
