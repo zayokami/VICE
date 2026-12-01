@@ -1,6 +1,7 @@
 use crate::{
     browser::{Checksum, Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
     checksum::{Comparison, compare},
+    hex::{self, ROW_BYTES, Signature},
     i18n::{t, tf},
     search::SearchIndex,
     shell::{CompactPane, Shell},
@@ -58,11 +59,19 @@ fn entry_context_menu(
                     }),
                 ))
             }
-            EntryKind::File => menu.item(PopupMenuItem::new(t("assets.open_text")).on_click(
-                window.listener_for(&owner, move |shell, _, window, cx| {
-                    shell.open_text(target.clone(), window, cx)
-                }),
-            )),
+            EntryKind::File => {
+                let hex_target = target.clone();
+                menu.item(PopupMenuItem::new(t("assets.open_text")).on_click(
+                    window.listener_for(&owner, move |shell, _, window, cx| {
+                        shell.open_text(target.clone(), window, cx)
+                    }),
+                ))
+                .item(PopupMenuItem::new(t("hex.open")).on_click(
+                    window.listener_for(&owner, move |shell, _, window, cx| {
+                        shell.open_hex(hex_target.clone(), window, cx)
+                    }),
+                ))
+            }
             EntryKind::Link | EntryKind::Unavailable => menu,
         };
         let copy = relative_path(&path);
@@ -264,6 +273,11 @@ fn entry_icon(kind: EntryKind) -> IconName {
 
 const KIND_COLUMN: f32 = 56.;
 const SIZE_COLUMN: f32 = 80.;
+const HEX_ROW: f32 = 20.;
+const HEX_CELL: f32 = 22.;
+const HEX_GROUP_GAP: f32 = 8.;
+/// The approximate advance of one metadata-font character at 12 px.
+const HEX_CHAR: f32 = 7.4;
 const TIME_COLUMN: f32 = 120.;
 
 // UniformList lays out each item as a root. Resolve its width against the list
@@ -364,6 +378,21 @@ fn sort_header(
 }
 
 impl Shell {
+    /// Moves the hex view so the scrollbar thumb centres on `y`, a window position.
+    fn drag_hex_scrollbar(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let Some(view) = &self.hex else {
+            return;
+        };
+        let track = view.track.get();
+        let height = f32::from(track.size.height);
+        if height <= 0. {
+            return;
+        }
+        let fraction = (f32::from(y - track.origin.y) / height).clamp(0., 1.) as f64;
+        let row = (fraction * view.max_top_row() as f64).round() as u64;
+        self.scroll_hex_to(row, cx);
+    }
+
     fn asset_count(&self, total: usize) -> String {
         let total = item_count(total);
         if self.browser.filter().is_empty() {
@@ -962,6 +991,435 @@ impl Shell {
         )
     }
 
+    fn hex_row(&self, row: u64, digits: usize, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(view) = &self.hex else {
+            return div();
+        };
+        let len = view.len.unwrap_or(0);
+        let start = row * ROW_BYTES;
+        let end = (start + ROW_BYTES).min(len);
+        let mut cells = div().flex().flex_none();
+        let mut text = String::new();
+        let mut marked_text = None;
+        for offset in start..start + ROW_BYTES {
+            let column = offset - start;
+            let gap = if column == 8 { HEX_GROUP_GAP } else { 0. };
+            if offset >= end {
+                cells = cells.child(div().w(px(HEX_CELL)).ml(px(gap)));
+                continue;
+            }
+            let byte = view.chunks.byte(offset);
+            let marked = view.mark == Some(offset);
+            let glyph = byte.map_or('·', hex::ascii);
+            if marked {
+                marked_text = Some((text.chars().count(), glyph));
+            }
+            text.push(glyph);
+            cells = cells.child(
+                div()
+                    .w(px(HEX_CELL))
+                    .ml(px(gap))
+                    .text_center()
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .text_color(if byte.is_some() { ink.text } else { ink.quiet })
+                    .when(marked, |cell| {
+                        cell.bg(ink.selected).font_weight(FontWeight::BOLD)
+                    })
+                    .child(byte.map_or_else(|| "··".to_owned(), |byte| format!("{byte:02X}")))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            if let Some(view) = &mut shell.hex {
+                                view.mark = Some(offset);
+                                window.focus(&view.focus, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        // The text column highlights the same byte as the hex column.
+        let text_cell = match marked_text {
+            Some((index, glyph)) => {
+                let before: String = text.chars().take(index).collect();
+                let after: String = text.chars().skip(index + 1).collect();
+                div()
+                    .flex()
+                    .child(before)
+                    .child(div().bg(ink.selected).child(glyph.to_string()))
+                    .child(after)
+            }
+            None => div().child(text),
+        };
+        div()
+            .h(px(HEX_ROW))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(16.))
+            .px(px(size::PANE_X))
+            .font(meta_font())
+            .text_size(px(size::META))
+            .child(
+                div()
+                    .w(px(digits as f32 * HEX_CHAR + 4.))
+                    .flex_none()
+                    .text_color(ink.quiet)
+                    .child(format!("{start:0digits$X}")),
+            )
+            .child(cells)
+            .child(text_cell.flex_none().text_color(ink.text))
+    }
+
+    fn hex_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(view) = &self.hex else {
+            return div();
+        };
+        let digits = hex::offset_digits(view.len.unwrap_or(0));
+        let rows_total = hex::row_count(view.len.unwrap_or(0));
+        let visible = view.visible_rows.get();
+        // Before the first layout the viewport height is unknown; draw a screenful.
+        let shown = if visible == 0 { 40 } else { visible + 1 };
+        let last = (view.top_row + shown).min(rows_total);
+        let signature = view.signature.map(|signature| match signature {
+            Signature::Rpf(version) => tf("hex.sig.rpf", &[("version", &version.to_string())]),
+            Signature::Rsc(version) => tf("hex.sig.rsc", &[("version", &version.to_string())]),
+            Signature::Dds => t("hex.sig.dds"),
+            Signature::Png => t("hex.sig.png"),
+            Signature::Jpeg => t("hex.sig.jpeg"),
+            Signature::Zip => t("hex.sig.zip"),
+            Signature::Gzip => t("hex.sig.gzip"),
+            Signature::Ogg => t("hex.sig.ogg"),
+            Signature::Wav => t("hex.sig.wav"),
+            Signature::Executable => t("hex.sig.exe"),
+            Signature::Xml => t("hex.sig.xml"),
+            Signature::Utf8Bom => t("hex.sig.utf8_bom"),
+        });
+        let mark = view.mark.map(|offset| {
+            let value = view
+                .chunks
+                .byte(offset)
+                .map_or_else(|| "··".to_owned(), |byte| format!("0x{byte:02X}"));
+            tf(
+                "hex.mark",
+                &[
+                    ("hex", &format!("0x{offset:X}")),
+                    ("decimal", &grouped(offset)),
+                    ("value", &value),
+                ],
+            )
+        });
+        let info = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(16.))
+            .gap_y(px(4.))
+            .min_h(px(36.))
+            .py(px(4.))
+            .px(px(size::PANE_X))
+            .border_b_1()
+            .border_color(ink.line)
+            .text_size(px(size::META))
+            .text_color(ink.quiet)
+            .child(
+                div()
+                    .id("hex-signature")
+                    .test_support()
+                    .aria_label(signature.clone().unwrap_or_else(|| t("hex.no_signature")))
+                    .child(match &signature {
+                        Some(name) => tf("hex.signature", &[("name", name)]),
+                        None if view.len.is_none() => t("hex.reading"),
+                        None => t("hex.no_signature"),
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(t("hex.goto_label"))
+                    .child(
+                        Input::new(&view.goto)
+                            .id("hex-goto")
+                            .aria_label(t("hex.goto_label"))
+                            .small()
+                            .w(px(160.)),
+                    ),
+            )
+            .children(
+                view.goto_error
+                    .clone()
+                    .map(|error| div().text_color(ink.warning).child(error)),
+            )
+            .children(mark.map(|mark| {
+                div()
+                    .id("hex-mark")
+                    .role(Role::Status)
+                    .font(meta_font())
+                    .text_color(ink.text)
+                    .child(mark)
+            }));
+        let notice_row = |id: &'static str, glyph, color, message: String, action: Button| {
+            div()
+                .id(id)
+                .role(Role::Alert)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .px(px(size::PANE_X))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(ink.line)
+                .text_color(color)
+                .child(icon(glyph, size::ICON_SMALL, color))
+                .child(div().flex_1().min_w_0().child(message))
+                .child(action)
+        };
+        let header = div()
+            .h(px(28.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(16.))
+            .px(px(size::PANE_X))
+            .border_b_1()
+            .border_color(ink.line)
+            .font(meta_font())
+            .text_size(px(size::META))
+            .text_color(ink.quiet)
+            .child(
+                div()
+                    .w(px(digits as f32 * HEX_CHAR + 4.))
+                    .flex_none()
+                    .font(ui_font())
+                    .child(t("hex.column_offset")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .children((0..ROW_BYTES).map(|column| {
+                        div()
+                            .w(px(HEX_CELL))
+                            .ml(px(if column == 8 { HEX_GROUP_GAP } else { 0. }))
+                            .text_center()
+                            .child(format!("{column:02X}"))
+                    })),
+            )
+            .child(div().font(ui_font()).child(t("hex.column_text")));
+        let measured_rows = view.visible_rows.clone();
+        let rows = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        measured_rows.set((f32::from(bounds.size.height) / HEX_ROW).floor() as u64)
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .when(view.len == Some(0), |rows| {
+                rows.child(notice(ink).text_color(ink.quiet).child(t("hex.empty")))
+            })
+            .children((view.top_row..last).map(|row| self.hex_row(row, digits, ink, cx)));
+        // The scrollbar works in rows, not pixels, so it stays exact for any file size.
+        let track = view.track.get();
+        let track_height = f32::from(track.size.height).max(1.);
+        let max_top = view.max_top_row();
+        let thumb = if rows_total == 0 {
+            track_height
+        } else {
+            (track_height * visible.max(1) as f32 / rows_total as f32).clamp(24., track_height)
+        };
+        let fraction = if max_top == 0 {
+            0.
+        } else {
+            view.top_row as f64 / max_top as f64
+        };
+        let thumb_top = (track_height - thumb) * fraction as f32;
+        let measured_track = view.track.clone();
+        let scrollbar = div()
+            .id("hex-scrollbar")
+            .relative()
+            .w(px(12.))
+            .flex_none()
+            .h_full()
+            .bg(ink.panel)
+            .border_l_1()
+            .border_color(ink.line)
+            .child(
+                canvas(
+                    move |bounds, _, _| measured_track.set(bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .when(max_top > 0, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .left(px(2.))
+                        .w(px(7.))
+                        .top(px(thumb_top))
+                        .h(px(thumb))
+                        .rounded(px(4.))
+                        .bg(ink.control),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+                    if let Some(view) = &mut shell.hex {
+                        view.dragging = true;
+                    }
+                    shell.drag_hex_scrollbar(event.position.y, cx);
+                }),
+            );
+        panel(ink)
+            .bg(ink.canvas)
+            .on_mouse_move(cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
+                let dragging = shell.hex.as_ref().is_some_and(|view| view.dragging);
+                if !dragging {
+                    return;
+                }
+                if event.pressed_button == Some(MouseButton::Left) {
+                    shell.drag_hex_scrollbar(event.position.y, cx);
+                } else if let Some(view) = &mut shell.hex {
+                    view.dragging = false;
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|shell, _, _, _| {
+                    if let Some(view) = &mut shell.hex {
+                        view.dragging = false;
+                    }
+                }),
+            )
+            .child(
+                bar(ink)
+                    .on_action(
+                        cx.listener(|shell, _: &Escape, window, cx| shell.close_hex(window, cx)),
+                    )
+                    .child(icon(IconName::Binary, size::ICON, ink.quiet))
+                    .child(
+                        meta(view.path.display().to_string())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(ink.text),
+                    )
+                    .children(
+                        view.len
+                            .map(|len| meta(size_with_bytes(Some(len))).id("hex-size").flex_none()),
+                    )
+                    .child(utility(
+                        "close-hex",
+                        IconName::Close,
+                        t("hex.close"),
+                        cx,
+                        |shell, window, cx| shell.close_hex(window, cx),
+                    )),
+            )
+            .child(info)
+            .when(view.changed, |surface| {
+                surface.child(notice_row(
+                    "hex-changed",
+                    IconName::TriangleAlert,
+                    ink.warning,
+                    t("hex.changed"),
+                    command(
+                        "hex-reload",
+                        IconName::RefreshCw,
+                        t("hex.reload"),
+                        cx,
+                        |shell, _, cx| shell.reload_hex(cx),
+                    ),
+                ))
+            })
+            .children(view.error.clone().map(|error| {
+                notice_row(
+                    "hex-error",
+                    IconName::CircleAlert,
+                    ink.error,
+                    error,
+                    command(
+                        "hex-retry",
+                        IconName::RefreshCw,
+                        t("assets.retry"),
+                        cx,
+                        |shell, _, cx| shell.retry_hex(cx),
+                    ),
+                )
+            }))
+            .child(header)
+            .child(
+                div()
+                    .id("hex-focus")
+                    .test_support()
+                    .role(Role::Grid)
+                    .aria_label(tf(
+                        "hex.label",
+                        &[("path", &view.path.display().to_string())],
+                    ))
+                    .track_focus(&view.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_scroll(cx.listener(|shell, event: &ScrollEvent, _, cx| {
+                        let Some(view) = &mut shell.hex else {
+                            return;
+                        };
+                        let delta = f32::from(event.delta.pixel_delta(px(HEX_ROW)).y);
+                        let rows = view.wheel_remainder - delta / HEX_ROW;
+                        let whole = rows.trunc();
+                        view.wheel_remainder = rows - whole;
+                        if whole != 0. {
+                            shell.scroll_hex_by(whole as i64, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        let Some(view) = &shell.hex else {
+                            return;
+                        };
+                        let page = view.visible_rows.get().max(2) as i64 - 1;
+                        match event.keystroke.key.as_str() {
+                            "up" => shell.scroll_hex_by(-1, cx),
+                            "down" => shell.scroll_hex_by(1, cx),
+                            "pageup" => shell.scroll_hex_by(-page, cx),
+                            "pagedown" => shell.scroll_hex_by(page, cx),
+                            "home" => shell.scroll_hex_to(0, cx),
+                            "end" => shell.scroll_hex_to(u64::MAX, cx),
+                            "g" if event.keystroke.modifiers.control => {
+                                let goto = view.goto.focus_handle(cx);
+                                window.focus(&goto, cx);
+                            }
+                            "escape" => shell.close_hex(window, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(rows)
+                    .child(scrollbar),
+            )
+    }
+
     fn search_row(&self, index: usize, focused: bool, ink: Ink, cx: &Context<Self>) -> AnyElement {
         let (Some(search), Some(SearchIndex::Ready(walk))) = (&self.search, &self.search_index)
         else {
@@ -1545,14 +2003,31 @@ impl Shell {
                                 })),
                         )
                         .when(file, |body| {
-                            body.child(self.checksum_field(ink, cx))
-                                .child(section(ink).child(div().flex().mx(px(-6.)).child(command(
-                                    "open-text",
-                                    IconName::FileText,
-                                    t("assets.open_text"),
-                                    cx,
-                                    |shell, window, cx| shell.open_selected_text(window, cx),
-                                ))))
+                            body.child(self.checksum_field(ink, cx)).child(
+                                section(ink).child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .mx(px(-6.))
+                                        .child(command(
+                                            "open-text",
+                                            IconName::FileText,
+                                            t("assets.open_text"),
+                                            cx,
+                                            |shell, window, cx| {
+                                                shell.open_selected_text(window, cx)
+                                            },
+                                        ))
+                                        .child(command(
+                                            "open-hex",
+                                            IconName::Binary,
+                                            t("hex.open"),
+                                            cx,
+                                            |shell, window, cx| shell.open_selected_hex(window, cx),
+                                        )),
+                                ),
+                            )
                         })
                     }),
             )
@@ -1716,6 +2191,7 @@ impl Shell {
         }
         let content = match (&self.editor, self.show_editor) {
             (Some(editor), true) => editor.clone().into_any_element(),
+            _ if self.hex.is_some() => self.hex_view(ink, cx).into_any_element(),
             _ if self.search.is_some() => self.search_view(ink, cx).into_any_element(),
             _ => self
                 .assets(ink, wide, !tree, width >= TREE_BREAK, show_time, cx)

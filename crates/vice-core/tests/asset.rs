@@ -71,6 +71,34 @@ fn hashes_a_whitened_text_sample_after_unmasking() {
 }
 
 #[test]
+fn reads_ranges_of_a_file_and_returns_nothing_past_the_end() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    let (_temp, project) = fixture(&bytes);
+    let path = Path::new(ASSET);
+    let head = project.read_asset_range(path, 0, 16).unwrap();
+    assert_eq!(head.bytes, &bytes[..16]);
+    assert_eq!(head.len, 256);
+    let tail = project.read_asset_range(path, 250, 64).unwrap();
+    assert_eq!(tail.bytes, &bytes[250..]);
+    let past = project.read_asset_range(path, 1_000, 64).unwrap();
+    assert!(past.bytes.is_empty());
+    assert_eq!(past.len, 256);
+    // Folders and paths outside the project fail the same checks as hashing.
+    assert!(
+        project
+            .read_asset_range(Path::new("assets"), 0, 16)
+            .is_err()
+    );
+    assert_eq!(
+        project
+            .read_asset_range(Path::new("../x"), 0, 16)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn hashes_a_readonly_hard_link_without_changing_either_name() {
     let bytes: Vec<u8> = (0..=255).collect();
     let (temp, project) = fixture(&bytes);

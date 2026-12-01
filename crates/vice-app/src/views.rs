@@ -952,6 +952,8 @@ impl Shell {
         {
             let context = if self.show_editor {
                 t("status.text_editor")
+            } else if self.hex.is_some() {
+                t("status.hex")
             } else if self.search.is_some() {
                 t("status.search")
             } else {

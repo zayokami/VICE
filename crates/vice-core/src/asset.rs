@@ -2,11 +2,37 @@ use crate::{Project, problem::problem, text::regular_metadata};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write,
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
 
+/// Bytes read from part of a project file, with the file's length at the time.
+#[derive(Debug)]
+pub struct AssetRange {
+    pub bytes: Vec<u8>,
+    /// The whole file's length when this range was read.
+    pub len: u64,
+}
+
 impl Project {
+    /// Reads up to `max` bytes of a regular project file starting at `offset`,
+    /// through the same checks as hashing. A range past the end comes back empty.
+    pub fn read_asset_range(
+        &self,
+        relative: &Path,
+        offset: u64,
+        max: usize,
+    ) -> io::Result<AssetRange> {
+        let (_, mut file) = self.open_asset_reader(relative)?;
+        let len = regular_metadata(&file)?.len();
+        let start = offset.min(len);
+        file.seek(SeekFrom::Start(start))?;
+        let available = usize::try_from(len - start).unwrap_or(usize::MAX);
+        let mut bytes = Vec::with_capacity(max.min(available));
+        file.take(max as u64).read_to_end(&mut bytes)?;
+        Ok(AssetRange { bytes, len })
+    }
+
     /// Hashes the raw bytes of a regular project file, returning lowercase hex.
     /// Cancellation returns `Interrupted`. Windows denies competing writes and deletes.
     /// Unix checks identity and timestamps at completion, subject to filesystem precision.

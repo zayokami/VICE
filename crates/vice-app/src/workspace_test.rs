@@ -433,6 +433,60 @@ fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut Test
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn hex_view_reads_on_demand_jumps_to_offsets_and_closes_with_escape(cx: &mut TestAppContext) {
+    use crate::hex::Signature;
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    // 3 MiB: the start and the end live in different 64 KiB chunks.
+    let mut bytes = vec![0u8; 3 * 1024 * 1024];
+    bytes[..4].copy_from_slice(b"RSC7");
+    let end = bytes.len() - 1;
+    bytes[end] = 0xab;
+    fs::write(temp.path().join("demo/assets/big.ytd"), &bytes).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.refresh(cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_hex(Path::new("assets").join("big.ytd"), window, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let view = shell.read(cx).hex.as_ref().unwrap();
+        assert_eq!(view.len, Some(bytes.len() as u64));
+        assert_eq!(view.signature, Some(Signature::Rsc('7')));
+        assert_eq!(view.chunks.byte(0), Some(b'R'));
+        assert_eq!(view.chunks.byte(end as u64), None);
+        assert!(view.focus.is_focused(window));
+        window.press("ctrl-g", cx);
+        window.input("0x2FFFFF", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        let view = shell.read(cx).hex.as_ref().unwrap();
+        assert_eq!(view.mark, Some(end as u64));
+        assert_eq!(view.chunks.byte(end as u64), Some(0xab));
+        assert!(view.goto_error.is_none());
+        assert!(view.focus.is_focused(window));
+        window.press("home", cx);
+        assert_eq!(shell.read(cx).hex.as_ref().unwrap().top_row, 0);
+        window.press("escape", cx);
+        assert!(shell.read(cx).hex.is_none());
+        assert!(shell.read(cx).list_focus.is_focused(window));
+    })
+    .unwrap();
+}
+
 fn click_label(window: &mut Window, label: &str, cx: &mut App) {
     use gpui_kit::test::TestQueryExt;
     let position = window.find_by_label(label).bounds().center();

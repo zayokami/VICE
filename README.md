@@ -59,6 +59,14 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Under **SHA-256**, click **Calculate** to hash the bytes on disk, then **Copy SHA-256** to copy all 64 lowercase hex digits. Selecting another file or refreshing cancels a pending calculation. Use **Recalculate** after an external change.
 - Click **Compare with Reference** and paste the checksum the mod author published. VICE shows whether the calculated SHA-256 matches. Case, spaces, dashes, and a `sha256:` prefix are ignored. The reference stays while you check other files; press **Esc** or the clear button to remove it.
 
+### Inspect bytes
+
+- Click **Open in Hex Viewer** in Properties, or right-click a file, to see its bytes in the centre pane. Each row shows the offset, 16 bytes in hexadecimal, and their printable text. The view is read-only.
+- The header names the file's signature when it recognises one, such as a RAGE package (`RPF7`), a RAGE resource (`RSC7`), DDS, PNG, or ZIP. A signature only says what the header claims; it does not check the rest of the file.
+- Scroll with the wheel, the scrollbar, **Up**/**Down**, **Page Up**/**Page Down**, and **Home**/**End**. Files of any size open immediately: VICE reads 64 KiB at a time as you scroll and keeps only a few megabytes in memory.
+- Press **Ctrl+G**, type an offset in decimal (`416`) or hexadecimal (`0x1A0`), and press **Enter** to jump there. Click a byte to mark it; its offset and value appear in the header.
+- If the file's size changes on disk while it is open, VICE says so and offers **Reload**. **Esc** returns to the list.
+
 ### Edit text
 
 - Double-click a text file, press **Enter** on it, or click **Open as Text**. Files open as tabs. **Back to Assets** returns to the list and keeps your drafts.

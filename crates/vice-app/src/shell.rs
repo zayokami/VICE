@@ -1,6 +1,7 @@
 mod feedback;
 use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
+use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
 use crate::search::{ProjectSearch, SearchIndex};
 pub(crate) use feedback::read_reason;
@@ -12,6 +13,7 @@ use gpui_kit::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{cell::Cell, rc::Rc};
 use vice_core::{Game, Preferences, Project, Recent, SettingsStore};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,6 +52,8 @@ pub struct Shell {
     pub sha_reference: Option<ReferenceInput>,
     pub search: Option<ProjectSearch>,
     pub search_index: Option<SearchIndex>,
+    pub hex: Option<HexView>,
+    hex_id: u64,
     pub editor: Option<Entity<Editor>>,
     pub show_editor: bool,
     close_prompt_pending: bool,
@@ -140,6 +144,8 @@ impl Shell {
             sha_reference: None,
             search: None,
             search_index: None,
+            hex: None,
+            hex_id: 0,
             editor: None,
             show_editor: false,
             close_prompt_pending: false,
@@ -214,6 +220,11 @@ impl Shell {
         if let Some(search) = &self.search {
             search.input.update(cx, |input, cx| {
                 input.set_placeholder(t("search.placeholder"), window, cx)
+            });
+        }
+        if let Some(view) = &self.hex {
+            view.goto.update(cx, |input, cx| {
+                input.set_placeholder(t("hex.goto_placeholder"), window, cx)
             });
         }
         window.refresh();
@@ -441,6 +452,7 @@ impl Shell {
     pub fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_asset_error();
         self.show_editor = false;
+        self.hex = None;
         self.text_request += 1;
         if self.browser.current != path {
             self.asset_filter = None;
@@ -466,6 +478,7 @@ impl Shell {
         self.asset_filter = None;
         self.search = None;
         self.search_index = None;
+        self.hex = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
     }
@@ -501,6 +514,7 @@ impl Shell {
         }
         self.page = Page::Workspace;
         self.show_editor = false;
+        self.hex = None;
         self.compact_pane = CompactPane::Content;
         let search = self.search.get_or_insert_with(|| {
             let input =
@@ -639,6 +653,211 @@ impl Shell {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
+        cx.notify();
+    }
+
+    /// Opens `path` in the read-only hex view in the centre pane.
+    pub fn open_hex(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.search = None;
+        self.compact_pane = CompactPane::Content;
+        self.hex_id += 1;
+        let goto = cx.new(|cx| InputState::new(window, cx).placeholder(t("hex.goto_placeholder")));
+        let events = cx.subscribe_in(&goto, window, |shell, _, event, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                shell.hex_goto(window, cx);
+            }
+        });
+        let view = HexView {
+            path,
+            id: self.hex_id,
+            len: None,
+            signature: None,
+            chunks: hex::ChunkCache::default(),
+            top_row: 0,
+            visible_rows: Rc::new(Cell::new(0)),
+            track: Rc::new(Cell::new(Default::default())),
+            dragging: false,
+            wheel_remainder: 0.,
+            mark: None,
+            changed: false,
+            error: None,
+            focus: cx.focus_handle().tab_stop(true),
+            goto,
+            goto_error: None,
+            _goto_events: events,
+        };
+        window.focus(&view.focus, cx);
+        self.hex = Some(view);
+        self.load_hex_chunks(cx);
+        cx.notify();
+    }
+
+    pub fn open_selected_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.browser.selection() else {
+            return;
+        };
+        if entry.kind == vice_core::EntryKind::File {
+            self.open_hex(entry.relative.clone(), window, cx);
+        }
+    }
+
+    pub fn close_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hex = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    /// Requests every chunk the view could show from its top row.
+    fn load_hex_chunks(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = &self.hex else {
+            return;
+        };
+        let first = view.top_row * ROW_BYTES / CHUNK_BYTES;
+        let last = match view.len {
+            Some(0) => return,
+            Some(len) => ((view.top_row + LOOKAHEAD_ROWS) * ROW_BYTES).min(len - 1) / CHUNK_BYTES,
+            // The first read reports the length; until then, read only the start.
+            None => first,
+        };
+        for index in first..=last.max(first) {
+            self.load_hex_chunk(index, cx);
+        }
+    }
+
+    fn load_hex_chunk(&mut self, index: u64, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let Some(view) = &mut self.hex else {
+            return;
+        };
+        if view.chunks.get(index).is_some() {
+            return;
+        }
+        view.chunks.insert(index, Chunk::Loading);
+        view.chunks.trim(index);
+        let id = view.id;
+        let path = view.path.clone();
+        let read = cx.background_executor().spawn(async move {
+            project.read_asset_range(&path, index * CHUNK_BYTES, CHUNK_BYTES as usize)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(view) = &mut shell.hex else {
+                    return;
+                };
+                if view.id != id || !matches!(view.chunks.get(index), Some(Chunk::Loading)) {
+                    return;
+                }
+                match result {
+                    Ok(range) => {
+                        match view.len {
+                            None => {
+                                view.len = Some(range.len);
+                                view.top_row = view.top_row.min(view.max_top_row());
+                            }
+                            Some(len) if len != range.len => view.changed = true,
+                            Some(_) => {}
+                        }
+                        if index == 0 {
+                            view.signature = hex::signature(&range.bytes);
+                        }
+                        view.chunks
+                            .insert(index, Chunk::Ready(Arc::from(range.bytes)));
+                    }
+                    Err(err) => {
+                        view.chunks.insert(index, Chunk::Failed);
+                        view.error = Some(tf(
+                            "hex.failed",
+                            &[
+                                ("path", &view.path.display().to_string()),
+                                ("reason", &read_reason(&err)),
+                            ],
+                        ));
+                    }
+                }
+                shell.load_hex_chunks(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn scroll_hex_to(&mut self, row: u64, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.hex {
+            view.top_row = row.min(view.max_top_row());
+        }
+        self.load_hex_chunks(cx);
+        cx.notify();
+    }
+
+    pub fn scroll_hex_by(&mut self, rows: i64, cx: &mut Context<Self>) {
+        let Some(view) = &self.hex else {
+            return;
+        };
+        let row = if rows < 0 {
+            view.top_row.saturating_sub(rows.unsigned_abs())
+        } else {
+            view.top_row.saturating_add(rows as u64)
+        };
+        self.scroll_hex_to(row, cx);
+    }
+
+    /// Jumps to the offset typed in the Go to field and marks that byte.
+    pub fn hex_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.hex else {
+            return;
+        };
+        let Some(len) = view.len else {
+            return;
+        };
+        let text = view.goto.read(cx).value().to_string();
+        match hex::parse_offset(&text) {
+            None => view.goto_error = Some(t("hex.goto_invalid")),
+            Some(offset) if offset >= len => {
+                view.goto_error = Some(tf("hex.goto_past_end", &[("size", &len.to_string())]))
+            }
+            Some(offset) => {
+                view.goto_error = None;
+                view.mark = Some(offset);
+                window.focus(&view.focus, cx);
+                // Keep two rows of context above the target.
+                let row = (offset / ROW_BYTES).saturating_sub(2);
+                self.scroll_hex_to(row, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Reads the file again from the start of the current view.
+    pub fn reload_hex(&mut self, cx: &mut Context<Self>) {
+        self.hex_id += 1;
+        let id = self.hex_id;
+        if let Some(view) = &mut self.hex {
+            view.id = id;
+            view.chunks.clear();
+            view.len = None;
+            view.signature = None;
+            view.changed = false;
+            view.error = None;
+        }
+        self.load_hex_chunks(cx);
+        cx.notify();
+    }
+
+    pub fn retry_hex(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.hex {
+            view.chunks.clear_failed();
+            view.error = None;
+        }
+        self.load_hex_chunks(cx);
         cx.notify();
     }
 

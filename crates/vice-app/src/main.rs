@@ -3,6 +3,7 @@
 mod browser;
 mod checksum;
 mod editor;
+mod hex;
 mod i18n;
 mod search;
 mod shell;
