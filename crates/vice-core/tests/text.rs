@@ -374,21 +374,36 @@ fn linked_parent_and_replaced_project_root_cannot_redirect_a_save() {
     let mut doc = project.open_text(&relative).unwrap();
     fs::rename(project.root.join("café"), &original).unwrap();
     link_dir(&external.join("café"), &project.root.join("café"));
-    assert_link_error(project.open_text(&relative).unwrap_err());
-    assert_link_error(project.save_text(&mut doc, "wrong").unwrap_err());
+    assert_directory_link_error(project.asset_sha256(&relative, || false).unwrap_err());
+    assert_directory_link_error(project.open_text(&relative).unwrap_err());
+    assert_directory_link_error(project.save_text(&mut doc, "wrong").unwrap_err());
     assert_eq!(fs::read(external.join(&relative)).unwrap(), b"baseline");
     assert_eq!(doc.text, "baseline");
     fs::rename(&project.root, tmp.path().join("moved")).unwrap();
     link_dir(&external, &project.root);
-    assert_link_error(project.open_text(&relative).unwrap_err());
-    assert_link_error(project.save_text(&mut doc, "wrong").unwrap_err());
+    assert_directory_link_error(project.asset_sha256(&relative, || false).unwrap_err());
+    assert_directory_link_error(project.open_text(&relative).unwrap_err());
+    assert_directory_link_error(project.save_text(&mut doc, "wrong").unwrap_err());
     assert_eq!(fs::read(external.join(&relative)).unwrap(), b"baseline");
     assert_eq!(doc.text, "baseline");
 }
 
+fn assert_directory_link_error(error: io::Error) {
+    // O_DIRECTORY | O_NOFOLLOW can report ENOTDIR for an intermediate symlink.
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error()) {
+        return;
+    }
+    assert_link_error(error);
+}
+
 #[cfg(unix)]
 fn assert_link_error(error: io::Error) {
-    assert_eq!(error.kind(), ErrorKind::FilesystemLoop, "{error}");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(rustix::io::Errno::LOOP.raw_os_error()),
+        "{error}"
+    );
 }
 
 #[cfg(windows)]
@@ -419,6 +434,7 @@ fn refuses_a_leaf_replaced_with_a_file_symlink() {
         Err(error) => panic!("creating the Windows file symlink failed: {error}"),
         result => result.unwrap(),
     }
+    assert_link_error(project.asset_sha256(&relative, || false).unwrap_err());
     assert_link_error(project.open_text(&relative).unwrap_err());
     assert_link_error(project.save_text(&mut doc, "wrong").unwrap_err());
     assert_eq!(fs::read(external).unwrap(), b"baseline");
@@ -441,6 +457,13 @@ fn keeps_file_streams_and_refuses_a_competing_writer() {
     fs::write(&stream, "metadata").unwrap();
     let mut doc = project.open_text(&relative).unwrap();
     let writer = OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(
+        project
+            .asset_sha256(&relative, || false)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+    );
     let error = project.save_text(&mut doc, "replacement").unwrap_err();
     assert_eq!(
         error.raw_os_error(),

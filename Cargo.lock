@@ -7618,6 +7618,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",

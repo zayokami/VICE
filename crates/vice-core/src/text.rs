@@ -1,6 +1,6 @@
 use crate::{Project, project::is_link};
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
@@ -37,13 +37,18 @@ fn too_large() -> io::Error {
     invalid("The file exceeds the 1 MiB text editing limit.")
 }
 
-fn read_bytes(file: &mut File) -> io::Result<Vec<u8>> {
+pub(crate) fn regular_metadata(file: &File) -> io::Result<Metadata> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || is_link(&metadata) {
         return Err(invalid(
             "Only regular files inside the project can be opened.",
         ));
     }
+    Ok(metadata)
+}
+
+fn read_bytes(file: &mut File) -> io::Result<Vec<u8>> {
+    let metadata = regular_metadata(file)?;
     if metadata.len() > MAX_BYTES as u64 {
         return Err(too_large());
     }
@@ -124,9 +129,7 @@ fn write_bytes(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Project {
-    /// Opens at most 1 MiB of ordinary UTF-8 text. A file without line endings
-    /// uses LF for newly inserted lines.
-    pub fn open_text(&self, relative: &Path) -> io::Result<TextDocument> {
+    pub(crate) fn open_asset_reader(&self, relative: &Path) -> io::Result<(PathBuf, File)> {
         if relative.as_os_str().is_empty()
             || !relative
                 .components()
@@ -138,7 +141,14 @@ impl Project {
             ));
         }
         let root = self.text_root()?;
-        let mut file = platform::open(&root, relative, false)?;
+        let file = platform::open(&root, relative, false)?;
+        Ok((root, file))
+    }
+
+    /// Opens at most 1 MiB of ordinary UTF-8 text. A file without line endings
+    /// uses LF for newly inserted lines.
+    pub fn open_text(&self, relative: &Path) -> io::Result<TextDocument> {
+        let (root, mut file) = self.open_asset_reader(relative)?;
         let baseline = read_bytes(&mut file)?;
         let source = std::str::from_utf8(baseline.strip_prefix(BOM).unwrap_or(&baseline))
             .map_err(|_| invalid("The file is not valid UTF-8 text."))?;

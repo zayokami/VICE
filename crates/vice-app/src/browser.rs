@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::SystemTime,
 };
 use vice_core::{Entry, EntryKind};
@@ -11,6 +12,15 @@ use vice_core::{Entry, EntryKind};
 pub enum Directory {
     Loading,
     Ready(Vec<Entry>),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub enum Checksum {
+    #[default]
+    Idle,
+    Calculating(Arc<()>),
+    Ready(String),
     Failed(String),
 }
 
@@ -56,6 +66,7 @@ struct EntrySortKey {
 pub struct Browser {
     pub current: PathBuf,
     pub selected: Option<PathBuf>,
+    pub checksum: Checksum,
     selected_index: Option<usize>,
     filter: String,
     pub sort_column: SortColumn,
@@ -123,6 +134,7 @@ impl Browser {
     }
 
     pub fn clear_directories(&mut self) {
+        self.checksum = Checksum::Idle;
         self.folders.clear();
         self.visible_indices.clear();
         self.selected_index = None;
@@ -182,8 +194,7 @@ impl Browser {
                 .as_deref()
                 .is_some_and(|path| !matches_filter(path, &query))
             {
-                self.selected = None;
-                self.selected_index = None;
+                self.set_selection(None, None);
             }
             return;
         };
@@ -237,11 +248,6 @@ impl Browser {
                 .then_with(|| left.index.cmp(&right.index))
         });
         self.visible_indices = keys.into_iter().map(|key| key.index).collect();
-        if self.selected.is_some() && !self.filter.is_empty() && self.visible_indices.is_empty() {
-            // A query edit can hide the pending selection even during a refresh.
-            self.selected = None;
-            self.selected_index = None;
-        }
     }
 
     pub fn visible_len(&self) -> usize {
@@ -268,9 +274,16 @@ impl Browser {
             .visible_row(index)
             .is_some_and(|entry| entry.relative == path)
         {
-            self.selected = Some(path);
-            self.selected_index = Some(index);
+            self.set_selection(Some(path), Some(index));
         }
+    }
+
+    fn set_selection(&mut self, path: Option<PathBuf>, index: Option<usize>) {
+        if self.selected != path {
+            self.checksum = Checksum::Idle;
+        }
+        self.selected = path;
+        self.selected_index = index;
     }
 
     fn restore_selection(&mut self) -> Option<usize> {
@@ -287,7 +300,7 @@ impl Browser {
             .iter()
             .position(|&index| &rows[index].relative == path);
         if self.selected_index.is_none() {
-            self.selected = None;
+            self.set_selection(None, None);
         }
         self.selected_index
     }
@@ -296,12 +309,13 @@ impl Browser {
         if self.current == path {
             return self.cached_index();
         }
-        self.selected = self
+        let child = self
             .current
             .strip_prefix(&path)
             .ok()
             .and_then(|suffix| suffix.components().next())
             .map(|component| path.join(component));
+        self.set_selection(child, None);
         for ancestor in path.ancestors() {
             self.set_expanded(ancestor, true);
         }
@@ -319,8 +333,8 @@ impl Browser {
             (None, true) => 0,
             (None, false) => last,
         };
-        self.selected = Some(self.visible_row(next)?.relative.clone());
-        self.selected_index = Some(next);
+        let path = self.visible_row(next)?.relative.clone();
+        self.set_selection(Some(path), Some(next));
         Some(next)
     }
 }

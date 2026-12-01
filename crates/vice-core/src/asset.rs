@@ -1,0 +1,87 @@
+use crate::{Project, text::regular_metadata};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write,
+    io::{self, Read},
+    path::Path,
+};
+
+impl Project {
+    /// Hashes the raw bytes of a regular project file, returning lowercase hex.
+    /// Cancellation returns `Interrupted`. Windows denies competing writes and deletes.
+    /// Unix checks identity and timestamps at completion, subject to filesystem precision.
+    pub fn asset_sha256(
+        &self,
+        relative: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<String> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let check_cancelled = || {
+            if cancelled() {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Hashing cancelled.",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
+        let (_, mut file) = self.open_asset_reader(relative)?;
+        let before = regular_metadata(&file)?;
+
+        let changed = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The asset changed while hashing.",
+            )
+        };
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            check_cancelled()?;
+            let count = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            total += count as u64;
+            if total > before.len() {
+                return Err(changed());
+            }
+            hash.update(&buffer[..count]);
+        }
+
+        check_cancelled()?;
+        // Unix writers can ignore the advisory lock or replace a parent directory.
+        #[cfg(unix)]
+        let (_, current_file) = self.open_asset_reader(relative)?;
+        #[cfg(unix)]
+        let after = regular_metadata(&current_file)?;
+        #[cfg(unix)]
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return Err(changed());
+        }
+        #[cfg(windows)]
+        let after = file.metadata()?;
+        if before.len() != total
+            || after.len() != total
+            || before.modified()? != after.modified()?
+        {
+            return Err(changed());
+        }
+        let mut hex = String::with_capacity(64);
+        for byte in hash.finalize() {
+            write!(hex, "{byte:02x}").expect("writing to a String is infallible");
+        }
+        Ok(hex)
+    }
+}

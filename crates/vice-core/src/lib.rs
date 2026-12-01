@@ -1,3 +1,4 @@
+mod asset;
 mod project;
 mod settings;
 mod text;

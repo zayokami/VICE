@@ -1,5 +1,5 @@
 use crate::{
-    browser::{Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
+    browser::{Checksum, Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, ui_font},
     views::action,
@@ -759,6 +759,87 @@ impl Shell {
         )
     }
 
+    fn checksum_field(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let state = &self.browser.checksum;
+        let mut header = div().flex().items_center().justify_between().gap_1().child(
+            div()
+                .text_size(px(12.))
+                .text_color(ink.quiet)
+                .child("SHA-256"),
+        );
+        if matches!(state, Checksum::Calculating(_)) {
+            header = header.child(
+                action("cancel-sha256", "Cancel", cx, |shell, _, cx| {
+                    shell.browser.checksum = Checksum::Idle;
+                    cx.notify();
+                })
+                .compact()
+                .ghost()
+                .accessibility_label("Cancel SHA-256 calculation"),
+            );
+        } else {
+            let label = match state {
+                Checksum::Ready(_) => "Recalculate",
+                Checksum::Failed(_) => "Retry",
+                _ => "Calculate",
+            };
+            header = header.child(
+                action("calculate-sha256", label, cx, |shell, _, cx| {
+                    shell.calculate_sha256(cx)
+                })
+                .compact()
+                .ghost()
+                .accessibility_label(format!("{label} SHA-256")),
+            );
+        }
+        let field = div().flex().flex_col().gap_1().child(header);
+        match state {
+            Checksum::Idle => field,
+            Checksum::Calculating(_) => field.child(
+                div()
+                    .id("sha256-status")
+                    .role(Role::Status)
+                    .child("Calculating…"),
+            ),
+            Checksum::Failed(reason) => field.child(
+                div()
+                    .id("sha256-error")
+                    .test_support()
+                    .role(Role::Alert)
+                    .child(reason.clone()),
+            ),
+            Checksum::Ready(digest) => {
+                // Space the hex digits for visual comparison and wrapping in a narrow inspector.
+                let grouped = (0..digest.len())
+                    .step_by(8)
+                    .map(|start| &digest[start..start + 8])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                field
+                    .child(
+                        meta(grouped.clone())
+                            .id("sha256-digest")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(grouped)
+                            .whitespace_normal(),
+                    )
+                    .child(
+                        div().child(
+                            action("copy-sha256", "Copy SHA-256", cx, |shell, _, cx| {
+                                if let Checksum::Ready(value) = &shell.browser.checksum {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                                }
+                            })
+                            .compact()
+                            .ghost()
+                            .icon(IconName::Copy),
+                        ),
+                    )
+            }
+        }
+    }
+
     fn inspector(&self, ink: Ink, wide: bool, cx: &Context<Self>) -> Div {
         let project = self.project.as_ref().unwrap();
         let entry = self.browser.selection();
@@ -933,7 +1014,10 @@ impl Shell {
                                 ))
                                 .children(entry.metadata_error.as_ref().map(|err| {
                                     div().child(format!("Couldn’t read properties: {err}"))
-                                })),
+                                }))
+                                .when(entry.kind == EntryKind::File, |rows| {
+                                    rows.child(self.checksum_field(ink, cx))
+                                }),
                         )
                         .when(entry.kind == EntryKind::File, |body| {
                             body.child(

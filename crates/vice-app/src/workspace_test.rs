@@ -782,6 +782,147 @@ fn shortcut_filter_restores_all_assets_on_escape_and_close(cx: &mut TestAppConte
     view.update(|_, cx| assert_visible_assets(&shell, cx, &all));
 }
 
+// Independent SHA-256 vectors for the exact bytes b"asset" and b"changed".
+const ASSET_SHA256: &str = "d59386e0ae435e292fbe0ebcdb954b75ed5fb3922091277cb19f798fc5d50718";
+const CHANGED_SHA256: &str = "d67e2e944994496c8d8ec76eed0cf9f09679448d584b532bebf941852a37f5ed";
+
+fn open_sha256_properties(cx: &mut TestAppContext, directory: &Path) -> VisualTestContext {
+    let (handle, _) = open_assets(cx, directory, 2);
+    cx.simulate_window_resize(handle, size(px(1100.), px(900.)));
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.click(ElementId::Path(Path::new("assets/shot-00.dat").into()), cx);
+    });
+    cx.run_until_parked();
+    view
+}
+
+fn assert_sha256_idle(window: &mut Window, cx: &mut App) {
+    window.render_frame(cx);
+    assert_eq!(
+        window.find("calculate-sha256").label(),
+        Some("Calculate SHA-256")
+    );
+    assert!(window.try_find("copy-sha256").is_none());
+    assert!(window.try_find("cancel-sha256").is_none());
+    assert!(window.try_find("sha256-error").is_none());
+}
+
+fn assert_copies_sha256(window: &mut Window, cx: &mut App, expected: &str) {
+    window.render_frame(cx);
+    let result = window.find("sha256-digest");
+    assert_eq!(result.label().unwrap().replace(' ', ""), expected);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before copy".into()));
+    window.click("copy-sha256", cx);
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some(expected)
+    );
+}
+
+#[gpui_kit::test]
+fn properties_sha256_is_on_demand_and_switching_files_clears_the_result(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let mut view = open_sha256_properties(cx, temp.path());
+    view.update(|window, cx| {
+        assert_sha256_idle(window, cx);
+        window.click("calculate-sha256", cx);
+        assert!(window.find("cancel-sha256").visible());
+        assert!(window.try_find("copy-sha256").is_none());
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert_copies_sha256(window, cx, ASSET_SHA256);
+        window.click(ElementId::Path(Path::new("assets/shot-01.dat").into()), cx);
+        assert_sha256_idle(window, cx);
+    });
+    cx.run_until_parked();
+    view.update(assert_sha256_idle);
+}
+
+#[gpui_kit::test]
+fn properties_sha256_retries_a_deleted_file_and_refresh_invalidates_its_digest(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempdir().unwrap();
+    let mut view = open_sha256_properties(cx, temp.path());
+    let file = temp.path().join("demo/assets/shot-00.dat");
+    fs::remove_file(&file).unwrap();
+    view.update(|window, cx| window.click("calculate-sha256", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        let error = window.find("sha256-error");
+        assert!(error.visible());
+        assert_eq!(error.role(), Some(gpui_kit::Role::Alert));
+        assert_eq!(
+            window.find("calculate-sha256").label(),
+            Some("Retry SHA-256")
+        );
+        assert!(window.try_find("copy-sha256").is_none());
+        fs::write(&file, b"asset").unwrap();
+        window.click("calculate-sha256", cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert_copies_sha256(window, cx, ASSET_SHA256);
+        assert!(window.try_find("sha256-error").is_none());
+        fs::write(&file, b"changed").unwrap();
+        window.click("refresh", cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert_sha256_idle(window, cx);
+        window.click("calculate-sha256", cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| assert_copies_sha256(window, cx, CHANGED_SHA256));
+}
+
+#[gpui_kit::test]
+fn properties_sha256_ignores_a_large_files_completion_after_switching(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let mut view = open_sha256_properties(cx, temp.path());
+    let file = temp.path().join("demo/assets/shot-00.dat");
+    fs::write(file, vec![0x5a; 1024 * 1024]).unwrap();
+    view.update(|window, app| {
+        window.click("calculate-sha256", app);
+        // Finish the read but keep its completion off the UI thread until the selection changes.
+        while cx.dispatcher.tick(true) {}
+        window.click(ElementId::Path(Path::new("assets/shot-01.dat").into()), app);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        assert_sha256_idle(window, cx);
+        window.click("calculate-sha256", cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| assert_copies_sha256(window, cx, ASSET_SHA256));
+}
+
+#[gpui_kit::test]
+fn properties_sha256_can_cancel_and_restart_on_the_same_file(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let mut view = open_sha256_properties(cx, temp.path());
+    view.update(|window, cx| window.click("calculate-sha256", cx));
+    cx.run_until_parked();
+    view.update(|window, app| {
+        assert_copies_sha256(window, app, ASSET_SHA256);
+        window.click("calculate-sha256", app);
+        assert!(window.try_find("copy-sha256").is_none());
+        // The cancelled recalculation has already read "asset" when its replacement starts.
+        while cx.dispatcher.tick(true) {}
+        window.click("cancel-sha256", app);
+        assert_sha256_idle(window, app);
+        fs::write(temp.path().join("demo/assets/shot-00.dat"), b"changed").unwrap();
+        window.click("calculate-sha256", app);
+        assert!(window.find("cancel-sha256").visible());
+        assert!(window.try_find("copy-sha256").is_none());
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| assert_copies_sha256(window, cx, CHANGED_SHA256));
+}
+
 #[gpui_kit::test]
 fn narrow_inspector_returns_to_the_selected_asset(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();

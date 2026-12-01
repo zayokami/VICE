@@ -1,5 +1,5 @@
 mod feedback;
-use crate::browser::{Browser, Directory};
+use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
 pub(crate) use feedback::{Feedback, Recovery};
 use feedback::{read_reason, storage_write_error};
@@ -8,6 +8,7 @@ use gpui_kit::{
     *,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use vice_core::{Game, Preferences, Project, Recent, SettingsStore};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -496,6 +497,42 @@ impl Shell {
         if entry.kind == vice_core::EntryKind::File {
             self.open_text(entry.relative.clone(), window, cx);
         }
+    }
+
+    pub fn calculate_sha256(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .browser
+            .selection()
+            .filter(|e| e.kind == vice_core::EntryKind::File)
+        else {
+            return;
+        };
+        let path = entry.relative.clone();
+        let project = self.project.as_ref().unwrap().clone();
+        let request = Arc::new(());
+        // The selected file owns the only strong reference for the lifetime of this read.
+        let ticket = Arc::downgrade(&request);
+        self.browser.checksum = Checksum::Calculating(request);
+        cx.notify();
+        let worker_ticket = ticket.clone();
+        let read = cx.background_executor().spawn(async move {
+            project.asset_sha256(&path, || worker_ticket.strong_count() == 0)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Checksum::Calculating(current) = &shell.browser.checksum
+                    && Arc::as_ptr(current) == ticket.as_ptr()
+                {
+                    shell.browser.checksum = match result {
+                        Ok(value) => Checksum::Ready(value),
+                        Err(err) => Checksum::Failed(read_reason(&err)),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_text(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {

@@ -32,6 +32,8 @@ Use **Up** and **Down** in the file list to compare entries without leaving the 
 
 Right-click a file to open it as text or copy its project-relative path. The same menu on a folder, in the list or the tree, offers **Open Folder**. Right-click the empty area of the list to refresh it.
 
+To verify a file's contents, select it and choose **Calculate** beside **SHA-256** in Properties. Use **Copy SHA-256** to copy all 64 lowercase hex digits for comparison with a reference checksum or another file. The checksum covers the bytes on disk, including binary assets. Selecting another file or refreshing the folder clears the result and cancels a pending read. Use **Recalculate** after an external change.
+
 See [DESIGN.md](DESIGN.md) for the workspace specification and [PRODUCT.md](PRODUCT.md) for the product scope.
 
 ## Edit text
