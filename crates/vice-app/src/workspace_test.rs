@@ -375,6 +375,64 @@ fn sha256_reference_reports_match_and_mismatch_and_survives_switching_files(
     assert_eq!(verdict(cx), "Matches the reference.");
 }
 
+#[gpui_kit::test]
+fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 2);
+    let deep = temp.path().join("demo/stream/textures");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("Harbor_Wall.dds"), b"dds").unwrap();
+    fs::write(deep.join("harbor_roof.dds"), b"dds").unwrap();
+    cx.update_window(handle, |_, window, cx| window.press("ctrl-shift-f", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let matches = |cx: &mut TestAppContext| {
+        cx.read(|cx| shell.read(cx).search.as_ref().unwrap().matches.len())
+    };
+    cx.update_window(handle, |_, window, cx| window.input("HARBOR", cx))
+        .unwrap();
+    assert_eq!(matches(cx), 2);
+    cx.update_window(handle, |_, window, cx| {
+        // A path query narrows to one folder; Enter moves to the results.
+        window.press("ctrl-a", cx);
+        window.input("textures/harbor_w", cx);
+    })
+    .unwrap();
+    assert_eq!(matches(cx), 1);
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        let search = shell.read(cx).search.as_ref().unwrap();
+        assert!(search.results_focus.is_focused(window));
+        assert_eq!(search.selected, Some(0));
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.search.is_none());
+        assert_eq!(shell.browser.current, Path::new("stream").join("textures"));
+        assert_eq!(
+            shell.browser.selection().unwrap().relative,
+            Path::new("stream").join("textures").join("Harbor_Wall.dds")
+        );
+    });
+    // A new search reuses the listing; Escape closes it and returns to the list.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-shift-f", cx);
+        window.input("missing", cx);
+    })
+    .unwrap();
+    assert_eq!(matches(cx), 0);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("escape", cx);
+        assert!(shell.read(cx).search.is_none());
+        assert!(shell.read(cx).list_focus.is_focused(window));
+    })
+    .unwrap();
+}
+
 fn click_label(window: &mut Window, label: &str, cx: &mut App) {
     use gpui_kit::test::TestQueryExt;
     let position = window.find_by_label(label).bounds().center();

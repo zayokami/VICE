@@ -151,6 +151,15 @@ pub enum EntryKind {
     Unavailable,
 }
 
+/// Every entry below a project root, gathered without following links.
+#[derive(Debug, Default)]
+pub struct ProjectWalk {
+    /// Files, folders, and links, sorted by project-relative path ignoring case.
+    pub entries: Vec<Entry>,
+    /// Folders that could not be listed. Their contents are missing from `entries`.
+    pub unreadable: Vec<PathBuf>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub relative: PathBuf,
@@ -394,6 +403,40 @@ impl Project {
             game,
             manifest_path: path.to_owned(),
         })
+    }
+
+    /// Lists the whole project for search. Only an unreadable root is an error;
+    /// any other folder that fails is skipped and reported in `unreadable`.
+    /// Cancellation returns `Interrupted`.
+    pub fn walk(&self, cancelled: impl Fn() -> bool) -> io::Result<ProjectWalk> {
+        let mut walk = ProjectWalk::default();
+        let mut pending = vec![PathBuf::new()];
+        while let Some(folder) = pending.pop() {
+            if cancelled() {
+                return Err(problem(
+                    io::ErrorKind::Interrupted,
+                    "core.walk_cancelled",
+                    "Reading the project was cancelled.",
+                ));
+            }
+            match self.entries(&folder) {
+                Ok(entries) => {
+                    pending.extend(
+                        entries
+                            .iter()
+                            .filter(|entry| entry.kind == EntryKind::Directory)
+                            .map(|entry| entry.relative.clone()),
+                    );
+                    walk.entries.extend(entries);
+                }
+                Err(error) if folder.as_os_str().is_empty() => return Err(error),
+                Err(_) => walk.unreadable.push(folder),
+            }
+        }
+        walk.entries
+            .sort_by_cached_key(|entry| entry.relative.to_string_lossy().to_lowercase());
+        walk.unreadable.sort();
+        Ok(walk)
     }
 
     pub fn entries(&self, relative: &Path) -> io::Result<Vec<Entry>> {

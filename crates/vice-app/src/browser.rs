@@ -305,6 +305,12 @@ impl Browser {
         self.selected_index
     }
 
+    /// Selects `path` in the current folder, or keeps it pending until the folder loads.
+    pub fn select_path(&mut self, path: PathBuf) -> Option<usize> {
+        self.set_selection(Some(path), None);
+        self.restore_selection()
+    }
+
     pub fn navigate(&mut self, path: PathBuf) -> Option<usize> {
         if self.current == path {
             return self.cached_index();

@@ -4,6 +4,7 @@ mod browser;
 mod checksum;
 mod editor;
 mod i18n;
+mod search;
 mod shell;
 mod style;
 mod views;
@@ -20,13 +21,14 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use vice_core::SettingsStore;
 
-gpui_kit::actions!(vice, [NewProject, OpenProject, FilterAssets]);
+gpui_kit::actions!(vice, [NewProject, OpenProject, FilterAssets, SearchProject]);
 
 fn bind_project_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-n", NewProject, Some("Vice")),
         KeyBinding::new("ctrl-o", OpenProject, Some("Vice")),
         KeyBinding::new("ctrl-f", FilterAssets, Some("AssetBrowser")),
+        KeyBinding::new("ctrl-shift-f", SearchProject, Some("Vice")),
     ]);
 }
 
@@ -61,7 +63,7 @@ fn main() -> ExitCode {
     };
     let startup_failure = Rc::new(Cell::new(None));
     let window_failure = Rc::clone(&startup_failure);
-    application().with_assets(assets::Assets).run(move |cx| {
+    application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         editor::init(cx);
         bind_project_keys(cx);

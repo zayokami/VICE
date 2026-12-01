@@ -2,6 +2,7 @@ mod feedback;
 use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
 use crate::i18n::{self, Language, t, tf};
+use crate::search::{ProjectSearch, SearchIndex};
 pub(crate) use feedback::read_reason;
 use feedback::storage_write_error;
 pub(crate) use feedback::{Feedback, Recovery};
@@ -47,6 +48,8 @@ pub struct Shell {
     pub browser: Browser,
     pub asset_filter: Option<AssetFilterInput>,
     pub sha_reference: Option<ReferenceInput>,
+    pub search: Option<ProjectSearch>,
+    pub search_index: Option<SearchIndex>,
     pub editor: Option<Entity<Editor>>,
     pub show_editor: bool,
     close_prompt_pending: bool,
@@ -135,6 +138,8 @@ impl Shell {
             browser: Browser::default(),
             asset_filter: None,
             sha_reference: None,
+            search: None,
+            search_index: None,
             editor: None,
             show_editor: false,
             close_prompt_pending: false,
@@ -204,6 +209,11 @@ impl Shell {
         if let Some(reference) = &self.sha_reference {
             reference.input.update(cx, |input, cx| {
                 input.set_placeholder(t("sha.reference_placeholder"), window, cx)
+            });
+        }
+        if let Some(search) = &self.search {
+            search.input.update(cx, |input, cx| {
+                input.set_placeholder(t("search.placeholder"), window, cx)
             });
         }
         window.refresh();
@@ -414,6 +424,11 @@ impl Shell {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.clear_asset_error();
         self.generation += 1;
+        // The next search reads the project again; an open search starts now.
+        self.search_index = None;
+        if self.search.is_some() {
+            self.ensure_search_index(cx);
+        }
         self.browser.clear_directories();
         let mut paths = self.browser.expanded.clone();
         paths.insert(self.browser.current.clone());
@@ -449,6 +464,8 @@ impl Shell {
         self.generation += 1;
         self.browser = Browser::default();
         self.asset_filter = None;
+        self.search = None;
+        self.search_index = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
     }
@@ -474,6 +491,154 @@ impl Shell {
             }
         });
         window.focus(&filter.input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Opens project search in the centre pane and reads the project if needed.
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.compact_pane = CompactPane::Content;
+        let search = self.search.get_or_insert_with(|| {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(t("search.placeholder")));
+            let events =
+                cx.subscribe_in(&input, window, |shell, _, event, window, cx| match event {
+                    InputEvent::Change => shell.run_search(cx),
+                    InputEvent::PressEnter { .. } => shell.focus_search_results(window, cx),
+                    _ => {}
+                });
+            ProjectSearch {
+                input,
+                _events: events,
+                matches: Vec::new(),
+                selected: None,
+                results_focus: cx.focus_handle().tab_stop(true),
+                scroll: UniformListScrollHandle::new(),
+            }
+        });
+        window.focus(&search.input.focus_handle(cx), cx);
+        self.ensure_search_index(cx);
+        cx.notify();
+    }
+
+    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    /// Reads the whole project in the background, once per refresh.
+    pub fn ensure_search_index(&mut self, cx: &mut Context<Self>) {
+        if self.search_index.is_some() {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let ticket = Arc::new(());
+        let current = Arc::downgrade(&ticket);
+        let worker = current.clone();
+        self.search_index = Some(SearchIndex::Loading(ticket));
+        let read = cx
+            .background_executor()
+            .spawn(async move { project.walk(|| worker.strong_count() == 0) });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                let still_wanted = matches!(
+                    &shell.search_index,
+                    Some(SearchIndex::Loading(ticket)) if Arc::as_ptr(ticket) == current.as_ptr()
+                );
+                if !still_wanted {
+                    return;
+                }
+                shell.search_index = Some(match result {
+                    Ok(walk) => SearchIndex::Ready(Arc::new(walk)),
+                    Err(err) => {
+                        SearchIndex::Failed(tf("search.failed", &[("reason", &read_reason(&err))]))
+                    }
+                });
+                shell.run_search(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn retry_search_index(&mut self, cx: &mut Context<Self>) {
+        self.search_index = None;
+        self.ensure_search_index(cx);
+        cx.notify();
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let query = search.input.read(cx).value().to_string();
+        search.matches = match &self.search_index {
+            Some(SearchIndex::Ready(walk)) => crate::search::matches(&walk.entries, &query),
+            _ => Vec::new(),
+        };
+        search.selected = (!search.matches.is_empty()).then_some(0);
+        search.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn focus_search_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &mut self.search {
+            if search.selected.is_none() && !search.matches.is_empty() {
+                search.selected = Some(0);
+            }
+            window.focus(&search.results_focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// Moves the search selection by one row.
+    pub fn step_search(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let Some(last) = search.matches.len().checked_sub(1) else {
+            return;
+        };
+        let next = match (search.selected, down) {
+            (Some(index), true) => (index + 1).min(last),
+            (Some(index), false) => index.saturating_sub(1),
+            (None, true) => 0,
+            (None, false) => last,
+        };
+        search.selected = Some(next);
+        search.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// The project-relative path of the selected search result.
+    pub fn search_selection(&self) -> Option<PathBuf> {
+        let search = self.search.as_ref()?;
+        let Some(SearchIndex::Ready(walk)) = &self.search_index else {
+            return None;
+        };
+        let entry = &walk.entries[*search.matches.get(search.selected?)?];
+        Some(entry.relative.clone())
+    }
+
+    /// Closes search, opens the folder that holds `path`, and selects it there.
+    pub fn reveal(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.navigate(folder, window, cx);
+        // A filter left over in this folder could hide the file.
+        self.asset_filter = None;
+        self.browser.set_filter("");
+        if let Some(index) = self.browser.select_path(path) {
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
         cx.notify();
     }
 

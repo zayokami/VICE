@@ -1,5 +1,5 @@
 use crate::{
-    FilterAssets, NewProject, OpenProject,
+    FilterAssets, NewProject, OpenProject, SearchProject,
     i18n::{self, Language, t, tf},
     shell::{Feedback, Page, Recovery, Shell},
     style::{Ink, apply_theme, meta_font, size, ui_font},
@@ -952,6 +952,8 @@ impl Shell {
         {
             let context = if self.show_editor {
                 t("status.text_editor")
+            } else if self.search.is_some() {
+                t("status.search")
             } else {
                 self.scope()
             };
@@ -1035,6 +1037,9 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &FilterAssets, window, cx| {
                 shell.focus_asset_filter(window, cx)
             }))
+            .on_action(
+                cx.listener(|shell, _: &SearchProject, window, cx| shell.open_search(window, cx)),
+            )
             .on_action(cx.listener(|shell, _: &NewProject, _, cx| shell.pick(true, cx)))
             .on_action(cx.listener(|shell, _: &OpenProject, _, cx| shell.pick(false, cx)))
             .size_full()

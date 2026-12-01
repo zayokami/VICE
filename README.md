@@ -49,6 +49,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Double-click a folder in the list, or press **Enter**, to open it. **Backspace** goes up one level.
 - Click **Name**, **Type**, **Size**, or **Modified** to sort. Click the same heading again to reverse the order. Folders stay first, and entries with unreadable metadata stay last.
 - Press **Ctrl+F** to filter the current folder by filename or extension, such as `.dds`. Matching ignores case. **Enter** moves to the results, and **Esc** clears the filter.
+- Press **Ctrl+Shift+F**, or click the folder-search button in the toolbar, to search the whole project. Type part of a file or folder name, or a path such as `stream/textures`. Results show each match with its folder and size. Press **Enter** to move to the results, then **Enter** again, or double-click a result, to open its folder with the file selected. **Esc** returns to the list. VICE reads the project once per search session; **Refresh** reads it again. Links are listed but not followed, and folders that cannot be read are skipped with a notice.
 - Hide **Folders** or **Properties** from their pane headers, and bring them back from the file-list toolbar. In a narrow window, **Properties** temporarily replaces the list and returns you to the same row.
 
 ### Verify

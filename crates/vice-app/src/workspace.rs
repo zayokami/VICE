@@ -2,6 +2,7 @@ use crate::{
     browser::{Checksum, Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
     checksum::{Comparison, compare},
     i18n::{t, tf},
+    search::SearchIndex,
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, row_height, size, ui_font},
     views::{action, game_label},
@@ -742,6 +743,13 @@ impl Shell {
                         |shell, window, cx| shell.focus_asset_filter(window, cx),
                     ))
                     .child(utility(
+                        "search-project",
+                        IconName::FolderSearch,
+                        t("search.open"),
+                        cx,
+                        |shell, window, cx| shell.open_search(window, cx),
+                    ))
+                    .child(utility(
                         "refresh",
                         IconName::RefreshCw,
                         t("assets.refresh"),
@@ -952,6 +960,245 @@ impl Shell {
                     )
                 }),
         )
+    }
+
+    fn search_row(&self, index: usize, focused: bool, ink: Ink, cx: &Context<Self>) -> AnyElement {
+        let (Some(search), Some(SearchIndex::Ready(walk))) = (&self.search, &self.search_index)
+        else {
+            return div().into_any_element();
+        };
+        let entry = &walk.entries[search.matches[index]];
+        let selected = search.selected == Some(index);
+        let path = entry.relative.clone();
+        let folder = entry
+            .relative
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_else(|| t("search.root"));
+        let fill = if focused {
+            ink.selected
+        } else {
+            ink.selected_dim
+        };
+        div()
+            .id(("search-result", index))
+            .test_support()
+            .role(Role::ListBoxOption)
+            .aria_selected(selected)
+            .aria_label(entry.relative.display().to_string())
+            .w_full()
+            .h(px(row_height(self.prefs.compact)))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(size::PANE_X))
+            .cursor_pointer()
+            .text_color(ink.quiet)
+            .when(selected, |row| row.bg(fill))
+            .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .max_w(relative(0.5))
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(
+                        entry_icon(entry.kind),
+                        size::ICON,
+                        if selected && focused {
+                            ink.focus
+                        } else {
+                            ink.quiet
+                        },
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(ink.text)
+                            .when(selected, |name| name.font_weight(FontWeight::SEMIBOLD))
+                            .child(name(&entry.relative)),
+                    ),
+            )
+            .child(meta(folder).flex_1().min_w_0().truncate())
+            .child(
+                meta(bytes(entry.bytes))
+                    .w(px(SIZE_COLUMN))
+                    .flex_none()
+                    .text_right(),
+            )
+            .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    shell.reveal(path.clone(), window, cx);
+                    return;
+                }
+                if let Some(search) = &mut shell.search {
+                    search.selected = Some(index);
+                    window.focus(&search.results_focus, cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn search_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(search) = &self.search else {
+            return div();
+        };
+        let query_empty = search.input.read(cx).value().trim().is_empty();
+        let summary = match &self.search_index {
+            None | Some(SearchIndex::Loading(_)) => notice(ink)
+                .text_color(ink.quiet)
+                .child(t("search.indexing")),
+            Some(SearchIndex::Failed(message)) => notice(ink)
+                .child(
+                    div()
+                        .id("search-error")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                        .child(div().min_w_0().child(message.clone())),
+                )
+                .child(div().child(command(
+                    "search-retry",
+                    IconName::RefreshCw,
+                    t("assets.retry"),
+                    cx,
+                    |shell, _, cx| shell.retry_search_index(cx),
+                ))),
+            Some(SearchIndex::Ready(walk)) => {
+                let count = search.matches.len();
+                let skipped = walk.unreadable.len();
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(12.))
+                    .h(px(28.))
+                    .px(px(size::PANE_X))
+                    .border_b_1()
+                    .border_color(ink.line)
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(
+                        div()
+                            .id("search-summary")
+                            .role(Role::Status)
+                            .child(if query_empty {
+                                t("search.hint")
+                            } else if count == 0 {
+                                t("search.no_match")
+                            } else {
+                                tf(
+                                    if count == 1 {
+                                        "search.count_one"
+                                    } else {
+                                        "search.count_many"
+                                    },
+                                    &[("count", &count.to_string())],
+                                )
+                            }),
+                    )
+                    .when(skipped > 0, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_color(ink.warning)
+                                .child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning))
+                                .child(tf(
+                                    if skipped == 1 {
+                                        "search.unreadable_one"
+                                    } else {
+                                        "search.unreadable_many"
+                                    },
+                                    &[("count", &skipped.to_string())],
+                                )),
+                        )
+                    })
+            }
+        };
+        let results = (!search.matches.is_empty()).then(|| {
+            uniform_list(
+                "search-results",
+                search.matches.len(),
+                cx.processor(move |shell, range: std::ops::Range<usize>, window, cx| {
+                    let focused = shell
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.results_focus.is_focused(window));
+                    range
+                        .map(|index| shell.search_row(index, focused, ink, cx))
+                        .collect()
+                }),
+            )
+            .track_scroll(&search.scroll)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+        });
+        panel(ink)
+            .bg(ink.canvas)
+            .child(
+                bar(ink)
+                    .on_action(
+                        cx.listener(|shell, _: &Escape, window, cx| shell.close_search(window, cx)),
+                    )
+                    .child(icon(IconName::FolderSearch, size::ICON, ink.quiet))
+                    .child(
+                        Input::new(&search.input)
+                            .id("search-input")
+                            .aria_label(t("search.label"))
+                            .small()
+                            .appearance(false)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(utility(
+                        "close-search",
+                        IconName::Close,
+                        t("search.close"),
+                        cx,
+                        |shell, window, cx| shell.close_search(window, cx),
+                    )),
+            )
+            .child(summary)
+            .child(
+                div()
+                    .id("search-focus")
+                    .test_support()
+                    .role(Role::ListBox)
+                    .aria_label(t("search.results"))
+                    .track_focus(&search.results_focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "up" | "down" => shell.step_search(event.keystroke.key == "down", cx),
+                            "enter" => {
+                                if let Some(path) = shell.search_selection() {
+                                    shell.reveal(path, window, cx);
+                                }
+                            }
+                            "escape" => shell.close_search(window, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .children(results),
+            )
     }
 
     fn checksum_field(&self, ink: Ink, cx: &Context<Self>) -> Div {
@@ -1469,6 +1716,7 @@ impl Shell {
         }
         let content = match (&self.editor, self.show_editor) {
             (Some(editor), true) => editor.clone().into_any_element(),
+            _ if self.search.is_some() => self.search_view(ink, cx).into_any_element(),
             _ => self
                 .assets(ink, wide, !tree, width >= TREE_BREAK, show_time, cx)
                 .into_any_element(),

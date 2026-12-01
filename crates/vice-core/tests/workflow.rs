@@ -367,6 +367,89 @@ fn entries_report_file_sizes_and_filesystem_modification_times() {
 }
 
 #[test]
+fn walk_lists_the_whole_project_without_following_links() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    for folder in ["stream/textures", "stream/Models", "meta", "港口"] {
+        fs::create_dir_all(project.root.join(folder)).unwrap();
+    }
+    for file in [
+        "stream/textures/wall.dds",
+        "stream/Models/crane.ydr",
+        "meta/handling.meta",
+        "港口/标志.dds",
+    ] {
+        fs::write(project.root.join(file), b"x").unwrap();
+    }
+    let outside = home.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret.dds"), b"x").unwrap();
+    link_dir(&outside, &project.root.join("linked"));
+
+    let walk = project.walk(|| false).unwrap();
+    let paths: Vec<_> = walk
+        .entries
+        .iter()
+        .map(|entry| entry.relative.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "linked",
+            "meta",
+            "meta/handling.meta",
+            "project.VICEPF",
+            "stream",
+            "stream/Models",
+            "stream/Models/crane.ydr",
+            "stream/textures",
+            "stream/textures/wall.dds",
+            "港口",
+            "港口/标志.dds",
+        ]
+    );
+    let linked = walk
+        .entries
+        .iter()
+        .find(|e| e.relative == Path::new("linked"))
+        .unwrap();
+    assert_eq!(linked.kind, EntryKind::Link);
+    assert!(walk.unreadable.is_empty());
+}
+
+#[test]
+fn walk_stops_when_cancelled_and_fails_only_for_an_unreadable_root() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    assert_eq!(
+        project.walk(|| true).unwrap_err().kind(),
+        ErrorKind::Interrupted
+    );
+    fs::remove_dir_all(&project.root).unwrap();
+    assert_eq!(
+        project.walk(|| false).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) {
+    // Junctions also work for accounts without symlink privilege.
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/j"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
 fn listing_distinguishes_an_empty_directory_from_a_missing_one() {
     let home = tempdir().unwrap();
     let project = Project::create(&home.path().join("demo")).unwrap();
