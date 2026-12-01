@@ -23,7 +23,7 @@ The selected tree item shows the **current location**. The selected list row ide
 
 A single click on a regular file selects it. It does not open an editor, run a script, or display a preview. Copy Relative Path in the context menu acts on the row the user right-clicked. The inspector offers the same command for keyboard users. Once a working parser is integrated, a preview will occupy a center tab only when the user explicitly opens it. Returning to the list preserves the directory, selection, and scroll position. Unavailable previews take up no tabs.
 
-Text documents share the center pane with the asset list. A single click still inspects; Enter, double-click, or **Open as Text** opens an editor tab. Opening the same project-relative path again reuses its buffer. Switching surfaces keeps the list selection and open drafts; closing a modified tab requires a decision. An unsuccessful save leaves the draft in place.
+The editor's status line gives the caret position, selection length, line endings, file type, BOM, and save state, with the path on the left. Line commands (comment, move, duplicate, delete) act on the lines a selection touches and are one undo step each. Wrap and whitespace display are saved with the preferences. Text documents share the center pane with the asset list. A single click still inspects; Enter, double-click, or **Open as Text** opens an editor tab. Opening the same project-relative path again reuses its buffer. Switching surfaces keeps the list selection and open drafts; closing a modified tab requires a decision. An unsuccessful save leaves the draft in place.
 
 ## Shared design tokens
 

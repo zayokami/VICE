@@ -1,4 +1,7 @@
-use super::{DocumentTab, Editor};
+use super::{
+    DeleteLine, DocumentTab, DuplicateLine, Editor, GoToLine, MoveLineDown, MoveLineUp,
+    ToggleComment, ToggleSoftWrap, ToggleWhitespace, lines,
+};
 use crate::i18n::{t, tf};
 use gpui_kit::{
     component::{
@@ -9,8 +12,15 @@ use gpui_kit::{
 };
 
 impl Editor {
-    pub(super) fn text_area(&self, tab: &DocumentTab, path: &str) -> impl IntoElement + use<> {
+    pub(super) fn text_area(
+        &self,
+        tab: &DocumentTab,
+        path: &str,
+        _cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let buffer = tab.buffer.clone();
+        let commentable = lines::comment_style(&tab.document.relative).is_some();
+        let options = self.options;
         div()
             .id(("editor-surface", buffer.entity_id()))
             .size_full()
@@ -46,6 +56,28 @@ impl Editor {
                     .menu_with_enable(t("editor.paste"), Box::new(Paste), can_paste)
                     .separator()
                     .menu_with_enable(t("editor.select_all"), Box::new(SelectAll), has_text)
+                    .separator()
+                    .menu_with_enable(t("editor.go_to_line"), Box::new(GoToLine), has_text)
+                    .menu_with_enable(
+                        t("editor.toggle_comment"),
+                        Box::new(ToggleComment),
+                        editable && commentable,
+                    )
+                    .menu_with_enable(t("editor.move_up"), Box::new(MoveLineUp), editable)
+                    .menu_with_enable(t("editor.move_down"), Box::new(MoveLineDown), editable)
+                    .menu_with_enable(t("editor.duplicate"), Box::new(DuplicateLine), editable)
+                    .menu_with_enable(t("editor.delete_line"), Box::new(DeleteLine), editable)
+                    .separator()
+                    .menu_with_check(
+                        t("editor.soft_wrap"),
+                        options.soft_wrap,
+                        Box::new(ToggleSoftWrap),
+                    )
+                    .menu_with_check(
+                        t("editor.whitespace"),
+                        options.whitespace,
+                        Box::new(ToggleWhitespace),
+                    )
             })
     }
 }
@@ -110,7 +142,7 @@ mod tests {
             gpui_kit::init(cx);
             crate::editor::init(cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let view = cx.new(|cx| Editor::new(project.clone(), cx));
+                let view = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
                 view.update(cx, |editor, cx| {
                     for name in names {
                         fs::write(project.root.join(name), "draft").unwrap();

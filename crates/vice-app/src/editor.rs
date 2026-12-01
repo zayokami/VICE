@@ -4,6 +4,7 @@
 //! alongside the selected asset. All writes go back through the same project.
 
 mod completion;
+mod lines;
 mod menu;
 
 use crate::i18n::{problem_text, t, tf};
@@ -11,7 +12,9 @@ use gpui_kit::{
     component::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
-        input::{EditorState, InputEditsEvent, Rope},
+        input::{
+            EditorState, Escape, Input, InputEditsEvent, InputEvent, InputState, Rope, RopeExt,
+        },
         tab::{Tab, TabBar},
     },
     prelude::FluentBuilder as _,
@@ -27,7 +30,21 @@ use vice_core::{Project, TextDocument};
 
 gpui_kit::actions!(
     vice_editor,
-    [SaveDocument, CloseTab, CancelClose, PreviousTab, NextTab]
+    [
+        SaveDocument,
+        CloseTab,
+        CancelClose,
+        PreviousTab,
+        NextTab,
+        GoToLine,
+        ToggleComment,
+        MoveLineUp,
+        MoveLineDown,
+        DuplicateLine,
+        DeleteLine,
+        ToggleSoftWrap,
+        ToggleWhitespace,
+    ]
 );
 
 /// Register once after `gpui_kit::init` in the application's startup callback.
@@ -38,6 +55,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-pageup", PreviousTab, Some("ViceEditor")),
         KeyBinding::new("ctrl-pagedown", NextTab, Some("ViceEditor")),
         KeyBinding::new("escape", CancelClose, Some("ViceEditorConfirm")),
+        KeyBinding::new("ctrl-g", GoToLine, Some("ViceEditor")),
+        KeyBinding::new("ctrl-/", ToggleComment, Some("ViceEditor")),
+        KeyBinding::new("alt-up", MoveLineUp, Some("ViceEditor")),
+        KeyBinding::new("alt-down", MoveLineDown, Some("ViceEditor")),
+        KeyBinding::new("ctrl-shift-d", DuplicateLine, Some("ViceEditor")),
+        KeyBinding::new("ctrl-shift-k", DeleteLine, Some("ViceEditor")),
+        KeyBinding::new("alt-z", ToggleSoftWrap, Some("ViceEditor")),
     ]);
 }
 
@@ -67,12 +91,57 @@ fn save_error_message(path: &Path, error: &io::Error) -> String {
     )
 }
 
+/// The highlighter for a file. XML-based mod files such as `.meta` use the HTML grammar.
 fn document_language(path: &Path) -> &'static str {
-    let extension = path.extension().unwrap_or_default();
-    ["json", "toml", "lua"]
-        .into_iter()
-        .find(|language| extension.eq_ignore_ascii_case(language))
-        .unwrap_or("text")
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "json" => "json",
+        "toml" => "toml",
+        "lua" => "lua",
+        "yaml" | "yml" => "yaml",
+        "xml" | "meta" | "html" | "htm" => "html",
+        _ => "text",
+    }
+}
+
+/// The file type shown in the status line.
+fn document_kind(path: &Path) -> String {
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "json" => "JSON".into(),
+        "toml" => "TOML".into(),
+        "lua" => "Lua".into(),
+        "yaml" | "yml" => "YAML".into(),
+        "xml" | "meta" => "XML".into(),
+        "html" | "htm" => "HTML".into(),
+        "ini" => "INI".into(),
+        _ => t("editor.plain_text"),
+    }
+}
+
+/// Editor display options shared by every tab and saved with the preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewOptions {
+    pub soft_wrap: bool,
+    pub whitespace: bool,
+}
+
+/// Emitted when the user changes a display option, so the shell can save it.
+pub struct ViewOptionsChanged(pub ViewOptions);
+
+/// The Go to Line field at the bottom of the editor.
+struct LinePrompt {
+    input: Entity<InputState>,
+    error: Option<String>,
+    _events: Subscription,
 }
 
 struct DocumentTab {
@@ -82,6 +151,7 @@ struct DocumentTab {
     committed_dirty: bool,
     error: Option<String>,
     _edits: Subscription,
+    _caret: Subscription,
 }
 
 impl DocumentTab {
@@ -104,12 +174,15 @@ pub struct Editor {
     tab_scroll: ScrollHandle,
     confirming: Option<EntityId>,
     cancel_focus: FocusHandle,
+    options: ViewOptions,
+    line_prompt: Option<LinePrompt>,
 }
 
 impl EventEmitter<DocumentSaved> for Editor {}
+impl EventEmitter<ViewOptionsChanged> for Editor {}
 
 impl Editor {
-    pub fn new(project: Project, cx: &mut Context<Self>) -> Self {
+    pub fn new(project: Project, options: ViewOptions, cx: &mut Context<Self>) -> Self {
         Self {
             project,
             tabs: Vec::new(),
@@ -118,7 +191,120 @@ impl Editor {
             tab_scroll: ScrollHandle::new(),
             confirming: None,
             cancel_focus: cx.focus_handle().tab_stop(true),
+            options,
+            line_prompt: None,
         }
+    }
+
+    fn set_options(&mut self, options: ViewOptions, window: &mut Window, cx: &mut Context<Self>) {
+        self.options = options;
+        for tab in &self.tabs {
+            tab.buffer.update(cx, |state, cx| {
+                state.set_soft_wrap(options.soft_wrap, window, cx);
+                state.set_show_whitespaces(options.whitespace, window, cx);
+            });
+        }
+        cx.emit(ViewOptionsChanged(options));
+        cx.notify();
+    }
+
+    /// Whether the active tab accepts a line command now.
+    fn editable_tab(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorState>> {
+        if self.confirming.is_some() {
+            return None;
+        }
+        let tab = self.tabs.get(self.active)?;
+        (!tab.composing(window, cx)).then(|| tab.buffer.clone())
+    }
+
+    /// Runs a line command on the active tab as one undoable edit.
+    fn line_command(
+        &mut self,
+        command: impl FnOnce(&str, std::ops::Range<usize>) -> Option<lines::LineEdit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(buffer) = self.editable_tab(window, cx) else {
+            return;
+        };
+        buffer.update(cx, |state, cx| {
+            let text = state.text().to_string();
+            let Some(edit) = command(&text, state.selected_range()) else {
+                return;
+            };
+            state.set_selected_range(edit.range, cx);
+            state.replace(edit.text, window, cx);
+            state.set_selected_range(edit.selection, cx);
+            state.focus(window, cx);
+        });
+    }
+
+    fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(style) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| lines::comment_style(&tab.document.relative))
+        else {
+            return;
+        };
+        self.line_command(
+            |text, selection| lines::toggle_comment(text, selection, style),
+            window,
+            cx,
+        );
+    }
+
+    fn open_line_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming.is_some() || self.tabs.is_empty() {
+            return;
+        }
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("editor.goto_placeholder")));
+        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.go_to_line(window, cx);
+            }
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        self.line_prompt = Some(LinePrompt {
+            input,
+            error: None,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn close_line_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_prompt = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = &mut self.line_prompt else {
+            return;
+        };
+        let text = prompt.input.read(cx).value().to_string();
+        let Some((line, column)) = lines::parse_line_target(&text) else {
+            prompt.error = Some(t("editor.goto_invalid"));
+            cx.notify();
+            return;
+        };
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        tab.buffer.update(cx, |state, cx| {
+            let last = state.text().lines_len().saturating_sub(1);
+            let position =
+                lsp_types::Position::new((line - 1).min(last) as u32, (column - 1) as u32);
+            state.set_cursor_position(position, window, cx);
+        });
+        self.line_prompt = None;
+        cx.notify();
     }
 
     pub fn has_tabs(&self) -> bool {
@@ -195,6 +381,8 @@ impl Editor {
             let mut state = EditorState::new(window, cx)
                 .language(language)
                 .line_number(true)
+                .soft_wrap(self.options.soft_wrap)
+                .show_whitespaces(self.options.whitespace)
                 .default_value(document.text.clone());
             completion::configure(&mut state, language);
             state
@@ -210,6 +398,7 @@ impl Editor {
                 }
             }
         });
+        let caret = cx.observe(&buffer, |_, _, cx| cx.notify());
         self.tabs.push(DocumentTab {
             document,
             saved: buffer.read(cx).text().clone(),
@@ -217,6 +406,7 @@ impl Editor {
             committed_dirty: false,
             error: None,
             _edits: edits,
+            _caret: caret,
         });
         self.tab_titles.take();
         self.activate(self.tabs.len() - 1, window, cx);
@@ -391,6 +581,46 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.request_close(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &GoToLine, window, cx| this.open_line_prompt(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
+                this.line_command(lines::move_up, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
+                this.line_command(lines::move_down, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| {
+                this.line_command(
+                    |text, selection| Some(lines::duplicate(text, selection)),
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &DeleteLine, window, cx| {
+                this.line_command(
+                    |text, selection| Some(lines::delete(text, selection)),
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSoftWrap, window, cx| {
+                let options = ViewOptions {
+                    soft_wrap: !this.options.soft_wrap,
+                    ..this.options
+                };
+                this.set_options(options, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleWhitespace, window, cx| {
+                let options = ViewOptions {
+                    whitespace: !this.options.whitespace,
+                    ..this.options
+                };
+                this.set_options(options, window, cx);
+            }))
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -443,6 +673,29 @@ impl Render for Editor {
             }));
         let controls = if let Some(id) = self.confirming {
             self.close_prompt(id, cx)
+        } else if let Some(prompt) = &self.line_prompt {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .on_action(
+                    cx.listener(|this, _: &Escape, window, cx| this.close_line_prompt(window, cx)),
+                )
+                .child(t("editor.goto_line"))
+                .child(
+                    Input::new(&prompt.input)
+                        .id("editor-goto-line")
+                        .aria_label(t("editor.goto_line"))
+                        .small()
+                        .w(px(200.)),
+                )
+                .children(
+                    prompt
+                        .error
+                        .clone()
+                        .map(|error| div().text_color(cx.theme().warning).child(error)),
+                )
         } else {
             div()
                 .flex()
@@ -474,7 +727,7 @@ impl Render for Editor {
                     .min_h_0()
                     .min_w_0()
                     .p_2()
-                    .child(self.text_area(active, &path)),
+                    .child(self.text_area(active, &path, cx)),
             )
             .child(
                 div()
@@ -487,12 +740,50 @@ impl Render for Editor {
                     .flex_col()
                     .gap_1()
                     .text_sm()
-                    .child(
+                    .child({
+                        let state = active.buffer.read(cx);
+                        let position = state.cursor_position();
+                        let selected = state.selected_text().len_chars();
+                        let mut caret = tf(
+                            "editor.position",
+                            &[
+                                ("line", &(position.line + 1).to_string()),
+                                ("column", &(position.character + 1).to_string()),
+                            ],
+                        );
+                        if selected > 0 {
+                            caret.push_str(&tf(
+                                "editor.selected",
+                                &[("count", &selected.to_string())],
+                            ));
+                        }
+                        let document = &active.document;
+                        let format = [
+                            caret,
+                            if document.crlf() { "CRLF" } else { "LF" }.to_owned(),
+                            document_kind(&document.relative),
+                            if document.has_bom() {
+                                "UTF-8 BOM".to_owned()
+                            } else {
+                                "UTF-8".to_owned()
+                            },
+                            status,
+                        ]
+                        .join("  ·  ");
                         div()
                             .id("editor-status")
                             .role(Role::Status)
-                            .child(format!("{path}  ·  UTF-8  ·  {status}")),
-                    )
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format),
+                            )
+                    })
                     .when_some(active.error.as_ref(), |bar, error| {
                         bar.child(
                             div()
@@ -527,7 +818,7 @@ mod tests {
             gpui_kit::init(cx);
             super::init(cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let view = cx.new(|cx| Editor::new(project.clone(), cx));
+                let view = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
                 view.update(cx, |editor, cx| {
                     editor.open(project.open_text(relative).unwrap(), window, cx);
                 });
@@ -546,6 +837,8 @@ mod tests {
             ("config.JSON", r#"{"distance": 42}"#, "42"),
             ("assets.toml", "atlas = \"harbor\"", "harbor"),
             ("spawn.Lua", "local model = 7", "local"),
+            ("handling.meta", "<Item type=\"CHandlingData\">", "Item"),
+            ("vehicles.yml", "name: adder", "name"),
         ] {
             let mut parser = SyntaxHighlighter::new(super::document_language(Path::new(filename)));
             assert!(parser.update(None, &Rope::from(source), None));
@@ -564,6 +857,127 @@ mod tests {
             }
         }
         assert_eq!(super::document_language(Path::new("notes.txt")), "text");
+    }
+
+    #[gpui_kit::test]
+    fn line_shortcuts_comment_move_duplicate_delete_and_jump(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("spawn.lua");
+        fs::write(
+            project.root.join(relative),
+            "local a = 1
+local b = 2
+print(a)
+",
+        )
+        .unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let text = |cx: &mut TestAppContext| {
+            cx.read(|cx| editor.read(cx).tabs[0].buffer.read(cx).text().to_string())
+        };
+        let press = |cx: &mut TestAppContext, keys: &str| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(keys, cx);
+            })
+            .unwrap();
+        };
+        // The caret starts on line 1.
+        press(cx, "ctrl-/");
+        assert_eq!(
+            text(cx),
+            "-- local a = 1
+local b = 2
+print(a)
+"
+        );
+        press(cx, "ctrl-/");
+        assert_eq!(
+            text(cx),
+            "local a = 1
+local b = 2
+print(a)
+"
+        );
+        press(cx, "alt-down");
+        assert_eq!(
+            text(cx),
+            "local b = 2
+local a = 1
+print(a)
+"
+        );
+        press(cx, "ctrl-shift-d");
+        assert_eq!(
+            text(cx),
+            "local b = 2
+local a = 1
+local a = 1
+print(a)
+"
+        );
+        press(cx, "ctrl-shift-k");
+        assert_eq!(
+            text(cx),
+            "local b = 2
+local a = 1
+print(a)
+"
+        );
+        press(cx, "ctrl-z");
+        assert_eq!(
+            text(cx),
+            "local b = 2
+local a = 1
+local a = 1
+print(a)
+"
+        );
+        press(cx, "ctrl-g");
+        cx.update_window(handle, |_, window, cx| {
+            window.input("4:3", cx);
+            assert_eq!(
+                editor
+                    .read(cx)
+                    .line_prompt
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .read(cx)
+                    .value()
+                    .as_ref(),
+                "4:3"
+            );
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let state = editor.read(cx).tabs[0].buffer.read(cx);
+            assert_eq!(state.cursor_position(), lsp_types::Position::new(3, 2));
+            assert!(editor.read(cx).line_prompt.is_none());
+        })
+        .unwrap();
+        // Alt+Z wraps long lines and reports the change for the preferences.
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let seen = changes.clone();
+        cx.update(|cx| {
+            cx.subscribe(&editor, move |_, event: &super::ViewOptionsChanged, _| {
+                seen.borrow_mut().push(event.0)
+            })
+            .detach()
+        });
+        press(cx, "alt-z");
+        assert_eq!(
+            *changes.borrow(),
+            [super::ViewOptions {
+                soft_wrap: true,
+                whitespace: false
+            }]
+        );
+        assert!(editor.read_with(cx, |editor, _| editor.options.soft_wrap));
     }
 
     #[gpui_kit::test]
@@ -619,7 +1033,7 @@ mod tests {
             gpui_kit::init(cx);
             super::init(cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let editor = cx.new(|cx| Editor::new(project.clone(), cx));
+                let editor = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
                 editor.update(cx, |editor, cx| {
                     editor.open(project.open_text(paths[0]).unwrap(), window, cx);
                     assert_eq!(editor.tab_titles(), ["scene.ini"]);

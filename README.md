@@ -72,6 +72,9 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Double-click a text file, press **Enter** on it, or click **Open as Text**. Files open as tabs. **Back to Assets** returns to the list and keeps your drafts.
 - **Ctrl+S** saves, **Ctrl+W** closes a tab, and **Ctrl+PageUp** / **Ctrl+PageDown** switch tabs. Closing a tab with unsaved edits asks you to save or discard them.
 - Completions come from language keywords and identifiers already in the file. Press **Tab** to accept a suggestion or **Esc** to dismiss it. With no suggestion, **Tab** indents.
+- JSON, TOML, Lua, YAML, and XML are highlighted. Files such as GTA V's `.meta` use the XML grammar.
+- The status line shows the caret's line and column, any selection, the line endings (LF or CRLF), the file type, and whether the file has a UTF-8 BOM.
+- Press **Ctrl+G** and type a line number, or `line:column`, to jump there. **Ctrl+/** comments or uncomments the selected lines (Lua `--`, TOML and YAML `#`, XML `<!-- -->`), **Alt+Up** and **Alt+Down** move them, **Ctrl+Shift+D** duplicates them, and **Ctrl+Shift+K** deletes them. The same commands, **Alt+Z** to wrap long lines, and a **Show Whitespace** toggle are in the right-click menu; wrap and whitespace are remembered.
 - The editor accepts UTF-8 files up to 1 MiB. It keeps a BOM if one is present, and keeps LF or CRLF line endings. Files with mixed line endings or binary control bytes stay out of the editor. If the file changes on disk, VICE keeps your edits in the tab instead of overwriting the other version.
 
 ### Settings

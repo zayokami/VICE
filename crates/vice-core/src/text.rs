@@ -112,6 +112,16 @@ fn editor_text(text: &str) -> io::Result<(String, bool)> {
 }
 
 impl TextDocument {
+    /// Whether the file on disk uses CRLF line endings.
+    pub fn crlf(&self) -> bool {
+        self.crlf
+    }
+
+    /// Whether the file on disk starts with a UTF-8 byte order mark.
+    pub fn has_bom(&self) -> bool {
+        self.baseline.starts_with(BOM)
+    }
+
     fn encode(&self, text: &str) -> io::Result<(String, Vec<u8>)> {
         let (text, _) = editor_text(text)?;
         let bom = self.baseline.starts_with(BOM);

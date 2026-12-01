@@ -509,6 +509,8 @@ fn preferences_and_history_survive_a_fresh_session() {
         default_directory: Some(home.path().join("projects")),
         collapsed_sections: vec!["Red Dead Redemption".into()],
         language: Some("ru".into()),
+        editor_soft_wrap: true,
+        editor_whitespace: true,
     };
     store.save_preferences(&Preferences::default()).unwrap();
     store.save_preferences(&settings).unwrap();
@@ -523,6 +525,10 @@ fn preferences_and_history_survive_a_fresh_session() {
     assert_eq!(prefs.default_directory, settings.default_directory);
     assert_eq!(prefs.collapsed_sections, settings.collapsed_sections);
     assert_eq!(prefs.language, settings.language);
+    assert_eq!(
+        (prefs.editor_soft_wrap, prefs.editor_whitespace),
+        (true, true)
+    );
     assert_eq!(
         (prefs.dark, prefs.compact),
         (settings.dark, settings.compact)

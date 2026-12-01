@@ -1046,7 +1046,20 @@ impl Shell {
                 match result {
                     Ok((project, document)) => {
                         let editor = shell.editor.get_or_insert_with(|| {
-                            let editor = cx.new(|cx| Editor::new(project, cx));
+                            let options = crate::editor::ViewOptions {
+                                soft_wrap: shell.prefs.editor_soft_wrap,
+                                whitespace: shell.prefs.editor_whitespace,
+                            };
+                            let editor = cx.new(|cx| Editor::new(project, options, cx));
+                            cx.subscribe(
+                                &editor,
+                                |shell, _, event: &crate::editor::ViewOptionsChanged, cx| {
+                                    shell.prefs.editor_soft_wrap = event.0.soft_wrap;
+                                    shell.prefs.editor_whitespace = event.0.whitespace;
+                                    shell.save_prefs(cx);
+                                },
+                            )
+                            .detach();
                             cx.subscribe(
                                 &editor,
                                 |shell, _, event: &crate::editor::DocumentSaved, cx| {

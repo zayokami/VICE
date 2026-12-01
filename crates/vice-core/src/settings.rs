@@ -22,6 +22,12 @@ pub struct Preferences {
     /// The interface language tag, such as `zh-CN`. `None` follows the system.
     #[serde(default)]
     pub language: Option<String>,
+    /// Wrap long lines in the text editor.
+    #[serde(default)]
+    pub editor_soft_wrap: bool,
+    /// Draw spaces and tabs in the text editor.
+    #[serde(default)]
+    pub editor_whitespace: bool,
 }
 
 impl Default for Preferences {
@@ -34,6 +40,8 @@ impl Default for Preferences {
             default_directory: None,
             collapsed_sections: Vec::new(),
             language: None,
+            editor_soft_wrap: false,
+            editor_whitespace: false,
         }
     }
 }
