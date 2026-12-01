@@ -4,7 +4,7 @@
 
 VICE is a native Windows workbench for people who mod Rockstar's RAGE engine games. Open a mod project, find the file you need, check that it is the right one, and copy its project-relative path into a script or config file. VICE is written in Rust with GPUI and GPUI-Kit.
 
-VICE works on ordinary folders. You don't need the game installed to start a project, and you can move a project to another drive and reopen it from its manifest.
+A project is an ordinary folder of mod files with a small manifest, so you can move it to another drive and reopen it from its manifest. Browsing, verifying, and editing work on the files in the project folder.
 
 ## Supported games
 
@@ -53,7 +53,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 
 ### Verify
 
-- Use **Up** and **Down** to compare files. Properties updates in place and shows the path, size, exact byte count, and modification time in UTC.
+- Use **Up** and **Down** to compare files. Properties updates in place and shows the path, the size with its exact byte count (for example, 682.8 KiB (699,192 bytes)), and the modification time in your local time zone, as File Explorer does.
 - Press **Ctrl+C**, or click **Copy Relative Path**, to copy the selected file's project-relative path. Right-click any row for the same command.
 - Under **SHA-256**, click **Calculate** to hash the bytes on disk, then **Copy SHA-256** to copy all 64 lowercase hex digits. Selecting another file or refreshing cancels a pending calculation. Use **Recalculate** after an external change.
 

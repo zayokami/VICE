@@ -5,7 +5,6 @@
   "nav.settings": "Settings",
   "nav.close_project": "Close Project",
   "nav.close_named": "Close {name}",
-
   "project.open": "Open Project",
   "project.open_tip": "Open a project file · Ctrl+O",
   "project.new": "New Project",
@@ -18,9 +17,8 @@
   "project.remove": "Remove",
   "project.remove_tip": "Remove from recent projects. Project files stay on disk.",
   "project.untitled": "Untitled",
-
   "home.title": "Games",
-  "home.intro": "Choose a game to open its workspace. No game installation is needed.",
+  "home.intro": "Choose the game your mod targets to open its workspace.",
   "home.recent": "Recent Projects",
   "home.last_action": "Last action",
   "home.no_recent": "No recent projects. Open a project file or create a project to see it here.",
@@ -30,7 +28,6 @@
   "home.game_count_one": "{count} game",
   "home.game_count_many": "{count} games",
   "home.game_intro": "Create a project folder for this game, or open an existing project file.",
-
   "game.series.gta": "Grand Theft Auto",
   "game.series.rdr": "Red Dead Redemption",
   "game.series.mp": "Max Payne",
@@ -39,11 +36,9 @@
   "game.note.gta_vi": "Future release",
   "game.note.generic": "Any project folder",
   "game.other": "Other Game",
-
   "projects.title": "Projects",
   "projects.current": "Current Project",
   "projects.open_workspace": "Open Workspace",
-
   "settings.title": "Settings",
   "settings.language": "Language",
   "settings.language_note": "Interface text. File and folder names always keep their original language.",
@@ -58,7 +53,6 @@
   "settings.home_folder": "Home folder",
   "settings.choose_folder": "Choose folder…",
   "settings.storage": "Local settings and project history",
-
   "status.local": "Local workspace",
   "status.no_project": "No project open",
   "status.text_editor": "Text Editor",
@@ -69,7 +63,6 @@
   "status.recent_removed": "Removed from recent projects",
   "status.select_game_first": "Select a game to start a new project.",
   "status.save_first": "Save or discard your changes before closing or switching projects.",
-
   "error.choose_project_file": "Choose Project File…",
   "error.remove_missing": "Remove from Recents",
   "error.choose_location": "Choose Location…",
@@ -98,14 +91,12 @@
   "error.storage_denied": "Allow write access to the settings folder and try again.",
   "error.storage_full": "Free up space on the drive and try again.",
   "error.locale_file": "Could not load the {language} translation ({reason}). VICE shows English instead.",
-
   "dialog.discard_title": "Discard unsaved changes and quit?",
   "dialog.discard_detail": "Return to the workspace to save your changes.",
   "dialog.return": "Return to Workspace",
   "dialog.discard_quit": "Discard and Quit",
   "dialog.choose_default_folder": "Choose default project folder",
   "dialog.open_vicepf": "Open a .VICEPF project",
-
   "pane.folders": "Folders",
   "pane.hide_folders": "Hide Folders",
   "pane.properties": "Properties",
@@ -118,7 +109,6 @@
   "pane.read_failed_retry": "Read failed · Retry",
   "pane.expand_named": "Expand {name}",
   "pane.collapse_named": "Collapse {name}",
-
   "assets.up": "Up One Level (Backspace)",
   "assets.filter": "Filter filenames in this folder (Ctrl+F)",
   "assets.filter_label": "Filter filenames in this folder",
@@ -136,32 +126,29 @@
   "assets.open_folder": "Open Folder",
   "assets.open_text": "Open as Text",
   "assets.copy_path": "Copy Relative Path",
-
   "column.name": "Name",
   "column.type": "Type",
   "column.size": "Size",
   "column.modified": "Modified",
   "column.sort": "Sort by {column}, {state}",
-  "column.sort_modified": "Sort by modification time in UTC, {state}",
+  "column.sort_modified": "Sort by modification time, {state}",
   "column.ascending": "ascending",
   "column.descending": "descending",
   "column.unsorted": "unsorted",
-
   "kind.folder": "Folder",
   "kind.link": "Link",
   "kind.unknown": "Unknown",
   "kind.file": "File",
   "kind.typed_file": "{type} file",
   "kind.current_folder": "Current folder",
-
   "props.location": "Location",
   "props.details": "Details",
   "props.extension": "Extension",
   "props.size": "Size",
-  "props.bytes": "Bytes",
+  "props.size_and_bytes": "{size} ({bytes} bytes)",
+  "props.bytes_exact": "{bytes} bytes",
   "props.modified": "Modified",
   "props.read_error": "Couldn’t read properties: {reason}",
-
   "sha.title": "SHA-256",
   "sha.idle": "Not calculated. Hashing reads every byte on disk.",
   "sha.calculating": "Calculating…",
@@ -172,7 +159,6 @@
   "sha.copy": "Copy SHA-256",
   "sha.action_label": "{action} SHA-256",
   "sha.cancel_label": "Cancel SHA-256 calculation",
-
   "editor.empty": "Choose Open as Text in Assets to edit a regular UTF-8 project file up to 1 MiB. A BOM is optional. Use consistent LF or CRLF line endings.",
   "editor.composing": "Finish or cancel text composition before saving or closing.",
   "editor.unsaved": "Unsaved",
@@ -201,7 +187,6 @@
   "editor.read_only_drive": "The drive is read-only. Enable writing on the drive, then save again.",
   "editor.drive_full": "The drive is full. Free up space, then save again.",
   "editor.disk_error": "A disk error interrupted the save. Copy your edits somewhere safe and check the file on disk before trying again.",
-
   "core.hash_cancelled": "Hashing cancelled.",
   "core.asset_changed": "The asset changed while hashing.",
   "core.legacy_version": "Unsupported legacy manifest version {version}.",

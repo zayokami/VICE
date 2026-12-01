@@ -5,7 +5,7 @@ use crate::{
     style::{Ink, meta_font, row_height, size, ui_font},
     views::{action, game_label},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     component::{
@@ -116,8 +116,33 @@ fn bytes(value: Option<u64>) -> String {
 }
 fn modified(value: Option<SystemTime>, format: &str) -> String {
     value
-        .map(|value| DateTime::<Utc>::from(value).format(format).to_string())
+        .map(|value| DateTime::<Local>::from(value).format(format).to_string())
         .unwrap_or_else(|| "—".into())
+}
+
+/// Groups digits in threes, such as 699,192, so byte counts compare at a glance.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The scaled size followed by the exact byte count, as File Explorer shows it.
+fn size_with_bytes(value: Option<u64>) -> String {
+    match value {
+        None => "—".into(),
+        Some(value) if value < 1024 => tf("props.bytes_exact", &[("bytes", &grouped(value))]),
+        Some(value) => tf(
+            "props.size_and_bytes",
+            &[("size", &bytes(Some(value))), ("bytes", &grouped(value))],
+        ),
+    }
 }
 fn panel(ink: Ink) -> Div {
     div()
@@ -237,7 +262,7 @@ fn entry_icon(kind: EntryKind) -> IconName {
 
 const KIND_COLUMN: f32 = 56.;
 const SIZE_COLUMN: f32 = 80.;
-const TIME_COLUMN: f32 = 96.;
+const TIME_COLUMN: f32 = 120.;
 
 // UniformList lays out each item as a root. Resolve its width against the list
 // viewport so the flexible name cell gets the same space as the header's.
@@ -569,7 +594,7 @@ impl Shell {
                 .child(kind_label.clone())
                 .debug_selector(|| format!("asset-kind-{index}")),
             meta(bytes(entry.bytes)),
-            show_time.then(|| meta(modified(entry.modified, "%m-%d %H:%M"))),
+            show_time.then(|| meta(modified(entry.modified, "%Y-%m-%d %H:%M"))),
         )
         .id(ElementId::Path(path.as_path().into()))
         .test_support()
@@ -1162,18 +1187,11 @@ impl Shell {
                                             format!(".{}", ext.to_string_lossy()),
                                         ))
                                     })
-                                    .child(field(t("props.size"), bytes(entry.bytes)))
-                                    .child(field(
-                                        t("props.bytes"),
-                                        entry
-                                            .bytes
-                                            .map(|n| format!("{n} B"))
-                                            .unwrap_or_else(|| "—".into()),
-                                    ))
+                                    .child(field(t("props.size"), size_with_bytes(entry.bytes)))
                                 })
                                 .child(field(
                                     t("props.modified"),
-                                    modified(entry.modified, "%Y-%m-%d %H:%M UTC"),
+                                    modified(entry.modified, "%Y-%m-%d %H:%M"),
                                 ))
                                 .children(entry.metadata_error.as_ref().map(|err| {
                                     div()
@@ -1402,6 +1420,28 @@ impl Shell {
                 });
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::{grouped, size_with_bytes};
+
+    #[test]
+    fn byte_counts_group_thousands_and_follow_the_scaled_size() {
+        for (value, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (699_192, "699,192"),
+            (1_234_567_890, "1,234,567,890"),
+        ] {
+            assert_eq!(grouped(value), expected);
+        }
+        assert_eq!(size_with_bytes(None), "—");
+        assert_eq!(size_with_bytes(Some(0)), "0 bytes");
+        assert_eq!(size_with_bytes(Some(512)), "512 bytes");
+        assert_eq!(size_with_bytes(Some(699_192)), "682.8 KiB (699,192 bytes)");
     }
 }
 
