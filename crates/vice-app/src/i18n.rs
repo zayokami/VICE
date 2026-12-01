@@ -242,6 +242,13 @@ mod tests {
     }
 
     #[test]
+    fn settings_rows_have_their_translated_keys() {
+        for key in ["settings.about", "settings.about_note"] {
+            assert!(ENGLISH.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
     fn system_locales_map_to_the_closest_supported_language() {
         for (locale, expected) in [
             ("zh-CN", Language::SimplifiedChinese),

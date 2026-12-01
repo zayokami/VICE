@@ -1301,37 +1301,51 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let sample = crate::motion::presence("about-window", self.about_open, window, cx);
-        if !sample.should_render() {
+        if !self.about_open {
             return None;
         }
-        let progress = sample.progress;
-        let leaving = crate::motion::is_leaving(sample);
-        let third_party: &[(&str, &str)] = &[
-            (
-                "gpui-kit, gpui-base, gpui-component, gpui-pre, gpui-fast",
-                "Apache-2.0",
-            ),
-            ("gpui-kit-assets", "Apache-2.0"),
-            ("Lucide icons", "ISC"),
-            ("anyhow", "MIT OR Apache-2.0"),
-            ("chrono", "MIT OR Apache-2.0"),
-            ("lsp-types", "MIT"),
-            ("unicode-ident", "(MIT OR Apache-2.0) AND Unicode-3.0"),
-            ("serde, serde_json", "MIT OR Apache-2.0"),
-            ("sha2", "MIT OR Apache-2.0"),
-            ("tempfile", "MIT OR Apache-2.0"),
-            ("uuid", "Apache-2.0 OR MIT"),
-            ("memmap2", "MIT OR Apache-2.0"),
-            (
-                "rustix",
-                "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
-            ),
-            ("windows-sys", "MIT OR Apache-2.0"),
-            (
+        // Groups of direct runtime dependencies, each a collapsible section.
+        let groups: [(&'static str, usize); 4] = [
+            ("about.group.ui", 2),
+            ("about.group.icons", 1),
+            ("about.group.crates", 11),
+            ("about.group.grammars", 1),
+        ];
+        let dependencies: [&[(&str, &str)]; 4] = [
+            &[
+                (
+                    "gpui-kit, gpui-base, gpui-component, gpui-pre, gpui-fast",
+                    "Apache-2.0",
+                ),
+                ("gpui-kit-assets", "Apache-2.0"),
+            ],
+            &[("Lucide icons", "ISC")],
+            &[
+                ("anyhow", "MIT OR Apache-2.0"),
+                ("chrono", "MIT OR Apache-2.0"),
+                ("lsp-types", "MIT"),
+                ("unicode-ident", "(MIT OR Apache-2.0) AND Unicode-3.0"),
+                ("serde, serde_json", "MIT OR Apache-2.0"),
+                ("sha2", "MIT OR Apache-2.0"),
+                ("tempfile", "MIT OR Apache-2.0"),
+                ("uuid", "Apache-2.0 OR MIT"),
+                ("memmap2", "MIT OR Apache-2.0"),
+                (
+                    "rustix",
+                    "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+                ),
+                ("windows-sys", "MIT OR Apache-2.0"),
+            ],
+            &[(
                 "tree-sitter-lua, tree-sitter-toml-ng, tree-sitter-html, tree-sitter-yaml",
                 "MIT",
-            ),
+            )],
+        ];
+        let group_ids = [
+            "about-group-ui",
+            "about-group-icons",
+            "about-group-crates",
+            "about-group-grammars",
         ];
         let row = |label: String, value: String| {
             div()
@@ -1356,16 +1370,184 @@ impl Shell {
                         .child(value),
                 )
         };
+        let mut body = div()
+            .id("about-body")
+            // While the license box owns the wheel, the page itself cannot move.
+            .when(self.about_license_scroll, |body| body.overflow_hidden())
+            .when(!self.about_license_scroll, |body| body.overflow_y_scroll())
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(row(
+                t("about.version"),
+                env!("CARGO_PKG_VERSION").to_owned(),
+            ))
+            .child(row(t("about.developer"), "zayoka".into()))
+            .child(row(t("about.copyright"), "© 2026 zayoka".into()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(size::META))
+                            .text_color(ink.quiet)
+                            .child(t("about.license")),
+                    )
+                    .child(div().child(t("about.license_note")))
+                    .child(
+                        div()
+                            .id("about-license")
+                            .debug_selector(|| "about-license".into())
+                            .font(meta_font())
+                            .text_size(px(size::META))
+                            .line_height(px(size::META_LINE))
+                            .max_h(px(120.))
+                            // Scrolling is armed by a click, so a stray wheel turn
+                            // over the About window never moves the license text.
+                            .when(self.about_license_scroll, |license| {
+                                license.overflow_y_scroll()
+                            })
+                            .when(!self.about_license_scroll, |license| {
+                                license.overflow_hidden().cursor_pointer()
+                            })
+                            .p(px(8.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if self.about_license_scroll {
+                                ink.focus
+                            } else {
+                                ink.line
+                            })
+                            .whitespace_normal()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.about_license_scroll = !shell.about_license_scroll;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(include_str!("../../../LICENSE")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(size::META))
+                            .text_color(ink.quiet)
+                            .child(t("about.third_party")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(size::META))
+                            .text_color(ink.quiet)
+                            .child(t("about.third_party_note")),
+                    ),
+            );
+        for (index, ((title, _), deps)) in groups.iter().zip(dependencies).enumerate() {
+            let expanded = self.about_groups[index];
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        Button::new(group_ids[index])
+                            .ghost()
+                            .tab_stop(true)
+                            .aria_expanded(expanded)
+                            .accessibility_label(t(title))
+                            .h(px(size::ROW))
+                            .px(px(4.))
+                            .justify_start()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .with_size(px(size::ICON_SMALL))
+                                        .text_color(ink.quiet),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(size::META))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(t(title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(size::META))
+                                            .text_color(ink.quiet)
+                                            .child(format!("{}", deps.len())),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.about_groups[index] = !shell.about_groups[index];
+                                cx.notify();
+                            })),
+                    )
+                    .when(expanded, |section| {
+                        section.child(crate::motion::reveal(
+                            format!("about-deps-{index}"),
+                            div()
+                                .id(("about-deps", index))
+                                .debug_selector(move || format!("about-deps-{index}"))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .pl(px(18.))
+                                .children(deps.iter().map(|(name, license)| {
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .child(
+                                            div().min_w_0().text_size(px(size::META)).child(*name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(size::META))
+                                                .text_color(ink.quiet)
+                                                .child(*license),
+                                        )
+                                })),
+                            3.,
+                            window,
+                            cx,
+                        ))
+                    }),
+            );
+        }
+        body = body.child(row(
+            t("about.repository"),
+            "github.com/zayokami/VICE".into(),
+        ));
         Some(
             div()
                 .id("about-backdrop")
                 .absolute()
                 .inset_0()
-                .when(!leaving, |backdrop| backdrop.occlude())
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(crate::motion::scrim(cx.theme().overlay, progress))
+                .bg(cx.theme().overlay)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|shell, _, window, cx| shell.close_about(window, cx)),
@@ -1389,9 +1571,6 @@ impl Shell {
                         .border_1()
                         .border_color(ink.line)
                         .shadow_lg()
-                        .opacity(0.2 + 0.8 * progress)
-                        .relative()
-                        .top(crate::motion::leaving_offset(sample, crate::motion::RISE))
                         .child(
                             div()
                                 .flex()
@@ -1406,103 +1585,22 @@ impl Shell {
                                         .child(t("about.title")),
                                 )
                                 .child(
-                                    action(
-                                        "about-close",
-                                        t("about.close"),
-                                        cx,
-                                        |shell, window, cx| shell.close_about(window, cx),
-                                    )
-                                    .ghost()
-                                    .small()
-                                    .h(px(size::BUTTON))
-                                    .px(px(8.)),
+                                    Button::new("about-close")
+                                        .icon(Icon::new(IconName::Close).with_size(px(size::ICON)))
+                                        .accessibility_label(t("about.close"))
+                                        .tooltip(t("about.close"))
+                                        .tab_stop(true)
+                                        .ghost()
+                                        .size(px(size::ICON_BUTTON))
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.close_about(window, cx)
+                                        })),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id("about-body")
-                                .overflow_y_scroll()
-                                .min_h_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(12.))
-                                .child(row(
-                                    t("about.version"),
-                                    env!("CARGO_PKG_VERSION").to_owned(),
-                                ))
-                                .child(row(t("about.developer"), "zayoka".into()))
-                                .child(row(t("about.copyright"), "© 2026 zayoka".into()))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .child(
-                                            div()
-                                                .text_size(px(size::META))
-                                                .text_color(ink.quiet)
-                                                .child(t("about.license")),
-                                        )
-                                        .child(div().child(t("about.license_note")))
-                                        .child(
-                                            div()
-                                                .id("about-license")
-                                                .debug_selector(|| "about-license".into())
-                                                .font(meta_font())
-                                                .text_size(px(size::META))
-                                                .line_height(px(size::META_LINE))
-                                                .max_h(px(120.))
-                                                .overflow_y_scroll()
-                                                .p(px(8.))
-                                                .rounded(px(4.))
-                                                .border_1()
-                                                .border_color(ink.line)
-                                                .whitespace_normal()
-                                                .child(include_str!("../../../LICENSE")),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .child(
-                                            div()
-                                                .text_size(px(size::META))
-                                                .text_color(ink.quiet)
-                                                .child(t("about.third_party")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(size::META))
-                                                .text_color(ink.quiet)
-                                                .child(t("about.third_party_note")),
-                                        )
-                                        .children(third_party.iter().map(|(name, license)| {
-                                            div()
-                                                .flex()
-                                                .items_start()
-                                                .justify_between()
-                                                .gap(px(12.))
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .text_size(px(size::META))
-                                                        .child(*name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .text_size(px(size::META))
-                                                        .text_color(ink.quiet)
-                                                        .child(*license),
-                                                )
-                                        })),
-                                )
-                                .child(row(
-                                    t("about.repository"),
-                                    "github.com/zayokami/VICE".into(),
-                                )),
+                        .child(body)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
                         .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                             if event.keystroke.key == "escape" {
@@ -1517,9 +1615,7 @@ impl Shell {
                 .into_any_element(),
         )
     }
-}
 
-impl Shell {
     /// The Edit Mode confirmation: turning writes back on asks first.
     fn unlock_edit_window(
         &self,

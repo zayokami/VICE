@@ -59,6 +59,10 @@ pub struct Shell {
     pub game_block: Option<String>,
     /// The About window is open.
     pub about_open: bool,
+    /// Which open-source groups are expanded in the About window.
+    pub about_groups: [bool; 4],
+    /// The license box scrolls only after a click, and the click locks it.
+    pub about_license_scroll: bool,
     pub about_focus: FocusHandle,
     /// The Edit Mode unlock prompt is open.
     pub unlock_prompt: bool,
@@ -160,6 +164,8 @@ impl Shell {
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
             about_open: false,
+            about_groups: [true; 4],
+            about_license_scroll: false,
             about_focus: cx.focus_handle().tab_stop(true),
             unlock_prompt: false,
             unlock_prompt_dont_ask: false,
@@ -740,6 +746,7 @@ impl Shell {
 
     pub fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.about_open = false;
+        self.about_license_scroll = false;
         window.focus(&self.focus, cx);
         cx.notify();
     }

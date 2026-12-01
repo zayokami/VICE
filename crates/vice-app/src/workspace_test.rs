@@ -371,7 +371,7 @@ fn edit_mode_off_keeps_the_editor_read_only(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
-    let (handle, _) = open_shell(cx, temp.path());
+    let (handle, shell) = open_shell(cx, temp.path());
     cx.update_window(handle, |_, window, cx| {
         window.click("Settings", cx);
         window.render_frame(cx);
@@ -383,6 +383,30 @@ fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) 
     assert!(view.debug_bounds("about-window").is_some());
     // The MIT text and the third-party section are present.
     assert!(view.debug_bounds("about-license").is_some());
+    // Groups collapse like disclosure sections.
+    assert!(view.debug_bounds("about-deps-0").is_some());
+    view.update(|window, cx| {
+        window.click("about-group-ui", cx);
+        window.render_frame(cx);
+    });
+    assert!(view.debug_bounds("about-deps-0").is_none());
+    // Clicking inside the window must not dismiss it.
+    assert!(view.debug_bounds("about-window").is_some());
+    // The license box arms its scrolling on the first click and disarms on the next.
+    let license = view.debug_bounds("about-license").unwrap().center();
+    view.update(|window, cx| {
+        window.pointer_down(license, MouseButton::Left, cx);
+        window.pointer_up(license, MouseButton::Left, cx);
+        window.render_frame(cx);
+    });
+    assert!(cx.read(|cx| shell.read(cx).about_license_scroll));
+    view.update(|window, cx| {
+        window.pointer_down(license, MouseButton::Left, cx);
+        window.pointer_up(license, MouseButton::Left, cx);
+        window.render_frame(cx);
+    });
+    assert!(!cx.read(|cx| shell.read(cx).about_license_scroll));
+    assert!(view.debug_bounds("about-window").is_some());
     // Escape closes it.
     view.update(|window, cx| {
         window.press("escape", cx);
