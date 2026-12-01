@@ -300,6 +300,23 @@ fn home_titles_and_game_rows_share_one_left_edge(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_running_game_makes_vice_show_a_closing_notice(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("game-block").is_none());
+        shell.update(cx, |shell, cx| {
+            shell.show_game_block("FiveM.exe".into(), cx);
+        });
+    })
+    .unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("game-block").is_some());
+}
+
+#[gpui_kit::test]
 fn settings_shows_the_sponsor_codes(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_shell(cx, temp.path());

@@ -3,6 +3,7 @@
 mod browser;
 mod checksum;
 mod editor;
+mod game_watch;
 mod hex;
 mod i18n;
 mod motion;
@@ -102,6 +103,13 @@ fn main() -> ExitCode {
     if let Some(exit) = single_instance() {
         return exit;
     }
+    if let Some(exe) = game_watch::running_game() {
+        return startup_error(&format!(
+            "VICE cannot start while {} is running. Close the game or its multiplayer client, then open VICE again.",
+            exe
+        ));
+    }
+    game_watch::spawn_watcher();
     let Some(data) = std::env::var_os("LOCALAPPDATA")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -136,7 +144,7 @@ fn main() -> ExitCode {
             ..TitleBar::window_options()
         };
         if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| {
+            let shell = cx.new(|cx| {
                 let shell = Shell::new(SettingsStore(data.join("VICE")), cx);
                 let owner = cx.weak_entity();
                 window.on_window_should_close(cx, move |window, cx| {
@@ -147,7 +155,23 @@ fn main() -> ExitCode {
                 style::apply_theme(shell.prefs.dark, window, cx);
                 window.focus(&shell.focus, cx);
                 shell
+            });
+            // Game guard: the watcher runs on its own thread; this task turns a
+            // sighting into the closing notice on the UI thread.
+            let owner = shell.downgrade();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    if let Some(exe) = game_watch::take_detected() {
+                        let _ = owner.update(cx, |shell, cx| shell.block_for_game(exe, cx));
+                        break;
+                    }
+                }
             })
+            .detach();
+            shell
         }) {
             window_failure.set(Some(format!(
                 "VICE could not open its main window.\n\n{error:#}"

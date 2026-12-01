@@ -55,6 +55,8 @@ pub struct Shell {
     hex_id: u64,
     pub sponsor_open: bool,
     pub sponsor_focus: FocusHandle,
+    /// The game or multiplayer client that made VICE close itself.
+    pub game_block: Option<String>,
     pub editor: Option<Entity<Editor>>,
     pub show_editor: bool,
     close_prompt_pending: bool,
@@ -149,6 +151,7 @@ impl Shell {
             hex_id: 0,
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
+            game_block: None,
             editor: None,
             show_editor: false,
             close_prompt_pending: false,
@@ -666,6 +669,28 @@ impl Shell {
             crate::style::apply_theme(dark, window, cx);
             self.save_prefs(cx);
         }
+    }
+
+    /// Shows the closing notice without leaving; tests use this.
+    pub fn show_game_block(&mut self, exe: String, cx: &mut Context<Self>) {
+        self.game_block = Some(exe);
+        cx.notify();
+    }
+
+    /// A monitored game or multiplayer client was found: VICE ends itself after a
+    /// short notice so unsaved edits can be read, and never touches the game.
+    pub fn block_for_game(&mut self, exe: String, cx: &mut Context<Self>) {
+        if self.game_block.is_some() {
+            return;
+        }
+        self.show_game_block(exe, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(6))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.quit());
+        })
+        .detach();
     }
 
     /// Opens the sponsor window over the current page.

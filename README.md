@@ -83,6 +83,16 @@ Open Settings with the gear in the title bar to choose the interface language, D
 
 On first launch VICE follows the Windows display language: Simplified Chinese, Traditional Chinese (Taiwan, Hong Kong, and Macau), Russian, or English for anything else. File and folder names always keep their original language, and game titles stay as published. Use **Close Project** in the title bar to close the current project.
 
+## While a game is running
+
+GTA Online, Red Dead Online, FiveM, and RedM cannot be told apart from the same game's story mode without reading the game's memory, which VICE never does. So while a monitored process runs, VICE refuses to start, and if one appears while VICE is open, VICE shows a notice and closes itself within a few seconds. Monitored processes are:
+
+- Grand Theft Auto V: `GTA5.exe`, `GTA5_Enhanced.exe`, `PlayGTAV.exe`, `PlayGTAV_Enhanced.exe`, `GTAVLauncher.exe`
+- Red Dead Redemption 2: `RDR2.exe`, `PlayRDR2.exe`
+- Multiplayer clients, matched by name prefix so per-build helpers count too: `FiveM…`, `RedM…`, `ragemp…`, `altv…`
+
+VICE only ends its own process; it never stops, suspends, or blocks the game or a server client. The watcher takes one process snapshot every two seconds and compares each name in a fixed stack buffer, so a check allocates nothing and reads nothing from the game.
+
 ## Development
 
 | Crate | Contents |

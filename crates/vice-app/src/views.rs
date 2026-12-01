@@ -1224,6 +1224,68 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// A blocking notice shown when a monitored game or multiplayer client starts.
+    fn game_block_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let exe = self.game_block.as_ref()?;
+        let game = crate::game_watch::product_label(exe);
+        Some(
+            div()
+                .id("game-block-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .child(crate::motion::reveal(
+                    "game-block",
+                    div()
+                        .id("game-block")
+                        .debug_selector(|| "game-block".into())
+                        .role(Role::Alert)
+                        .w(px(460.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(size::TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t("game.block_title")),
+                        )
+                        .child(
+                            div()
+                                .text_color(ink.quiet)
+                                .child(tf("game.block_body", &[("game", game)])),
+                        )
+                        .child(
+                            action("quit-now", t("game.quit_now"), cx, |_, _, cx| cx.quit())
+                                .small()
+                                .h(px(size::BUTTON))
+                                .px(px(10.)),
+                        ),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+}
+
 fn preference_row(label: impl IntoElement, control: impl IntoElement, ink: Ink) -> Div {
     div()
         .flex()
@@ -1312,5 +1374,6 @@ impl Render for Shell {
             .children(self.error_banner(ink, window, cx))
             .child(self.status_bar(ink))
             .children(self.sponsor_window(ink, window, cx))
+            .children(self.game_block_window(ink, window, cx))
     }
 }
