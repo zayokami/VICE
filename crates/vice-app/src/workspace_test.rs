@@ -313,6 +313,68 @@ fn settings_switch_the_interface_language_and_remember_it(cx: &mut TestAppContex
     assert_eq!(saved.language.as_deref(), Some("zh-CN"));
 }
 
+#[gpui_kit::test]
+fn sha256_reference_reports_match_and_mismatch_and_survives_switching_files(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::input::InputState;
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 2);
+    // SHA-256 of the fixture bytes b"asset".
+    let expected = "d59386e0ae435e292fbe0ebcdb954b75ed5fb3922091277cb19f798fc5d50718".to_owned();
+    let set_reference = |cx: &mut TestAppContext, text: String| {
+        cx.update_window(handle, |_, window, cx| {
+            let input: Entity<InputState> =
+                shell.read(cx).sha_reference.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    let verdict = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find("sha256-verdict")
+                .label()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .unwrap()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.press("down", cx);
+        window.render_frame(cx);
+        window.click("compare-sha256", cx);
+    })
+    .unwrap();
+    // Uppercase, grouped, and prefixed references are accepted before the file is hashed.
+    set_reference(cx, format!("SHA256: {}", expected.to_uppercase()));
+    assert_eq!(
+        verdict(cx),
+        "Calculate the SHA-256 to compare it with the reference."
+    );
+    cx.update_window(handle, |_, window, cx| window.click("calculate-sha256", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(verdict(cx), "Matches the reference.");
+    set_reference(cx, "0".repeat(64));
+    assert_eq!(verdict(cx), "Does not match the reference.");
+    set_reference(cx, "abc".into());
+    assert_eq!(verdict(cx), "A SHA-256 has 64 hexadecimal digits.");
+    // The reference stays while another file is selected and hashed.
+    set_reference(cx, expected.clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.press("down", cx);
+        window.render_frame(cx);
+        window.click("calculate-sha256", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(verdict(cx), "Matches the reference.");
+}
+
 fn click_label(window: &mut Window, label: &str, cx: &mut App) {
     use gpui_kit::test::TestQueryExt;
     let position = window.find_by_label(label).bounds().center();

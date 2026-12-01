@@ -1,5 +1,6 @@
 use crate::{
     browser::{Checksum, Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
+    checksum::{Comparison, compare},
     i18n::{t, tf},
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, row_height, size, ui_font},
@@ -1050,6 +1051,89 @@ impl Shell {
             .child(section_label(t("sha.title"), ink))
             .child(status)
             .child(commands)
+            .child(self.sha_reference_field(ink, cx))
+    }
+
+    /// A pasted reference digest and, once the file is hashed, whether they match.
+    fn sha_reference_field(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(reference) = &self.sha_reference else {
+            return div().flex().mx(px(-6.)).child(command(
+                "compare-sha256",
+                IconName::Search,
+                t("sha.compare"),
+                cx,
+                |shell, window, cx| shell.focus_sha_reference(window, cx),
+            ));
+        };
+        let text = reference.input.read(cx).value().to_string();
+        let verdict = match &self.browser.checksum {
+            Checksum::Ready(digest) => compare(digest, &text),
+            _ if text.trim().is_empty() => Comparison::None,
+            _ => match crate::checksum::normalize(&text) {
+                None => Comparison::Invalid,
+                // A valid reference waits for the digest.
+                Some(_) => Comparison::None,
+            },
+        };
+        let waiting = !matches!(self.browser.checksum, Checksum::Ready(_))
+            && crate::checksum::normalize(&text).is_some();
+        let (glyph, color, message) = match verdict {
+            Comparison::Match => (IconName::CircleCheck, ink.success, t("sha.match")),
+            Comparison::Mismatch => (IconName::CircleX, ink.error, t("sha.mismatch")),
+            Comparison::Invalid => (
+                IconName::TriangleAlert,
+                ink.warning,
+                t("sha.reference_invalid"),
+            ),
+            Comparison::None if waiting => (IconName::Info, ink.quiet, t("sha.reference_waiting")),
+            Comparison::None => (IconName::Info, ink.quiet, t("sha.reference_hint")),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .on_action(
+                        cx.listener(|shell, _: &Escape, _, cx| shell.clear_sha_reference(cx)),
+                    )
+                    .child(
+                        Input::new(&reference.input)
+                            .id("sha256-reference")
+                            .aria_label(t("sha.reference_label"))
+                            .small()
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(utility(
+                        "clear-sha256-reference",
+                        IconName::Close,
+                        t("sha.reference_clear"),
+                        cx,
+                        |shell, _, cx| shell.clear_sha_reference(cx),
+                    )),
+            )
+            .child(
+                div()
+                    .id("sha256-verdict")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(message.clone())
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .text_color(color)
+                    .when(
+                        matches!(verdict, Comparison::Match | Comparison::Mismatch),
+                        |row| row.font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(icon(glyph, size::ICON_SMALL, color).mt(px(3.)))
+                    .child(div().min_w_0().child(message)),
+            )
     }
 
     fn inspector(&self, ink: Ink, wide: bool, cx: &Context<Self>) -> Div {

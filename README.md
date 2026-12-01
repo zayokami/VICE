@@ -56,6 +56,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Use **Up** and **Down** to compare files. Properties updates in place and shows the path, the size with its exact byte count (for example, 682.8 KiB (699,192 bytes)), and the modification time in your local time zone, as File Explorer does.
 - Press **Ctrl+C**, or click **Copy Relative Path**, to copy the selected file's project-relative path. Right-click any row for the same command.
 - Under **SHA-256**, click **Calculate** to hash the bytes on disk, then **Copy SHA-256** to copy all 64 lowercase hex digits. Selecting another file or refreshing cancels a pending calculation. Use **Recalculate** after an external change.
+- Click **Compare with Reference** and paste the checksum the mod author published. VICE shows whether the calculated SHA-256 matches. Case, spaces, dashes, and a `sha256:` prefix are ignored. The reference stays while you check other files; press **Esc** or the clear button to remove it.
 
 ### Edit text
 
@@ -103,6 +104,14 @@ The script stops at the first stage that fails. It:
 The Windows filesystem tests need an NTFS temp directory and permission to create symlinks, which Windows Developer Mode provides.
 
 See [PRODUCT.md](PRODUCT.md) for product scope and [DESIGN.md](DESIGN.md) for the workbench design specification.
+
+## Disclaimer
+
+VICE is an independent, unofficial project. It is not affiliated with, endorsed by, or sponsored by Take-Two Interactive Software, Inc. or Rockstar Games, Inc.
+
+VICE does not include, embed, or redistribute any assets, code, encryption keys, or other material owned by Take-Two Interactive or Rockstar Games. It works only with files that users supply from their own projects and legally obtained game copies.
+
+Grand Theft Auto, Red Dead Redemption, Max Payne, RAGE, Rockstar Games, and Take-Two Interactive are trademarks or registered trademarks of their respective owners. They are used here only to identify the games VICE is designed to work with.
 
 ## License
 

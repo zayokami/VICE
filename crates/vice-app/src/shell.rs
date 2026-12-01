@@ -33,6 +33,12 @@ pub struct AssetFilterInput {
     _events: Subscription,
 }
 
+/// The pasted reference SHA-256. It stays while the user checks several files.
+pub struct ReferenceInput {
+    pub input: Entity<InputState>,
+    _events: Subscription,
+}
+
 pub struct Shell {
     pub page: Page,
     pub focus: FocusHandle,
@@ -40,6 +46,7 @@ pub struct Shell {
     pub project: Option<Project>,
     pub browser: Browser,
     pub asset_filter: Option<AssetFilterInput>,
+    pub sha_reference: Option<ReferenceInput>,
     pub editor: Option<Entity<Editor>>,
     pub show_editor: bool,
     close_prompt_pending: bool,
@@ -127,6 +134,7 @@ impl Shell {
             project: None,
             browser: Browser::default(),
             asset_filter: None,
+            sha_reference: None,
             editor: None,
             show_editor: false,
             close_prompt_pending: false,
@@ -187,10 +195,15 @@ impl Shell {
                 &[("language", language.native_name()), ("reason", &reason)],
             ));
         }
-        // The open filter keeps its query; only its placeholder changes language.
+        // Open inputs keep their text; only their placeholders change language.
         if let Some(filter) = &self.asset_filter {
             filter.input.update(cx, |input, cx| {
                 input.set_placeholder(t("assets.filter_placeholder"), window, cx)
+            });
+        }
+        if let Some(reference) = &self.sha_reference {
+            reference.input.update(cx, |input, cx| {
+                input.set_placeholder(t("sha.reference_placeholder"), window, cx)
             });
         }
         window.refresh();
@@ -461,6 +474,30 @@ impl Shell {
             }
         });
         window.focus(&filter.input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Opens the reference field under the digest and focuses it.
+    pub fn focus_sha_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reference = self.sha_reference.get_or_insert_with(|| {
+            let input = cx
+                .new(|cx| InputState::new(window, cx).placeholder(t("sha.reference_placeholder")));
+            let events = cx.subscribe_in(&input, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            ReferenceInput {
+                input,
+                _events: events,
+            }
+        });
+        window.focus(&reference.input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub fn clear_sha_reference(&mut self, cx: &mut Context<Self>) {
+        self.sha_reference = None;
         cx.notify();
     }
 
