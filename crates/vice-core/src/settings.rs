@@ -16,6 +16,9 @@ pub struct Preferences {
     #[serde(default = "default_inspector_width")]
     pub inspector_width: f32,
     pub default_directory: Option<PathBuf>,
+    /// Titles of the game sections collapsed on Home.
+    #[serde(default)]
+    pub collapsed_sections: Vec<String>,
 }
 
 impl Default for Preferences {
@@ -26,6 +29,7 @@ impl Default for Preferences {
             explorer_width: 240.,
             inspector_width: default_inspector_width(),
             default_directory: None,
+            collapsed_sections: Vec::new(),
         }
     }
 }

@@ -19,7 +19,7 @@ fn open_shell(cx: &mut TestAppContext, directory: &Path) -> (AnyWindowHandle, En
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 Point::default(),
-                size(px(1100.), px(480.)),
+                size(px(1100.), px(680.)),
             ))),
             ..Default::default()
         };
@@ -196,13 +196,13 @@ fn home_lists_every_game_and_a_new_title_restores_its_workspace(cx: &mut TestApp
         window.render_frame(cx);
         let choices = [
             ("game-gta-iv", "Grand Theft Auto IV, The Complete Edition"),
-            ("game-rdr", "Red Dead Redemption, Includes Undead Nightmare"),
-            ("game-max-payne-3", "Max Payne 3"),
             ("game-gta-v-legacy", "Grand Theft Auto V Legacy"),
             ("game-gta-v-enhanced", "Grand Theft Auto V Enhanced"),
-            ("game-rdr-2", "Red Dead Redemption 2"),
             ("game-gta-vi", "Grand Theft Auto VI, Future release"),
-            ("game-generic", "Other Game"),
+            ("game-rdr", "Red Dead Redemption, Includes Undead Nightmare"),
+            ("game-rdr-2", "Red Dead Redemption 2"),
+            ("game-max-payne-3", "Max Payne 3"),
+            ("game-generic", "Other Game, Any project folder"),
         ];
         for (id, label) in choices {
             let choice = window.find(id);
@@ -222,6 +222,67 @@ fn home_lists_every_game_and_a_new_title_restores_its_workspace(cx: &mut TestApp
         assert_eq!(shell.selected_game, Some(Game::Rdr2));
         assert_eq!(shell.project.as_ref().unwrap().id, saved.id);
     });
+}
+
+#[gpui_kit::test]
+fn home_game_sections_collapse_and_stay_collapsed_after_restart(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("section:Red Dead Redemption").expanded(),
+            Some(true)
+        );
+        assert!(window.find("game-rdr-2").visible());
+        window.click("section:Red Dead Redemption", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("section:Red Dead Redemption").expanded(),
+            Some(false)
+        );
+        assert!(window.try_find("game-rdr").is_none());
+        assert!(window.try_find("game-rdr-2").is_none());
+        assert!(window.find("game-gta-iv").visible());
+    })
+    .unwrap();
+    let saved = cx.read(|cx| shell.read(cx).store.preferences().unwrap());
+    assert_eq!(saved.collapsed_sections, ["Red Dead Redemption"]);
+
+    let (handle, _) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("game-rdr-2").is_none());
+        window.click("section:Red Dead Redemption", cx);
+        window.render_frame(cx);
+        assert!(window.find("game-rdr-2").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn home_titles_and_game_rows_share_one_left_edge(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, _) = open_shell(cx, temp.path());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    let page = view.debug_bounds("home-title").unwrap().left();
+    for selector in [
+        "section-title:Grand Theft Auto",
+        "section-title:Red Dead Redemption",
+        "section-title:Other Games",
+    ] {
+        let title = view.debug_bounds(selector).unwrap();
+        // The title text follows a 16 px disclosure arrow and an 8 px gap.
+        assert_eq!(title.left(), page + px(24.), "{selector}");
+    }
+}
+
+fn click_label(window: &mut Window, label: &str, cx: &mut App) {
+    use gpui_kit::test::TestQueryExt;
+    let position = window.find_by_label(label).bounds().center();
+    window.pointer_down(position, MouseButton::Left, cx);
+    window.pointer_up(position, MouseButton::Left, cx);
 }
 
 fn error_message(shell: &Shell) -> &str {
@@ -427,7 +488,7 @@ fn corrupt_settings_are_reported_and_preserved_when_preferences_change(cx: &mut 
         assert!(error_message(shell.read(cx)).contains(&file.display().to_string()));
         window.click("dismiss-error", cx);
         window.click("Settings", cx);
-        window.click("density", cx);
+        click_label(window, "Compact", cx);
         assert!(error_message(shell.read(cx)).contains("session only"));
     })
     .unwrap();
@@ -444,7 +505,7 @@ fn preferences_write_failure_recovers_on_the_next_change(cx: &mut TestAppContext
     let mut view = VisualTestContext::from_window(handle, cx);
     view.update(|window, cx| {
         window.click("Settings", cx);
-        window.click("density", cx);
+        click_label(window, "Compact", cx);
         let state = shell.read(cx);
         assert!(state.prefs.compact);
         let message = error_message(state);
@@ -1031,7 +1092,7 @@ fn changing_theme_updates_controls_and_preserves_the_selected_file(cx: &mut Test
             let position = window.find_by_label(label).bounds().center();
             window.pointer_down(position, MouseButton::Left, cx);
             window.pointer_up(position, MouseButton::Left, cx);
-            let ink = Ink::new(dark, cx);
+            let ink = Ink::new(dark);
             assert_eq!(cx.theme().mode.is_dark(), dark);
             assert_eq!(cx.theme().button_primary, ink.focus);
             assert_eq!(shell.read(cx).store.preferences().unwrap().dark, dark);

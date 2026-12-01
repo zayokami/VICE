@@ -1,7 +1,7 @@
 use crate::{
     browser::{Checksum, Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
     shell::{CompactPane, Shell},
-    style::{Ink, meta_font, ui_font},
+    style::{Ink, meta_font, row_height, size, ui_font},
     views::action,
 };
 use chrono::{DateTime, Utc};
@@ -118,20 +118,21 @@ fn panel(ink: Ink) -> Div {
         .flex_col()
         .bg(ink.panel)
         .font(ui_font())
-        .text_size(px(13.))
-        .line_height(px(20.))
+        .text_size(px(size::TEXT))
+        .line_height(px(size::TEXT_LINE))
         .text_color(ink.text)
 }
+/// A pane toolbar. Panes share its height so their top edges line up.
 fn bar(ink: Ink) -> Div {
     div()
         .flex()
         .items_center()
-        .justify_between()
-        .gap_1()
-        .h(px(36.))
+        .gap(px(4.))
+        .h(px(size::TOOLBAR))
         .flex_none()
-        .px(px(12.))
-        .text_size(px(12.))
+        .pl(px(size::PANE_X))
+        .pr(px(4.))
+        .text_size(px(size::META))
         .text_color(ink.quiet)
         .border_b_1()
         .border_color(ink.line)
@@ -139,9 +140,43 @@ fn bar(ink: Ink) -> Div {
 fn meta(value: String) -> Div {
     div()
         .font(meta_font())
-        .text_size(px(12.))
-        .line_height(px(18.))
+        .text_size(px(size::META))
+        .line_height(px(size::META_LINE))
         .child(value)
+}
+/// A small muted heading that opens a group of related fields.
+fn section_label(label: &'static str, ink: Ink) -> Div {
+    div()
+        .text_size(px(size::META))
+        .line_height(px(size::META_LINE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ink.quiet)
+        .child(label)
+}
+
+/// One group of Properties fields: a divider, then a tight column.
+fn section(ink: Ink) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(6.))
+        .pt(px(size::PANE_X))
+        .border_t_1()
+        .border_color(ink.line)
+}
+
+/// A message block for empty, failed and loading panes.
+fn notice(ink: Ink) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(8.))
+        .max_w(px(420.))
+        .px(px(size::PANE_X))
+        .py(px(size::SECTION_GAP))
+        .text_color(ink.text)
 }
 
 fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
@@ -157,14 +192,29 @@ fn utility(
 ) -> Button {
     let label = label.into();
     Button::new(id)
-        .icon(glyph)
+        .icon(Icon::new(glyph).size(px(size::ICON)))
         .accessibility_label(label.clone())
         .tooltip(label)
         .ghost()
         .compact()
-        .size(px(26.))
+        .size(px(size::ICON_BUTTON))
         .tab_stop(true)
         .on_click(cx.listener(move |shell, _, window, cx| run(shell, window, cx)))
+}
+
+/// A labelled command inside a pane: ghost, 24 px tall, left-aligned.
+fn command(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    label: impl Into<SharedString>,
+    cx: &Context<Shell>,
+    run: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+) -> Button {
+    action(id, label, cx, run)
+        .icon(Icon::new(glyph).size(px(size::ICON_SMALL)))
+        .ghost()
+        .small()
+        .h(px(size::BUTTON))
 }
 
 fn entry_icon(kind: EntryKind) -> IconName {
@@ -176,6 +226,10 @@ fn entry_icon(kind: EntryKind) -> IconName {
     }
 }
 
+const KIND_COLUMN: f32 = 56.;
+const SIZE_COLUMN: f32 = 80.;
+const TIME_COLUMN: f32 = 96.;
+
 // UniformList lays out each item as a root. Resolve its width against the list
 // viewport so the flexible name cell gets the same space as the header's.
 fn table_row(name: Div, kind: Div, size: Div, time: Option<Div>) -> Div {
@@ -184,12 +238,22 @@ fn table_row(name: Div, kind: Div, size: Div, time: Option<Div>) -> Div {
         .min_w_0()
         .flex()
         .items_center()
-        .gap(px(4.))
-        .px(px(14.))
+        .gap(px(12.))
+        .px(px(size::PANE_X))
         .child(name.flex_1().min_w_0().overflow_hidden())
-        .child(kind.w(px(51.)).flex_none().truncate())
-        .child(size.w(px(76.)).flex_none().text_right().whitespace_nowrap())
-        .children(time.map(|cell| cell.w(px(106.)).pl(px(10.)).flex_none().whitespace_nowrap()))
+        .child(kind.w(px(KIND_COLUMN)).flex_none().truncate())
+        .child(
+            size.w(px(SIZE_COLUMN))
+                .flex_none()
+                .text_right()
+                .whitespace_nowrap(),
+        )
+        .children(time.map(|cell| {
+            cell.w(px(TIME_COLUMN))
+                .flex_none()
+                .text_right()
+                .whitespace_nowrap()
+        }))
 }
 
 fn sort_header(
@@ -197,15 +261,11 @@ fn sort_header(
     label: &'static str,
     id: &'static str,
     column: SortColumn,
+    ink: Ink,
     cx: &Context<Shell>,
 ) -> Div {
     let active = shell.browser.sort_column == column;
     let direction = shell.browser.sort_direction;
-    let indicator = match (active, direction) {
-        (true, SortDirection::Ascending) => " ↑",
-        (true, SortDirection::Descending) => " ↓",
-        (false, _) => "",
-    };
     let state = match (active, direction) {
         (true, SortDirection::Ascending) => "ascending",
         (true, SortDirection::Descending) => "descending",
@@ -216,24 +276,54 @@ fn sort_header(
     } else {
         format!("Sort by {label}, {state}")
     };
-    div().flex().items_center().child(
-        Button::new(id)
-            .label(format!("{label}{indicator}"))
-            .accessibility_label(accessible_label.clone())
-            .tooltip(accessible_label)
-            .compact()
-            .ghost()
-            .tab_stop(true)
-            .on_click(cx.listener(move |shell, _, window, cx| {
-                if let Some(index) = shell.browser.sort_by(column) {
-                    shell
-                        .list_scroll
-                        .scroll_to_item(index, ScrollStrategy::Nearest);
-                }
-                window.focus(&shell.list_focus, cx);
-                cx.notify();
-            })),
-    )
+    let indicator = active.then(|| {
+        icon(
+            match direction {
+                SortDirection::Ascending => IconName::ArrowUp,
+                SortDirection::Descending => IconName::ArrowDown,
+            },
+            12.,
+            ink.text,
+        )
+    });
+    let right = matches!(column, SortColumn::Size | SortColumn::Modified);
+    div()
+        .flex()
+        .items_center()
+        .when(right, |cell| cell.justify_end())
+        .child(
+            Button::new(id)
+                .accessibility_label(accessible_label.clone())
+                .tooltip(accessible_label)
+                .ghost()
+                .compact()
+                .small()
+                .h(px(22.))
+                .px(px(4.))
+                .mx(px(-4.))
+                .tab_stop(true)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(size::META))
+                        .text_color(if active { ink.text } else { ink.quiet })
+                        .when(active, |cell| cell.font_weight(FontWeight::SEMIBOLD))
+                        .when(right, |cell| cell.children(indicator.clone()))
+                        .child(label)
+                        .when(!right, |cell| cell.children(indicator)),
+                )
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    if let Some(index) = shell.browser.sort_by(column) {
+                        shell
+                            .list_scroll
+                            .scroll_to_item(index, ScrollStrategy::Nearest);
+                    }
+                    window.focus(&shell.list_focus, cx);
+                    cx.notify();
+                })),
+        )
 }
 
 impl Shell {
@@ -268,16 +358,34 @@ impl Shell {
 
     fn directory_row(&self, item: &TreeRow, ink: Ink, cx: &Context<Self>) -> AnyElement {
         let path = item.path.as_path();
+        let depth = item.depth.min(10);
+        // One 1 px guide per ancestor level, centred under that level's disclosure arrow.
+        let guides = (1..=depth).map(move |level| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(4. + (level - 1) as f32 * size::INDENT + 10.))
+                .w(px(1.))
+                .bg(ink.line)
+        });
         let row = div()
+            .relative()
             .w_full()
-            .rounded(px(3.))
             .flex()
             .items_center()
-            .h(px(if self.prefs.compact { 24. } else { 28. }))
-            .pl(px(4. + item.depth.min(10) as f32 * 12.))
-            .overflow_hidden();
+            .h(px(row_height(self.prefs.compact)))
+            .pl(px(4. + depth as f32 * size::INDENT))
+            .pr(px(4.))
+            .overflow_hidden()
+            .children(guides);
         match item.kind {
-            TreeRowKind::Loading => return row.child("Loading folder…").into_any_element(),
+            TreeRowKind::Loading => {
+                return row
+                    .text_color(ink.quiet)
+                    .child(div().pl(px(22.)).child("Loading folder…"))
+                    .into_any_element();
+            }
             TreeRowKind::Retry => {
                 let retry = path.to_owned();
                 return row
@@ -308,6 +416,8 @@ impl Shell {
         let folder = target.clone();
         let key = SharedString::from(format!("dir:{}", path.display()));
         let current = self.browser.current == path;
+        // Ancestors of the current folder keep full-strength text, so the path reads down the tree.
+        let on_path = current || self.browser.current.starts_with(path);
         let toggle = utility(
             SharedString::from(format!("fold:{}", path.display())),
             if expanded {
@@ -326,13 +436,15 @@ impl Shell {
                 shell.set_tree_expanded(&target, expanded, cx);
             },
         )
-        .w(px(18.))
+        .w(px(20.))
         .h(px(22.))
+        .text_color(ink.quiet)
         .aria_expanded(expanded);
         let keyboard_folder = folder.clone();
         let row = row
             .id(ElementId::Path(path.into()))
-            .when(current, |row| row.bg(ink.raised))
+            .when(current, |row| row.bg(ink.selected_dim))
+            .when(!current, |row| row.hover(move |row| row.bg(ink.hover)))
             .on_key_down(cx.listener(move |shell, event: &KeyDownEvent, _, cx| {
                 let expanded = match event.keystroke.key.as_str() {
                     "right" => true,
@@ -350,25 +462,25 @@ impl Shell {
                     .compact()
                     .accessibility_label(label.clone())
                     .toggled(current)
-                    .h_full()
+                    .h(px(22.))
                     .min_w_0()
                     .flex_1()
-                    .px(px(3.))
-                    .when(current, |btn| btn.bg(ink.raised))
+                    .px(px(4.))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(7.))
+                            .gap(px(6.))
+                            .text_color(if on_path { ink.text } else { ink.quiet })
                             .child(icon(
                                 if current || expanded {
                                     IconName::FolderOpen
                                 } else {
                                     IconName::Folder
                                 },
-                                16.,
+                                size::ICON,
                                 if current { ink.focus } else { ink.quiet },
                             ))
                             .child(
@@ -386,7 +498,14 @@ impl Shell {
         entry_context_menu(row, path, EntryKind::Directory, cx)
     }
 
-    fn asset_row(&self, index: usize, show_time: bool, ink: Ink, cx: &Context<Self>) -> AnyElement {
+    fn asset_row(
+        &self,
+        index: usize,
+        show_time: bool,
+        list_focused: bool,
+        ink: Ink,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let entry = self.browser.visible_row(index).unwrap();
         let path = entry.relative.clone();
         let select = path.clone();
@@ -394,14 +513,24 @@ impl Shell {
         let directory = entry.kind == EntryKind::Directory;
         let file = entry.kind == EntryKind::File;
         let selected = self.browser.selected.as_ref() == Some(&path);
+        // Selection keeps its fill when focus leaves the list, at a quieter strength.
+        let fill = if list_focused {
+            ink.selected
+        } else {
+            ink.selected_dim
+        };
         let filename = div()
             .flex()
             .items_center()
             .gap(px(8.))
             .child(icon(
                 entry_icon(entry.kind),
-                15.,
-                if selected { ink.focus } else { ink.quiet },
+                size::ICON,
+                if selected && list_focused {
+                    ink.focus
+                } else {
+                    ink.quiet
+                },
             ))
             .child(
                 div()
@@ -414,7 +543,10 @@ impl Shell {
             );
         let row = table_row(
             filename,
-            meta(kind_label.clone()).debug_selector(|| format!("asset-kind-{index}")),
+            div()
+                .text_size(px(size::META))
+                .child(kind_label.clone())
+                .debug_selector(|| format!("asset-kind-{index}")),
             meta(bytes(entry.bytes)),
             show_time.then(|| meta(modified(entry.modified, "%m-%d %H:%M"))),
         )
@@ -423,11 +555,11 @@ impl Shell {
         .role(Role::ListBoxOption)
         .aria_selected(selected)
         .aria_label(format!("{}, {}", path.display(), kind_label))
-        .h(px(if self.prefs.compact { 24. } else { 28. }))
+        .h(px(row_height(self.prefs.compact)))
         .text_color(ink.quiet)
         .cursor_pointer()
-        .when(selected, |row| row.bg(ink.selected))
-        .when(!selected, |row| row.hover(move |row| row.bg(ink.raised)))
+        .when(selected, |row| row.bg(fill))
+        .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |shell, _, window, cx| {
@@ -457,6 +589,7 @@ impl Shell {
         ink: Ink,
         wide: bool,
         show_tree_button: bool,
+        wide_tree: bool,
         show_time: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -467,16 +600,25 @@ impl Shell {
             .flex_1()
             .flex()
             .items_center()
-            .gap(px(3.))
+            .gap(px(2.))
+            .text_size(px(size::TEXT))
             .overflow_hidden();
         for crumb in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
             let root = crumb.as_os_str().is_empty();
             let label = if root { project.clone() } else { name(crumb) };
             if !root {
-                crumbs = crumbs.child(icon(IconName::ChevronRight, 12., ink.quiet));
+                crumbs = crumbs.child(icon(IconName::ChevronRight, 12., ink.quiet).flex_none());
             }
             crumbs = if crumb == path {
-                crumbs.child(div().min_w_0().truncate().text_color(ink.text).child(label))
+                crumbs.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .px(px(4.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink.text)
+                        .child(label),
+                )
             } else {
                 let target = crumb.to_owned();
                 crumbs.child(
@@ -488,15 +630,16 @@ impl Shell {
                     )
                     .compact()
                     .ghost()
+                    .small()
                     .min_w_0()
-                    .px(px(3.)),
+                    .px(px(4.))
+                    .text_color(ink.quiet),
                 )
             };
         }
-        let title = if path.as_os_str().is_empty() {
-            project.clone()
-        } else {
-            name(path)
+        let count = match self.browser.folders.get(path) {
+            Some(Directory::Ready(entries)) => Some(self.asset_count(entries.len())),
+            _ => None,
         };
         let body = panel(ink)
             .bg(ink.canvas)
@@ -504,13 +647,19 @@ impl Shell {
                 bar(ink)
                     .when(show_tree_button, |bar| {
                         bar.child(
-                            action("reveal-tree", "Folders", cx, |shell, window, cx| {
-                                shell.compact_pane = CompactPane::Tree;
-                                window.focus(&shell.inspector_focus, cx);
+                            action("reveal-tree", "Folders", cx, move |shell, window, cx| {
+                                if shell.hide_tree && wide_tree {
+                                    shell.hide_tree = false;
+                                    window.focus(&shell.list_focus, cx);
+                                } else {
+                                    shell.compact_pane = CompactPane::Tree;
+                                    window.focus(&shell.inspector_focus, cx);
+                                }
                                 cx.notify();
                             })
                             .ghost()
                             .compact()
+                            .small()
                             .icon(IconName::PanelLeftOpen),
                         )
                     })
@@ -525,6 +674,14 @@ impl Shell {
                         )
                     }))
                     .child(crumbs)
+                    .children(count.map(|count| {
+                        div()
+                            .id("asset-count")
+                            .flex_none()
+                            .px(px(4.))
+                            .text_color(ink.quiet)
+                            .child(count)
+                    }))
                     .child(utility(
                         "filter-assets",
                         IconName::Search,
@@ -557,47 +714,18 @@ impl Shell {
                         ))
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(10.))
-                    .flex_none()
-                    .px(px(17.))
-                    .pt(px(18.))
-                    .pb(px(14.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(23.))
-                            .line_height(px(28.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .when_some(
-                        self.browser.folders.get(path),
-                        |row, directory| match directory {
-                            Directory::Ready(entries) => row.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.))
-                                    .text_color(ink.quiet)
-                                    .child(self.asset_count(entries.len())),
-                            ),
-                            _ => row,
-                        },
-                    ),
-            )
             .when_some(self.asset_filter.as_ref(), |body, filter| {
                 body.child(
                     div()
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap_1()
-                        .px(px(14.))
-                        .pb_2()
+                        .gap(px(4.))
+                        .h(px(size::TOOLBAR))
+                        .pl(px(size::PANE_X))
+                        .pr(px(4.))
+                        .border_b_1()
+                        .border_color(ink.line)
                         .on_action(cx.listener(|shell, _: &Escape, window, cx| {
                             shell.close_asset_filter(window, cx)
                         }))
@@ -619,42 +747,37 @@ impl Shell {
                 )
             });
         let header = table_row(
-            sort_header(self, "Name", "sort-name", SortColumn::Name, cx)
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden(),
-            sort_header(self, "Type", "sort-type", SortColumn::Type, cx)
-                .w(px(51.))
-                .flex_none()
+            sort_header(self, "Name", "sort-name", SortColumn::Name, ink, cx).overflow_hidden(),
+            sort_header(self, "Type", "sort-type", SortColumn::Type, ink, cx)
                 .debug_selector(|| "header-kind".into()),
-            sort_header(self, "Size", "sort-size", SortColumn::Size, cx)
-                .w(px(76.))
-                .flex_none()
-                .justify_end(),
+            sort_header(self, "Size", "sort-size", SortColumn::Size, ink, cx),
             show_time.then(|| {
-                sort_header(self, "Modified", "sort-modified", SortColumn::Modified, cx)
-                    .w(px(106.))
-                    .flex_none()
-                    .justify_end()
+                sort_header(
+                    self,
+                    "Modified",
+                    "sort-modified",
+                    SortColumn::Modified,
+                    ink,
+                    cx,
+                )
             }),
         )
-        .h(px(34.))
-        .py(px(8.))
+        .h(px(28.))
         .flex_none()
-        .border_y_1()
+        .border_b_1()
         .border_color(ink.line)
-        .bg(ink.panel)
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(px(size::META))
+        .line_height(px(size::META_LINE))
         .text_color(ink.quiet);
         let contents = match self.browser.folders.get(path) {
             Some(Directory::Ready(_)) if self.browser.visible_len() > 0 => {
                 let list = uniform_list(
                     "assets",
                     self.browser.visible_len(),
-                    cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                    cx.processor(move |shell, range: std::ops::Range<usize>, window, cx| {
+                        let focused = shell.list_focus.contains_focused(window, cx);
                         range
-                            .map(|index| shell.asset_row(index, show_time, ink, cx))
+                            .map(|index| shell.asset_row(index, show_time, focused, ink, cx))
                             .collect()
                     }),
                 )
@@ -669,32 +792,51 @@ impl Shell {
                     .child(header)
                     .child(list)
             }
-            Some(Directory::Ready(entries)) => {
-                div()
-                    .child(header)
-                    .child(
-                        div()
-                            .p_4()
-                            .text_color(ink.quiet)
-                            .child(if entries.is_empty() {
-                                "This folder is empty."
-                            } else {
-                                "No filenames match this filter."
-                            }),
-                    )
-            }
-            Some(Directory::Failed(error)) => div()
-                .p_4()
+            Some(Directory::Ready(entries)) => div().child(header).child(
+                notice(ink)
+                    .text_color(ink.quiet)
+                    .child(if entries.is_empty() {
+                        "This folder is empty. Add files in File Explorer, then refresh."
+                    } else {
+                        "No filenames in this folder match the filter."
+                    })
+                    .child(div().child(if entries.is_empty() {
+                        command(
+                            "empty-refresh",
+                            IconName::RefreshCw,
+                            "Refresh",
+                            cx,
+                            |shell, _, cx| shell.refresh(cx),
+                        )
+                    } else {
+                        command(
+                            "empty-clear-filter",
+                            IconName::Close,
+                            "Clear Filter",
+                            cx,
+                            |shell, window, cx| shell.close_asset_filter(window, cx),
+                        )
+                    })),
+            ),
+            Some(Directory::Failed(error)) => notice(ink)
                 .child(
                     div()
                         .id("folder-error")
                         .role(Role::Alert)
-                        .child(error.clone()),
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                        .child(div().min_w_0().child(error.clone())),
                 )
-                .child(action("retry", "Retry", cx, |shell, _, cx| {
-                    shell.refresh(cx)
-                })),
-            _ => div().p_4().child("Loading folder…"),
+                .child(div().child(command(
+                    "retry",
+                    IconName::RefreshCw,
+                    "Retry",
+                    cx,
+                    |shell, _, cx| shell.refresh(cx),
+                ))),
+            _ => notice(ink).text_color(ink.quiet).child("Loading folder…"),
         };
         let owner = cx.entity();
         body.child(
@@ -707,7 +849,7 @@ impl Shell {
                 .tab_stop(true)
                 .flex_1()
                 .min_h_0()
-                .border_2()
+                .border_1()
                 .border_color(ink.canvas)
                 .focus_visible(move |style| style.border_color(ink.focus))
                 .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
@@ -761,53 +903,33 @@ impl Shell {
 
     fn checksum_field(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let state = &self.browser.checksum;
-        let mut header = div().flex().items_center().justify_between().gap_1().child(
-            div()
-                .text_size(px(12.))
+        let mut commands = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .when(!matches!(state, Checksum::Idle), |row| row.mx(px(-6.)));
+        let status = match state {
+            Checksum::Idle => div()
                 .text_color(ink.quiet)
-                .child("SHA-256"),
-        );
-        if matches!(state, Checksum::Calculating(_)) {
-            header = header.child(
-                action("cancel-sha256", "Cancel", cx, |shell, _, cx| {
-                    shell.browser.checksum = Checksum::Idle;
-                    cx.notify();
-                })
-                .compact()
-                .ghost()
-                .accessibility_label("Cancel SHA-256 calculation"),
-            );
-        } else {
-            let label = match state {
-                Checksum::Ready(_) => "Recalculate",
-                Checksum::Failed(_) => "Retry",
-                _ => "Calculate",
-            };
-            header = header.child(
-                action("calculate-sha256", label, cx, |shell, _, cx| {
-                    shell.calculate_sha256(cx)
-                })
-                .compact()
-                .ghost()
-                .accessibility_label(format!("{label} SHA-256")),
-            );
-        }
-        let field = div().flex().flex_col().gap_1().child(header);
-        match state {
-            Checksum::Idle => field,
-            Checksum::Calculating(_) => field.child(
-                div()
-                    .id("sha256-status")
-                    .role(Role::Status)
-                    .child("Calculating…"),
-            ),
-            Checksum::Failed(reason) => field.child(
-                div()
-                    .id("sha256-error")
-                    .test_support()
-                    .role(Role::Alert)
-                    .child(reason.clone()),
-            ),
+                .child("Not calculated. Hashing reads every byte on disk.")
+                .into_any_element(),
+            Checksum::Calculating(_) => div()
+                .id("sha256-status")
+                .role(Role::Status)
+                .text_color(ink.quiet)
+                .child("Calculating…")
+                .into_any_element(),
+            Checksum::Failed(reason) => div()
+                .id("sha256-error")
+                .test_support()
+                .role(Role::Alert)
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .child(icon(IconName::CircleAlert, size::ICON_SMALL, ink.error).mt(px(3.)))
+                .child(div().min_w_0().child(reason.clone()))
+                .into_any_element(),
             Checksum::Ready(digest) => {
                 // Space the hex digits for visual comparison and wrapping in a narrow inspector.
                 let grouped = (0..digest.len())
@@ -815,29 +937,63 @@ impl Shell {
                     .map(|start| &digest[start..start + 8])
                     .collect::<Vec<_>>()
                     .join(" ");
-                field
-                    .child(
-                        meta(grouped.clone())
-                            .id("sha256-digest")
-                            .test_support()
-                            .role(Role::Status)
-                            .aria_label(grouped)
-                            .whitespace_normal(),
-                    )
-                    .child(
-                        div().child(
-                            action("copy-sha256", "Copy SHA-256", cx, |shell, _, cx| {
-                                if let Checksum::Ready(value) = &shell.browser.checksum {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-                                }
-                            })
-                            .compact()
-                            .ghost()
-                            .icon(IconName::Copy),
-                        ),
-                    )
+                meta(grouped.clone())
+                    .id("sha256-digest")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(grouped)
+                    .whitespace_normal()
+                    .into_any_element()
             }
+        };
+        if let Checksum::Ready(_) = state {
+            commands = commands.child(command(
+                "copy-sha256",
+                IconName::Copy,
+                "Copy SHA-256",
+                cx,
+                |shell, _, cx| {
+                    if let Checksum::Ready(value) = &shell.browser.checksum {
+                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                    }
+                },
+            ));
         }
+        commands = if matches!(state, Checksum::Calculating(_)) {
+            commands.child(
+                command(
+                    "cancel-sha256",
+                    IconName::Close,
+                    "Cancel",
+                    cx,
+                    |shell, _, cx| {
+                        shell.browser.checksum = Checksum::Idle;
+                        cx.notify();
+                    },
+                )
+                .accessibility_label("Cancel SHA-256 calculation"),
+            )
+        } else {
+            let (label, glyph) = match state {
+                Checksum::Ready(_) => ("Recalculate", IconName::RefreshCw),
+                Checksum::Failed(_) => ("Retry", IconName::RefreshCw),
+                _ => ("Calculate", IconName::Play),
+            };
+            let button = command("calculate-sha256", glyph, label, cx, |shell, _, cx| {
+                shell.calculate_sha256(cx)
+            })
+            .accessibility_label(format!("{label} SHA-256"));
+            // Calculate is the pane's next step until a digest exists.
+            commands.child(if matches!(state, Checksum::Idle) {
+                button.primary()
+            } else {
+                button
+            })
+        };
+        section(ink)
+            .child(section_label("SHA-256", ink))
+            .child(status)
+            .child(commands)
     }
 
     fn inspector(&self, ink: Ink, wide: bool, cx: &Context<Self>) -> Div {
@@ -854,12 +1010,13 @@ impl Shell {
         let relative = relative_path(path);
         let copy = relative.clone();
         let entry_kind = entry.map(|e| e.kind).unwrap_or(EntryKind::Directory);
+        let file = entry_kind == EntryKind::File;
         let kind_label = match entry {
             Some(e) if e.kind == EntryKind::File && e.relative.extension().is_some() => {
                 format!("{} file", kind(e))
             }
             Some(e) => kind(e),
-            None => "Folder".into(),
+            None => "Current folder".into(),
         };
         let field = |label: &'static str, value: String| {
             div()
@@ -867,60 +1024,40 @@ impl Shell {
                 .flex()
                 .items_start()
                 .justify_between()
-                .gap(px(8.))
+                .gap(px(12.))
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(12.))
+                        .text_size(px(size::META))
+                        .line_height(px(size::META_LINE))
                         .text_color(ink.quiet)
                         .child(label),
                 )
                 .child(meta(value).min_w_0().text_right())
         };
-        let section = || {
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .border_t_1()
-                .border_color(ink.line)
-                .pt(px(14.))
-        };
         panel(ink)
             .child(
-                bar(ink)
-                    .child(icon(IconName::Settings2, 15., ink.quiet))
-                    .child(div().flex_1().child("Properties"))
-                    .child(utility(
-                        "copy-relative",
-                        IconName::Copy,
-                        "Copy Relative Path",
-                        cx,
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                bar(ink).child(div().flex_1().child("Properties")).child(
+                    utility(
+                        "hide-inspector",
+                        IconName::PanelRightClose,
+                        if wide {
+                            "Hide Properties"
+                        } else {
+                            "Back to Assets"
                         },
-                    ))
-                    .child(
-                        utility(
-                            "hide-inspector",
-                            IconName::PanelRightClose,
+                        cx,
+                        move |shell, window, cx| {
                             if wide {
-                                "Hide Properties"
-                            } else {
-                                "Back to Assets"
-                            },
-                            cx,
-                            move |shell, window, cx| {
-                                if wide {
-                                    shell.hide_inspector = true;
-                                }
-                                shell.compact_pane = CompactPane::Content;
-                                window.focus(&shell.list_focus, cx);
-                                cx.notify();
-                            },
-                        )
-                        .track_focus(&self.inspector_focus),
-                    ),
+                                shell.hide_inspector = true;
+                            }
+                            shell.compact_pane = CompactPane::Content;
+                            window.focus(&shell.list_focus, cx);
+                            cx.notify();
+                        },
+                    )
+                    .track_focus(&self.inspector_focus),
+                ),
             )
             .child(
                 div()
@@ -930,68 +1067,61 @@ impl Shell {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .px(px(16.))
-                    .py(px(20.))
-                    .gap(px(19.))
+                    .px(px(size::PANE_X))
+                    .pt(px(size::PANE_X))
+                    .pb(px(size::SECTION_GAP))
+                    .gap(px(size::PANE_X))
                     .child(
                         div()
                             .flex()
                             .flex_none()
                             .items_start()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .w(px(34.))
-                                    .h(px(36.))
-                                    .flex_none()
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(ink.line)
-                                    .bg(ink.raised)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(entry_icon(entry_kind), 19., ink.text)),
-                            )
+                            .gap(px(8.))
+                            .child(icon(entry_icon(entry_kind), size::ICON, ink.quiet).mt(px(2.)))
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex_1()
                                     .child(
                                         div()
-                                            .text_size(px(15.))
+                                            .text_size(px(size::TITLE))
+                                            .line_height(px(20.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(title),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(size::META))
+                                            .line_height(px(size::META_LINE))
                                             .text_color(ink.quiet)
                                             .child(kind_label),
                                     ),
                             ),
                     )
                     .child(
-                        section()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(ink.quiet)
-                                    .child("Project-relative path"),
-                            )
+                        section(ink)
+                            .child(section_label("Location", ink))
                             .child(
                                 meta(relative)
                                     .debug_selector(|| "inspector-relative".into())
                                     .w_full()
                                     .min_w_0()
                                     .whitespace_normal(),
-                            ),
+                            )
+                            .child(div().flex().mx(px(-6.)).child(command(
+                                "copy-relative",
+                                IconName::Copy,
+                                "Copy Relative Path",
+                                cx,
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                                },
+                            ))),
                     )
                     .when_some(entry, |body, entry| {
                         body.child(
-                            section()
-                                .gap(px(10.))
+                            section(ink)
+                                .child(section_label("Details", ink))
                                 .when(entry.kind == EntryKind::File, |rows| {
                                     rows.when_some(entry.relative.extension(), |rows, ext| {
                                         rows.child(field(
@@ -1013,24 +1143,34 @@ impl Shell {
                                     modified(entry.modified, "%Y-%m-%d %H:%M UTC"),
                                 ))
                                 .children(entry.metadata_error.as_ref().map(|err| {
-                                    div().child(format!("Couldn’t read properties: {err}"))
-                                }))
-                                .when(entry.kind == EntryKind::File, |rows| {
-                                    rows.child(self.checksum_field(ink, cx))
-                                }),
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(6.))
+                                        .child(
+                                            icon(
+                                                IconName::TriangleAlert,
+                                                size::ICON_SMALL,
+                                                ink.warning,
+                                            )
+                                            .mt(px(3.)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .child(format!("Couldn’t read properties: {err}")),
+                                        )
+                                })),
                         )
-                        .when(entry.kind == EntryKind::File, |body| {
-                            body.child(
-                                div().child(
-                                    action("open-text", "Open as Text", cx, |shell, window, cx| {
-                                        shell.open_selected_text(window, cx)
-                                    })
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::FileText)
-                                    .text_color(ink.focus),
-                                ),
-                            )
+                        .when(file, |body| {
+                            body.child(self.checksum_field(ink, cx))
+                                .child(section(ink).child(div().flex().mx(px(-6.)).child(command(
+                                    "open-text",
+                                    IconName::FileText,
+                                    "Open as Text",
+                                    cx,
+                                    |shell, window, cx| shell.open_selected_text(window, cx),
+                                ))))
                         })
                     }),
             )
@@ -1041,8 +1181,7 @@ impl Shell {
         panel(ink)
             .child(
                 bar(ink)
-                    .child(icon(IconName::PanelLeft, 15., ink.quiet))
-                    .child(div().flex_1().child("Project Folders"))
+                    .child(div().flex_1().child("Folders"))
                     .when(narrow, |head| {
                         head.child(
                             action("hide-tree", "Back to Assets", cx, |shell, window, cx| {
@@ -1052,45 +1191,45 @@ impl Shell {
                             })
                             .ghost()
                             .compact()
+                            .small()
                             .track_focus(&self.inspector_focus),
                         )
                     })
-                    .child(utility(
-                        "close-project",
-                        IconName::Close,
-                        "Close Project",
-                        cx,
-                        |shell, _, cx| shell.close(cx),
-                    )),
+                    .when(!narrow, |head| {
+                        head.child(utility(
+                            "hide-folders",
+                            IconName::PanelLeftClose,
+                            "Hide Folders",
+                            cx,
+                            |shell, window, cx| {
+                                shell.hide_tree = true;
+                                window.focus(&shell.list_focus, cx);
+                                cx.notify();
+                            },
+                        ))
+                    }),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                div().flex().flex_col().flex_1().min_h_0().py(px(4.)).child(
+                    uniform_list(
+                        "folder-tree",
+                        rows.len(),
+                        cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|index| shell.directory_row(&rows[index], ink, cx))
+                                .collect()
+                        }),
+                    )
                     .flex_1()
-                    .min_h_0()
-                    .px(px(6.))
-                    .py(px(10.))
-                    .child(
-                        uniform_list(
-                            "folder-tree",
-                            rows.len(),
-                            cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
-                                range
-                                    .map(|index| shell.directory_row(&rows[index], ink, cx))
-                                    .collect()
-                            }),
-                        )
-                        .flex_1()
-                        .w_full()
-                        .min_h_0(),
-                    ),
+                    .w_full()
+                    .min_h_0(),
+                ),
             )
     }
 
     pub fn workspace(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let width = f32::from(window.viewport_size().width);
-        let ink = Ink::new(self.prefs.dark, cx);
+        let ink = Ink::new(self.prefs.dark);
         let Some(game) = self.selected_game else {
             return self.home(width, ink, cx).into_any_element();
         };
@@ -1098,31 +1237,36 @@ impl Shell {
             return div()
                 .flex()
                 .flex_col()
-                .px(px(36.))
-                .pt(px((width * 0.07).clamp(30., 80.)))
-                .pb(px(36.))
+                .max_w(px(640.))
+                .px(px(32.))
+                .pt(px(40.))
+                .pb(px(32.))
                 .child(
                     div()
-                        .text_size(px(32.))
-                        .line_height(px(40.))
+                        .text_size(px(22.))
+                        .line_height(px(28.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(game.label()),
                 )
-                .child(
+                .children(game.note().map(|note| {
                     div()
-                        .mt_2()
+                        .text_size(px(size::META))
+                        .line_height(px(size::META_LINE))
                         .text_color(ink.quiet)
-                        .child("Create a project for this game or open an existing project."),
-                )
-                .child(div().mt_6().child(self.project_actions(cx)))
+                        .child(note)
+                }))
+                .child(div().mt(px(12.)).text_color(ink.quiet).child(
+                    "Create a project folder for this game, or open an existing project file.",
+                ))
+                .child(div().mt(px(16.)).child(self.project_actions(cx)))
                 .into_any_element();
         }
         let wide = width >= INSPECTOR_BREAK;
         if !wide && self.compact_pane == CompactPane::Inspector {
             return self.inspector(ink, false, cx).into_any_element();
         }
-        let tree = width >= TREE_BREAK;
-        if !tree && self.compact_pane == CompactPane::Tree {
+        let tree = width >= TREE_BREAK && !self.hide_tree;
+        if width < TREE_BREAK && self.compact_pane == CompactPane::Tree {
             return self.tree_panel(ink, true, cx).into_any_element();
         }
         let inspect = wide && !self.hide_inspector && !self.show_editor;
@@ -1157,30 +1301,33 @@ impl Shell {
         {
             center = center.child(
                 bar(ink)
-                    .child(if self.show_editor {
+                    .bg(ink.panel)
+                    .child(div().flex_1().child(if self.show_editor {
                         "Text Editor"
                     } else {
                         "Assets"
-                    })
-                    .child(
-                        action(
-                            "switch-surface",
-                            if self.show_editor {
-                                "Back to Assets"
-                            } else {
-                                "Back to Editor"
-                            },
-                            cx,
-                            |shell, window, cx| shell.toggle_editor(window, cx),
-                        )
-                        .compact(),
-                    ),
+                    }))
+                    .child(command(
+                        "switch-surface",
+                        if self.show_editor {
+                            IconName::ArrowLeft
+                        } else {
+                            IconName::FileText
+                        },
+                        if self.show_editor {
+                            "Back to Assets"
+                        } else {
+                            "Back to Editor"
+                        },
+                        cx,
+                        |shell, window, cx| shell.toggle_editor(window, cx),
+                    )),
             );
         }
         let content = match (&self.editor, self.show_editor) {
             (Some(editor), true) => editor.clone().into_any_element(),
             _ => self
-                .assets(ink, wide, !tree, show_time, cx)
+                .assets(ink, wide, !tree, width >= TREE_BREAK, show_time, cx)
                 .into_any_element(),
         };
         group = group.child(

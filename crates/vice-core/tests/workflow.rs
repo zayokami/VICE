@@ -107,12 +107,12 @@ fn every_game_keeps_its_vicepf_byte_and_round_trips() {
         Game::ALL.map(|game| (game as u8, game.label())),
         [
             (2, "Grand Theft Auto IV"),
-            (3, "Red Dead Redemption"),
-            (4, "Max Payne 3"),
             (5, "Grand Theft Auto V Legacy"),
             (6, "Grand Theft Auto V Enhanced"),
-            (7, "Red Dead Redemption 2"),
             (1, "Grand Theft Auto VI"),
+            (3, "Red Dead Redemption"),
+            (7, "Red Dead Redemption 2"),
+            (4, "Max Payne 3"),
             (0, "Other Game"),
         ]
     );
@@ -381,7 +381,7 @@ fn listing_distinguishes_an_empty_directory_from_a_missing_one() {
 }
 
 #[test]
-fn legacy_preferences_default_only_the_missing_inspector_width() {
+fn legacy_preferences_default_only_the_missing_fields() {
     let home = tempdir().unwrap();
     let store = SettingsStore(home.path().to_owned());
     fs::write(
@@ -402,10 +402,14 @@ fn legacy_preferences_default_only_the_missing_inspector_width() {
         prefs.default_directory.as_deref(),
         Some(Path::new("projects"))
     );
+    assert!(prefs.collapsed_sections.is_empty());
 
     prefs.inspector_width = 350.;
+    prefs.collapsed_sections = vec!["Grand Theft Auto".into()];
     store.save_preferences(&prefs).unwrap();
-    assert_eq!(store.preferences().unwrap().inspector_width, 350.);
+    let reloaded = store.preferences().unwrap();
+    assert_eq!(reloaded.inspector_width, 350.);
+    assert_eq!(reloaded.collapsed_sections, ["Grand Theft Auto"]);
 }
 
 #[test]
@@ -419,6 +423,7 @@ fn preferences_and_history_survive_a_fresh_session() {
         explorer_width: 310.,
         inspector_width: 350.,
         default_directory: Some(home.path().join("projects")),
+        collapsed_sections: vec!["Red Dead Redemption".into()],
     };
     store.save_preferences(&Preferences::default()).unwrap();
     store.save_preferences(&settings).unwrap();
@@ -431,6 +436,7 @@ fn preferences_and_history_survive_a_fresh_session() {
     assert_eq!(prefs.explorer_width, settings.explorer_width);
     assert_eq!(prefs.inspector_width, settings.inspector_width);
     assert_eq!(prefs.default_directory, settings.default_directory);
+    assert_eq!(prefs.collapsed_sections, settings.collapsed_sections);
     assert_eq!(
         (prefs.dark, prefs.compact),
         (settings.dark, settings.compact)

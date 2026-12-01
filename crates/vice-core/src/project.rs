@@ -33,12 +33,12 @@ impl Game {
     /// Every game in display order.
     pub const ALL: [Self; 8] = [
         Self::GtaIv,
-        Self::Rdr,
-        Self::MaxPayne3,
         Self::GtaVLegacy,
         Self::GtaVEnhanced,
-        Self::Rdr2,
         Self::GtaVi,
+        Self::Rdr,
+        Self::Rdr2,
+        Self::MaxPayne3,
         Self::Generic,
     ];
 
@@ -55,12 +55,40 @@ impl Game {
         }
     }
 
+    /// The game series a Home group lists this game under, if any.
+    pub fn series(self) -> Option<&'static str> {
+        match self {
+            Self::GtaIv | Self::GtaVLegacy | Self::GtaVEnhanced | Self::GtaVi => {
+                Some("Grand Theft Auto")
+            }
+            Self::Rdr | Self::Rdr2 => Some("Red Dead Redemption"),
+            Self::MaxPayne3 => Some("Max Payne"),
+            Self::Generic => None,
+        }
+    }
+
+    /// The label inside its series group. Numbered sequels drop the series name;
+    /// Red Dead Redemption keeps its full title because the first game has no number.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::GtaIv => "IV",
+            Self::GtaVLegacy => "V Legacy",
+            Self::GtaVEnhanced => "V Enhanced",
+            Self::GtaVi => "VI",
+            Self::Rdr => "Red Dead Redemption",
+            Self::Rdr2 => "Red Dead Redemption 2",
+            Self::MaxPayne3 => "3",
+            Self::Generic => "Other Game",
+        }
+    }
+
     /// Clarifies which release or content a label covers.
     pub fn note(self) -> Option<&'static str> {
         match self {
             Self::GtaIv => Some("The Complete Edition"),
             Self::Rdr => Some("Includes Undead Nightmare"),
             Self::GtaVi => Some("Future release"),
+            Self::Generic => Some("Any project folder"),
             _ => None,
         }
     }

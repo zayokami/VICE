@@ -28,10 +28,10 @@ cargo run --locked -p vice-app
 
 ## Browse your first project
 
-1. On Home, select a game from the list or **Other Game** to enter its workspace. Every choice works with local files and requires no game installation.
+1. On Home, select a game from the list or **Other Game** to enter its workspace. Click a series title to collapse or expand it; VICE remembers collapsed series. Every choice works with local files and requires no game installation.
 2. Press **Ctrl+Shift+N**, choose a parent directory, and enter a new folder name. VICE creates the folder and a binary `project.VICEPF` file containing the project ID, name, and game.
 3. Add your mod files using Windows File Explorer, then refresh the VICE workspace. Select a folder in the tree to list its contents. Double-click a directory in the list (or press **Enter**) to browse it; **Backspace** returns to its parent.
-4. Drag the Explorer divider to fit long filenames. Open Settings with the gear in the upper-right corner. Under Theme, choose Dark or Light. VICE applies the choice immediately and remembers it the next time you launch. Settings also controls row spacing and the default location for new projects.
+4. Drag the pane dividers to fit long filenames, or hide the Folders and Properties panes from their headers and bring them back from the asset toolbar. Open Settings with the gear in the upper-right corner. Under Theme, choose Dark or Light. VICE applies the choice immediately and remembers it the next time you launch. Settings also offers Standard or Compact row spacing and the default location for new projects. Use **Close** next to the project name in the title bar to close the project.
 5. Reopen a recent project from Home, or press **Ctrl+O** and choose its `.VICEPF` file. VICE loads the game recorded in the file. Legacy `vice.project.json` files open in the **Other Game** workspace and keep their original format.
 
 The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`.
@@ -46,7 +46,7 @@ Use **Up** and **Down** in the file list to compare entries without leaving the 
 
 Right-click a file to open it as text or copy its project-relative path. The same menu on a folder, in the list or the tree, offers **Open Folder**. Right-click the empty area of the list to refresh it.
 
-To verify a file's contents, select it and choose **Calculate** beside **SHA-256** in Properties. Use **Copy SHA-256** to copy all 64 lowercase hex digits for comparison with a reference checksum or another file. The checksum covers the bytes on disk, including binary assets. Selecting another file or refreshing the folder clears the result and cancels a pending read. Use **Recalculate** after an external change.
+To verify a file's contents, select it and choose **Calculate** in the **SHA-256** section of Properties. Use **Copy SHA-256** to copy all 64 lowercase hex digits for comparison with a reference checksum or another file. The checksum covers the bytes on disk, including binary assets. Selecting another file or refreshing the folder clears the result and cancels a pending read. Use **Recalculate** after an external change.
 
 See [DESIGN.md](DESIGN.md) for the workspace specification and [PRODUCT.md](PRODUCT.md) for the product scope.
 
