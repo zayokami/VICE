@@ -101,9 +101,33 @@ fn mapped_vicepf_denies_writers_only_while_the_view_is_in_use() {
 }
 
 #[test]
-fn default_projects_use_generic_and_both_games_have_display_labels() {
-    assert_eq!(Game::Generic.label(), "Other Game");
-    assert_eq!(Game::GtaVi.label(), "Grand Theft Auto VI");
+fn every_game_keeps_its_vicepf_byte_and_round_trips() {
+    // Saved projects depend on these bytes. Add new games with new values only.
+    assert_eq!(
+        Game::ALL.map(|game| (game as u8, game.label())),
+        [
+            (2, "Grand Theft Auto IV"),
+            (3, "Red Dead Redemption"),
+            (4, "Max Payne 3"),
+            (5, "Grand Theft Auto V Legacy"),
+            (6, "Grand Theft Auto V Enhanced"),
+            (7, "Red Dead Redemption 2"),
+            (1, "Grand Theft Auto VI"),
+            (0, "Other Game"),
+        ]
+    );
+    let home = tempdir().unwrap();
+    for game in Game::ALL {
+        let project =
+            Project::create_for_game(&home.path().join(format!("game-{}", game as u8)), game)
+                .unwrap();
+        assert_eq!(fs::read(&project.manifest_path).unwrap()[7], game as u8);
+        assert_eq!(Project::open(&project.manifest_path).unwrap().game, game);
+    }
+}
+
+#[test]
+fn default_projects_use_generic() {
     let home = tempdir().unwrap();
     let project = Project::create(&home.path().join("default")).unwrap();
     assert_eq!(project.game, Game::Generic);
@@ -186,6 +210,7 @@ fn rejects_corrupt_or_unsupported_binary_records_without_rewriting() {
     for (byte, value, reason) in [
         (0, b'?', "Invalid VICEPF signature"),
         (6, 2, "Unsupported VICEPF version 2"),
+        (7, 8, "Unknown VICEPF game identifier"),
         (7, 255, "Unknown VICEPF game identifier"),
         (25, 1, "Incorrect VICEPF project name length"),
         (26, 0xff, "not valid UTF-8"),

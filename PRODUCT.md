@@ -4,7 +4,7 @@
 
 ## Platform and purpose
 
-VICE is a local workbench for mods and assets on Windows PCs, with open source as a project goal. The Rust core handles projects and files. The desktop app uses GPUI and GPUI-Kit. GTA VI on PC is a major target for future support, but VICE can launch without it. OpenIV is a familiar reference point for users. VICE makes no claim to support OpenIV’s formats or match its features.
+VICE is a local workbench for mods and assets on Windows PCs, with open source as a project goal. The Rust core handles projects and files. The desktop app uses GPUI and GPUI-Kit. Users can choose GTA IV: The Complete Edition, Red Dead Redemption (including Undead Nightmare), Max Payne 3, GTA V Legacy, GTA V Enhanced, Red Dead Redemption 2, or GTA VI as a future release. VICE launches without any of them. OpenIV is a familiar reference point for users. VICE makes no claim to support OpenIV’s formats or match its features.
 
 ## Users and primary task
 

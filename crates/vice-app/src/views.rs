@@ -388,35 +388,68 @@ impl Shell {
     pub(crate) fn home(&self, width: f32, ink: Ink, cx: &Context<Self>) -> Div {
         let left_inset = 36.;
         let right_inset = 24.;
-        let choices = div().flex().flex_wrap().gap_2().children(
-            [
-                ("game-gta-vi", Game::GtaVi),
-                ("game-generic", Game::Generic),
-            ]
-            .into_iter()
-            .map(|(id, game)| {
+        let choices = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(Game::ALL.map(|game| {
+                let id = match game {
+                    Game::GtaIv => "game-gta-iv",
+                    Game::Rdr => "game-rdr",
+                    Game::MaxPayne3 => "game-max-payne-3",
+                    Game::GtaVLegacy => "game-gta-v-legacy",
+                    Game::GtaVEnhanced => "game-gta-v-enhanced",
+                    Game::Rdr2 => "game-rdr-2",
+                    Game::GtaVi => "game-gta-vi",
+                    Game::Generic => "game-generic",
+                };
+                let label = match game.note() {
+                    Some(note) => format!("{}, {note}", game.label()),
+                    None => game.label().to_owned(),
+                };
                 Button::new(id)
-                    .accessibility_label(game.label())
+                    .accessibility_label(label)
                     .tab_stop(true)
                     .toggled(self.selected_game == Some(game))
-                    .w(px(206.))
-                    .h(px(42.))
+                    .w(px(286.))
+                    .h(px(52.))
                     .px_3()
                     .child(
                         div()
                             .flex()
                             .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(game.label()))
-                            .child(icon(NEXT, 15.).text_color(ink.quiet)),
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .text_left()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(game.label()),
+                                    )
+                                    .children(game.note().map(|note| {
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .line_height(px(18.))
+                                            .text_color(ink.quiet)
+                                            .child(note)
+                                    })),
+                            )
+                            .child(icon(NEXT, 15.).text_color(ink.quiet).flex_none()),
                     )
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.select_game(game, cx);
                         shell.focus_workspace(window, cx);
                     }))
-            }),
-        );
+            }));
         div()
             .w_full()
             .max_w(px(880. + left_inset + right_inset))

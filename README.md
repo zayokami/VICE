@@ -2,7 +2,21 @@
 
 VICE is a native Windows workbench for PC game mod authors, built with Rust, GPUI, and GPUI-Kit. Browse a mod project, find the file you need, and copy its project-relative path into a script or configuration file.
 
-VICE works with ordinary folders. You can start a project without installing a game, move it to another drive, and reopen it from its manifest. GTA VI on PC is a future integration target for this game-independent workspace.
+VICE works with ordinary folders. You can start a project without installing a game, move it to another drive, and reopen it from its manifest.
+
+## Supported games
+
+Choose one of these games on Home, or choose **Other Game** for any other project folder:
+
+- Grand Theft Auto IV: The Complete Edition
+- Red Dead Redemption (PC), including Undead Nightmare
+- Max Payne 3
+- Grand Theft Auto V Legacy (PC)
+- Grand Theft Auto V Enhanced (PC)
+- Red Dead Redemption 2 (PC)
+- Grand Theft Auto VI (future release)
+
+The chosen game is saved in the project manifest. The workspace currently works the same for every game: it browses, inspects, and hashes files and edits text, without reading game-specific archive or resource formats.
 
 ## Run from source
 
@@ -14,7 +28,7 @@ cargo run --locked -p vice-app
 
 ## Browse your first project
 
-1. On Home, select **Grand Theft Auto VI** or **Other Game** to enter its workspace. Both choices work with local files and require no game installation.
+1. On Home, select a game from the list or **Other Game** to enter its workspace. Every choice works with local files and requires no game installation.
 2. Press **Ctrl+Shift+N**, choose a parent directory, and enter a new folder name. VICE creates the folder and a binary `project.VICEPF` file containing the project ID, name, and game.
 3. Add your mod files using Windows File Explorer, then refresh the VICE workspace. Select a folder in the tree to list its contents. Double-click a directory in the list (or press **Enter**) to browse it; **Backspace** returns to its parent.
 4. Drag the Explorer divider to fit long filenames. Open Settings with the gear in the upper-right corner. Under Theme, choose Dark or Light. VICE applies the choice immediately and remembers it the next time you launch. Settings also controls row spacing and the default location for new projects.

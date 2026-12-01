@@ -187,6 +187,43 @@ fn opening_a_manifest_restores_its_game_over_the_picker_selection(cx: &mut TestA
     });
 }
 
+#[gpui_kit::test]
+fn home_lists_every_game_and_a_new_title_restores_its_workspace(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let saved = Project::create_for_game(&temp.path().join("frontier"), Game::Rdr2).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let choices = [
+            ("game-gta-iv", "Grand Theft Auto IV, The Complete Edition"),
+            ("game-rdr", "Red Dead Redemption, Includes Undead Nightmare"),
+            ("game-max-payne-3", "Max Payne 3"),
+            ("game-gta-v-legacy", "Grand Theft Auto V Legacy"),
+            ("game-gta-v-enhanced", "Grand Theft Auto V Enhanced"),
+            ("game-rdr-2", "Red Dead Redemption 2"),
+            ("game-gta-vi", "Grand Theft Auto VI, Future release"),
+            ("game-generic", "Other Game"),
+        ];
+        for (id, label) in choices {
+            let choice = window.find(id);
+            assert!(choice.visible(), "{id}");
+            assert_eq!(choice.label(), Some(label));
+        }
+        window.click("game-max-payne-3", cx);
+        assert_eq!(shell.read(cx).selected_game, Some(Game::MaxPayne3));
+        window.click("open", cx);
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![saved.manifest_path.clone()]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.page == Page::Workspace);
+        assert_eq!(shell.selected_game, Some(Game::Rdr2));
+        assert_eq!(shell.project.as_ref().unwrap().id, saved.id);
+    });
+}
+
 fn error_message(shell: &Shell) -> &str {
     match &shell.feedback {
         Feedback::Error { message, .. } => message,

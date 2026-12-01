@@ -15,18 +15,53 @@ const MAGIC: &[u8; 6] = b"VICEPF";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 26;
 
+/// The discriminant is the VICEPF game byte. Never renumber or reuse a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Game {
+    GtaIv = 2,
+    Rdr = 3,
+    MaxPayne3 = 4,
+    GtaVLegacy = 5,
+    GtaVEnhanced = 6,
+    Rdr2 = 7,
     GtaVi = 1,
     Generic = 0,
 }
 
 impl Game {
+    /// Every game in display order.
+    pub const ALL: [Self; 8] = [
+        Self::GtaIv,
+        Self::Rdr,
+        Self::MaxPayne3,
+        Self::GtaVLegacy,
+        Self::GtaVEnhanced,
+        Self::Rdr2,
+        Self::GtaVi,
+        Self::Generic,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
+            Self::GtaIv => "Grand Theft Auto IV",
+            Self::Rdr => "Red Dead Redemption",
+            Self::MaxPayne3 => "Max Payne 3",
+            Self::GtaVLegacy => "Grand Theft Auto V Legacy",
+            Self::GtaVEnhanced => "Grand Theft Auto V Enhanced",
+            Self::Rdr2 => "Red Dead Redemption 2",
             Self::GtaVi => "Grand Theft Auto VI",
             Self::Generic => "Other Game",
+        }
+    }
+
+    /// Clarifies which release or content a label covers.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::GtaIv => Some("The Complete Edition"),
+            Self::Rdr => Some("Includes Undead Nightmare"),
+            Self::GtaVi => Some("Future release"),
+            _ => None,
         }
     }
 }
@@ -190,11 +225,10 @@ impl<'a> VicepfView<'a> {
                 format!("Unsupported VICEPF version {}.", header[6]),
             ));
         }
-        let game = match header[7] {
-            0 => Game::Generic,
-            1 => Game::GtaVi,
-            _ => return Err(invalid_manifest("Unknown VICEPF game identifier.")),
-        };
+        let game = Game::ALL
+            .into_iter()
+            .find(|game| *game as u8 == header[7])
+            .ok_or_else(|| invalid_manifest("Unknown VICEPF game identifier."))?;
         let id = Uuid::from_bytes_ref(header[8..24].try_into().unwrap());
         if name.len() != usize::from(u16::from_le_bytes([header[24], header[25]])) {
             return Err(invalid_manifest("Incorrect VICEPF project name length."));
