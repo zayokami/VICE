@@ -160,8 +160,19 @@ pub(crate) fn apply_theme(dark: bool, window: &mut Window, cx: &mut App) {
         theme.primary_foreground = theme.button_primary_foreground;
         theme.primary_hover = theme.button_primary_hover;
         theme.primary_active = theme.button_primary_active;
-        theme.accent = ink.hover;
+        // Menus and kit lists read the legacy tokens for their hover fill; a color
+        // close to the popover background makes hover invisible, so set it apart.
+        let menu_hover: Hsla = if dark {
+            rgb(0x39424d).into()
+        } else {
+            rgb(0xd3dae3).into()
+        };
+        theme.accent = menu_hover;
         theme.accent_foreground = ink.text;
+        theme.tokens.accent = menu_hover.into();
+        theme.tokens.accent_foreground = ink.text.into();
+        theme.tokens.list_hover = ink.hover.into();
+        theme.tokens.list_active = ink.selected.into();
         theme.link = ink.focus;
         theme.danger = ink.error;
         theme.warning = ink.warning;

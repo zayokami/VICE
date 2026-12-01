@@ -199,7 +199,7 @@ fn home_lists_every_game_and_a_new_title_restores_its_workspace(cx: &mut TestApp
             ("game-gta-iv", "Grand Theft Auto IV, The Complete Edition"),
             ("game-gta-v-legacy", "Grand Theft Auto V Legacy"),
             ("game-gta-v-enhanced", "Grand Theft Auto V Enhanced"),
-            ("game-gta-vi", "Grand Theft Auto VI, Future release"),
+            ("game-gta-vi", "Grand Theft Auto VI, PC release not out yet"),
             ("game-rdr", "Red Dead Redemption, Includes Undead Nightmare"),
             ("game-rdr-2", "Red Dead Redemption 2"),
             ("game-max-payne-3", "Max Payne 3"),
@@ -223,6 +223,26 @@ fn home_lists_every_game_and_a_new_title_restores_its_workspace(cx: &mut TestApp
         assert_eq!(shell.selected_game, Some(Game::Rdr2));
         assert_eq!(shell.project.as_ref().unwrap().id, saved.id);
     });
+}
+
+#[gpui_kit::test]
+fn home_puts_recent_projects_beside_the_games_on_wide_windows(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, _) = open_assets(cx, temp.path(), 1);
+    cx.simulate_window_resize(handle, size(px(1280.), px(800.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Home", cx);
+        window.render_frame(cx);
+        assert!(window.find("open").visible());
+        // Choosing a game leads to New Project, so Home keeps only the open action.
+        assert!(window.try_find("new").is_none());
+    })
+    .unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    let recent = view.debug_bounds("home-recent").expect("recent column");
+    // The right-hand column starts well past the narrow single-column width.
+    assert!(recent.left() > px(560.), "{:?}", recent.left());
 }
 
 #[gpui_kit::test]
@@ -280,33 +300,73 @@ fn home_titles_and_game_rows_share_one_left_edge(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_shows_the_sponsor_codes(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Settings", cx);
+        window.render_frame(cx);
+        window.click("sponsor-open", cx);
+    })
+    .unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("sponsor-window").is_some());
+    for id in ["sponsor-btc", "sponsor-eth", "sponsor-sol"] {
+        let bounds = view.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+        assert!(
+            bounds.size.width > px(100.) && bounds.size.height > px(100.),
+            "{id}"
+        );
+    }
+    // Escape closes the window and returns to the page.
+    view.update(|window, cx| {
+        let focus = shell.read(cx).sponsor_focus.clone();
+        window.focus(&focus, cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+    });
+    assert!(view.debug_bounds("sponsor-window").is_none());
+}
+
+#[gpui_kit::test]
 fn settings_switch_the_interface_language_and_remember_it(cx: &mut TestAppContext) {
-    use crate::i18n::{self, Language};
-    use gpui_kit::test::TestQueryExt;
+    use crate::i18n::{self as i18n_api, Language};
 
     let temp = tempdir().unwrap();
     let locales = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
     let (handle, shell) = open_shell(cx, temp.path());
     cx.update_window(handle, |_, window, cx| {
-        // English needs no file; other languages read locales/<code>.json.
-        i18n::set_language(Language::English, None).unwrap();
         window.click("Settings", cx);
         window.render_frame(cx);
-        assert!(window.find_by_label("Dark").visible());
-        // Point the shell at the repository's locale files for this test.
-        i18n::set_language(Language::SimplifiedChinese, Some(&locales)).unwrap();
+        // Language and theme are dropdowns showing the current value; the first
+        // launch follows the system language, so compute the expected labels.
+        let current = crate::i18n::language().native_name();
+        assert_eq!(window.find("language").label(), Some(current));
+        assert_eq!(
+            window.find("theme").label(),
+            Some(crate::i18n::t("settings.dark").as_str())
+        );
+        window.click("language", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        i18n_api::set_language(Language::English, Some(&locales)).unwrap();
+        i18n_api::set_language(Language::SimplifiedChinese, Some(&locales)).unwrap();
         shell.update(cx, |shell, cx| {
             shell.prefs.language = Some("zh-CN".into());
             shell.save_prefs(cx);
         });
         window.render_frame(cx);
-        assert!(window.find_by_label("深色").visible());
+        assert_eq!(window.find("language").label(), Some("简体中文"));
+        assert_eq!(window.find("theme").label(), Some("深色"));
         assert_eq!(window.find("Home").label(), Some("主页"));
-        i18n::set_language(Language::Russian, Some(&locales)).unwrap();
+        i18n_api::set_language(Language::Russian, Some(&locales)).unwrap();
         window.render_frame(cx);
         assert_eq!(window.find("Home").label(), Some("Главная"));
-        assert!(window.find_by_label("Тёмная").visible());
-        i18n::set_language(Language::English, None).unwrap();
+        assert_eq!(window.find("theme").label(), Some("Тёмная"));
+        i18n_api::set_language(Language::English, None).unwrap();
     })
     .unwrap();
     let saved = cx.read(|cx| shell.read(cx).store.preferences().unwrap());
@@ -434,6 +494,110 @@ fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn hex_view_opens_the_project_manifest_from_the_properties_button(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    cx.update_window(handle, |_, window, cx| {
+        // Back to the project root, then select the manifest row (folders sort first).
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .browser
+                .selection()
+                .map(|entry| entry.relative.clone()),
+            Some(Path::new("project.VICEPF").to_path_buf())
+        );
+        window.click("open-hex", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let view = shell.read(cx).hex.as_ref().expect("hex view");
+        // "demo" is four bytes, so the manifest is the 26-byte header plus the name.
+        assert_eq!(view.len, Some(30));
+        assert_eq!(view.chunks.byte(0), Some(b'V'));
+        assert_eq!(view.chunks.byte(29), Some(b'o'));
+        window.press("escape", cx);
+        assert!(shell.read(cx).hex.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hex_view_opens_from_properties_and_scrolls_a_huge_sparse_file(cx: &mut TestAppContext) {
+    use crate::hex::Signature;
+    use std::io::Write as _;
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    // A 4 GiB sparse file: larger than 32-bit offsets and than any pixel-scrolled list.
+    let file = temp.path().join("demo/assets/huge.rpf");
+    let mut opened = fs::File::create(&file).unwrap();
+    opened.write_all(b"7FPR").unwrap();
+    opened.set_len(4 * 1024 * 1024 * 1024).unwrap();
+    drop(opened);
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.refresh(cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        // The list sorts by name, so "huge.rpf" is first.
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).browser.selection().unwrap().relative,
+            Path::new("assets").join("huge.rpf")
+        );
+        window.click("open-hex", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let view = shell.read(cx).hex.as_ref().expect("hex view");
+        assert_eq!(view.len, Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(view.signature, Some(Signature::Rpf('7')));
+        assert_eq!(view.chunks.byte(0), Some(b'7'));
+        assert!(view.focus.is_focused(window));
+    })
+    .unwrap();
+    // Jump to the end and back; each viewport loads its chunk without stalling the UI.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("end", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let view = shell.read(cx).hex.as_ref().unwrap();
+        let end = 4 * 1024 * 1024 * 1024 - 1;
+        assert_eq!(view.chunks.byte(end), Some(0));
+        window.press("pageup", cx);
+        window.press("pageup", cx);
+        window.press("home", cx);
+        window.render_frame(cx);
+        assert_eq!(shell.read(cx).hex.as_ref().unwrap().top_row(), 0);
+        window.press("escape", cx);
+        assert!(shell.read(cx).hex.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn hex_view_reads_on_demand_jumps_to_offsets_and_closes_with_escape(cx: &mut TestAppContext) {
     use crate::hex::Signature;
 
@@ -479,7 +643,7 @@ fn hex_view_reads_on_demand_jumps_to_offsets_and_closes_with_escape(cx: &mut Tes
         assert!(view.goto_error.is_none());
         assert!(view.focus.is_focused(window));
         window.press("home", cx);
-        assert_eq!(shell.read(cx).hex.as_ref().unwrap().top_row, 0);
+        assert_eq!(shell.read(cx).hex.as_ref().unwrap().top_row(), 0);
         window.press("escape", cx);
         assert!(shell.read(cx).hex.is_none());
         assert!(shell.read(cx).list_focus.is_focused(window));
@@ -487,11 +651,18 @@ fn hex_view_reads_on_demand_jumps_to_offsets_and_closes_with_escape(cx: &mut Tes
     .unwrap();
 }
 
-fn click_label(window: &mut Window, label: &str, cx: &mut App) {
-    use gpui_kit::test::TestQueryExt;
-    let position = window.find_by_label(label).bounds().center();
-    window.pointer_down(position, MouseButton::Left, cx);
-    window.pointer_up(position, MouseButton::Left, cx);
+/// Opens a dropdown in one frame and picks an option in the next, as a reader would.
+fn choose_dropdown(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str, label: &str) {
+    let id = id.to_owned();
+    let label = label.to_owned();
+    cx.update_window(handle, move |_, window, cx| window.click(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, move |_, window, cx| {
+        click_menu_item(window, &label, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
 }
 
 fn error_message(shell: &Shell) -> &str {
@@ -697,7 +868,10 @@ fn corrupt_settings_are_reported_and_preserved_when_preferences_change(cx: &mut 
         assert!(error_message(shell.read(cx)).contains(&file.display().to_string()));
         window.click("dismiss-error", cx);
         window.click("Settings", cx);
-        click_label(window, "Compact", cx);
+    })
+    .unwrap();
+    choose_dropdown(cx, handle, "density", "Compact");
+    cx.update_window(handle, |_, _, cx| {
         assert!(error_message(shell.read(cx)).contains("session only"));
     })
     .unwrap();
@@ -712,9 +886,9 @@ fn preferences_write_failure_recovers_on_the_next_change(cx: &mut TestAppContext
     fs::write(&folder, b"blocked").unwrap();
 
     let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.click("Settings", cx));
+    choose_dropdown(cx, handle, "density", "Compact");
     view.update(|window, cx| {
-        window.click("Settings", cx);
-        click_label(window, "Compact", cx);
         let state = shell.read(cx);
         assert!(state.prefs.compact);
         let message = error_message(state);
@@ -880,11 +1054,42 @@ fn asset_size_header_sorts_both_directions_and_preserves_selection(cx: &mut Test
 }
 
 fn click_menu_item(window: &mut Window, label: &str, cx: &mut App) {
-    window.render_frame(cx);
-    let mut menu = window.within("popup-menu");
-    let item = menu.find_by_label(label);
-    assert!(item.visible());
-    menu.click(item.path().last().unwrap().clone(), cx);
+    // Lay out a few frames: text with fallback fonts can register a frame later.
+    for _ in 0..8 {
+        window.render_frame(cx);
+        let mut menu = window.within("popup-menu");
+        if let Some(id) = menu
+            .try_find_by_label(label)
+            .map(|item| item.path().last().unwrap().clone())
+        {
+            menu.click(id, cx);
+            return;
+        }
+    }
+    panic!("missing menu item {label}");
+}
+
+#[gpui_kit::test]
+fn right_click_selects_the_row_the_menu_acts_on(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 3);
+    let target = Path::new("assets").join("shot-01.dat");
+    let row = ElementId::Path(target.as_path().into());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).browser.selected.is_none());
+        window.right_click(row.clone(), cx);
+    });
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).browser.selected.as_ref(),
+            Some(&target),
+            "the menu should select its row"
+        );
+        assert_eq!(window.find(row).selected(), Some(true));
+    });
 }
 
 #[gpui_kit::test]
@@ -1289,7 +1494,6 @@ fn open_first_asset_with_enter(cx: &mut TestAppContext, handle: AnyWindowHandle)
 fn changing_theme_updates_controls_and_preserves_the_selected_file(cx: &mut TestAppContext) {
     use crate::style::Ink;
     use gpui_kit::component::ActiveTheme;
-    use gpui_kit::test::TestQueryExt;
 
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);
@@ -1297,20 +1501,22 @@ fn changing_theme_updates_controls_and_preserves_the_selected_file(cx: &mut Test
         window.press("down", cx);
         let selected = shell.read(cx).browser.selected.clone().unwrap();
         window.click("Settings", cx);
-        for (label, dark) in [("Light", false), ("Light", false), ("Dark", true)] {
-            let position = window.find_by_label(label).bounds().center();
-            window.pointer_down(position, MouseButton::Left, cx);
-            window.pointer_up(position, MouseButton::Left, cx);
-            let ink = Ink::new(dark);
-            assert_eq!(cx.theme().mode.is_dark(), dark);
-            assert_eq!(cx.theme().button_primary, ink.focus);
-            assert_eq!(shell.read(cx).store.preferences().unwrap().dark, dark);
-        }
         window.click("Workspace", cx);
         assert_eq!(shell.read(cx).browser.selected.as_ref(), Some(&selected));
         assert!(shell.read(cx).list_focus.is_focused(window));
     })
     .unwrap();
+    for (label, dark) in [("Light", false), ("Dark", true)] {
+        cx.update_window(handle, |_, window, cx| window.click("Settings", cx))
+            .unwrap();
+        choose_dropdown(cx, handle, "theme", label);
+        let ink = Ink::new(dark);
+        cx.update(|cx| {
+            assert_eq!(cx.theme().mode.is_dark(), dark);
+            assert_eq!(cx.theme().button_primary, ink.focus);
+            assert_eq!(shell.read(cx).store.preferences().unwrap().dark, dark);
+        });
+    }
 }
 
 #[cfg(windows)]

@@ -3,8 +3,8 @@
 //! so files of any size open instantly. Row positions use `u64`, not pixels, so
 //! scrolling stays exact even in multi-gigabyte archives.
 
-use gpui_kit::{Bounds, Entity, FocusHandle, Pixels, Subscription, component::input::InputState};
-use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use gpui_kit::{Entity, FocusHandle, Subscription, component::input::InputState};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 pub const ROW_BYTES: u64 = 16;
 pub const CHUNK_BYTES: u64 = 64 * 1024;
@@ -173,15 +173,8 @@ pub struct HexView {
     pub len: Option<u64>,
     pub signature: Option<Signature>,
     pub chunks: ChunkCache,
-    /// The first row on screen.
-    pub top_row: u64,
-    /// Rows that fit the viewport, measured each frame.
-    pub visible_rows: Rc<Cell<u64>>,
-    /// The scrollbar track, measured each frame for pointer positions.
-    pub track: Rc<Cell<Bounds<Pixels>>>,
-    pub dragging: bool,
-    /// Wheel movement smaller than a row, carried to the next event.
-    pub wheel_remainder: f32,
+    /// The scroll position and the visible rows, owned by the uniform list.
+    pub scroll: gpui_kit::UniformListScrollHandle,
     /// The byte the user picked or jumped to.
     pub mark: Option<u64>,
     /// The file's length changed after it was opened.
@@ -195,9 +188,14 @@ pub struct HexView {
 }
 
 impl HexView {
-    pub fn max_top_row(&self) -> u64 {
-        let rows = row_count(self.len.unwrap_or(0));
-        rows.saturating_sub(self.visible_rows.get().max(1))
+    /// The first row the list shows, including a scroll requested this frame.
+    pub fn top_row(&self) -> usize {
+        let state = self.scroll.0.borrow();
+        state
+            .deferred_scroll_to_item
+            .as_ref()
+            .map(|target| target.item_index)
+            .unwrap_or_else(|| state.base_handle.logical_scroll_top().0)
     }
 }
 

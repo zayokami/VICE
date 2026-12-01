@@ -111,9 +111,15 @@ thread_local! {
     });
 }
 
-/// The directory holding the locale files: `locales` next to the executable.
+/// The directory holding the locale files: `locales` next to the executable,
+/// or one level up when the binary runs from a `deps` folder (tests).
 pub fn locale_dir() -> Option<std::path::PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("locales"))
+    let dir = std::env::current_exe().ok()?.parent()?.join("locales");
+    if dir.is_dir() {
+        return Some(dir);
+    }
+    let parent = dir.parent()?.parent()?.join("locales");
+    parent.is_dir().then_some(parent)
 }
 
 /// Reads one locale file. Returns why it failed so the caller can report it.

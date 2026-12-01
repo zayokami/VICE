@@ -7,6 +7,7 @@ mod hex;
 mod i18n;
 mod search;
 mod shell;
+mod sponsor;
 mod style;
 mod views;
 mod workspace;
@@ -53,7 +54,53 @@ fn startup_error(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Keeps one VICE window open per desktop session. A second launch brings the
+/// running window forward and exits; the mutex lives for the whole process.
+#[cfg(windows)]
+fn single_instance() -> Option<ExitCode> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
+        UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow},
+    };
+
+    let name: Vec<u16> = "Local\\VICE.VI Command and Edit\u{0}"
+        .encode_utf16()
+        .collect();
+    // SAFETY: the name is a null-terminated UTF-16 buffer that outlives the call.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: reading the calling thread's last error right after the call.
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        // The handle is intentionally never closed; the OS releases the mutex
+        // when the process exits.
+        return None;
+    }
+    let title: Vec<u16> = "VICE — VI Command and Edit\u{0}".encode_utf16().collect();
+    // SAFETY: the title is a null-terminated UTF-16 buffer; a null class matches any.
+    let window = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if !window.is_null() {
+        // SAFETY: the handle belongs to another window of this desktop; both calls
+        // only request activation and restoration.
+        unsafe {
+            ShowWindow(window, SW_RESTORE);
+            SetForegroundWindow(window);
+        }
+    }
+    Some(ExitCode::SUCCESS)
+}
+
+#[cfg(not(windows))]
+fn single_instance() -> Option<ExitCode> {
+    None
+}
+
 fn main() -> ExitCode {
+    if let Some(exit) = single_instance() {
+        return exit;
+    }
     let Some(data) = std::env::var_os("LOCALAPPDATA")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)

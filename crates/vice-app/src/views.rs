@@ -2,18 +2,19 @@ use crate::{
     FilterAssets, NewProject, OpenProject, SearchProject,
     i18n::{self, Language, t, tf},
     shell::{Feedback, Page, Recovery, Shell},
-    style::{Ink, apply_theme, meta_font, size, ui_font},
+    sponsor,
+    style::{Ink, meta_font, size, ui_font},
 };
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
-        radio::RadioGroup,
+        menu::{DropdownMenu as _, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     *,
 };
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 use vice_core::Game;
 
 const FOLDER: &str = "icons/folder.svg";
@@ -52,6 +53,49 @@ fn section_title(label: &str) -> Div {
         .line_height(px(24.))
         .font_weight(FontWeight::BOLD)
         .child(label.to_owned())
+}
+
+/// What a dropdown option does when chosen.
+pub(crate) type MenuAction = Rc<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
+
+/// A select-style button: the current value with a chevron, opening a menu of options.
+/// The current option carries a check in the menu.
+fn dropdown(
+    id: &'static str,
+    current: String,
+    options: Vec<(String, MenuAction)>,
+    cx: &Context<Shell>,
+) -> impl IntoElement {
+    let owner = cx.entity();
+    let current_label = current;
+    let options = Rc::new(options);
+    Button::new(id)
+        .label(current_label.clone())
+        .ghost()
+        .small()
+        .h(px(28.))
+        .tab_stop(true)
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .with_size(px(size::ICON_SMALL))
+                .text_color(cx.theme().muted_foreground),
+        )
+        .dropdown_menu(move |menu, window, _| {
+            let mut menu = menu;
+            for (label, run) in options.iter() {
+                let run = run.clone();
+                let checked = *label == current_label;
+                let text = if checked {
+                    format!("✓ {label}")
+                } else {
+                    label.clone()
+                };
+                menu = menu.item(PopupMenuItem::new(text).on_click(
+                    window.listener_for(&owner, move |shell, _, window, cx| run(shell, window, cx)),
+                ));
+            }
+            menu
+        })
 }
 
 /// A group heading with an optional quiet note on the right.
@@ -663,9 +707,43 @@ impl Shell {
             sections = sections.child(self.franchise(Some(title), games, ink, cx));
         }
         sections = sections.child(self.franchise(Some(OTHER_GAMES), &others, ink, cx));
+        let actions = self.project_actions(cx);
+        let recent = (!self.history.is_empty()).then(|| {
+            div()
+                .debug_selector(|| "home-recent".into())
+                .child(self.recent_projects(true, ink, cx))
+        });
+        // Wide windows keep the game list and recent projects side by side.
+        let wide = width >= 960.;
+        let body = if wide {
+            div()
+                .mt(px(32.))
+                .flex()
+                .items_start()
+                .gap(px(48.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(px(560.))
+                        .flex()
+                        .flex_col()
+                        .child(sections)
+                        .child(div().mt(px(24.)).child(actions)),
+                )
+                .children(recent.map(|recent| div().w(px(340.)).flex_none().child(recent)))
+        } else {
+            div()
+                .mt(px(24.))
+                .flex()
+                .flex_col()
+                .child(sections)
+                .child(div().mt(px(24.)).child(actions))
+                .children(recent.map(|recent| div().mt(px(32.)).child(recent)))
+        };
         div()
             .w_full()
-            .max_w(px(704.))
+            .max_w(px(if wide { 1_080. } else { 704. }))
             .flex()
             .flex_col()
             .text_left()
@@ -679,11 +757,7 @@ impl Shell {
                     .text_color(ink.quiet)
                     .child(t("home.intro")),
             )
-            .child(div().mt(px(24.)).child(sections))
-            .child(div().mt(px(24.)).child(self.project_actions(cx)))
-            .when(!self.history.is_empty(), |body| {
-                body.child(div().mt(px(32.)).child(self.recent_projects(true, ink, cx)))
-            })
+            .child(body)
     }
 
     fn projects(&self, ink: Ink, cx: &Context<Self>) -> Div {
@@ -724,47 +798,75 @@ impl Shell {
 
     fn settings(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let current = i18n::language();
-        let language = Language::ALL
-            .into_iter()
-            .fold(
-                RadioGroup::horizontal("language").flex_none().flex_wrap(),
-                |group, language| group.child(language.native_name()),
-            )
-            .selected_index(
-                Language::ALL
-                    .iter()
-                    .position(|language| *language == current),
-            )
-            .on_change(cx.listener(|shell, index, window, cx| {
-                if let Some(language) = Language::ALL.get(*index).copied() {
-                    shell.set_language(language, window, cx);
-                }
-            }));
-        let theme = RadioGroup::horizontal("theme")
-            .flex_none()
-            .child(t("settings.dark"))
-            .child(t("settings.light"))
-            .selected_index(Some(usize::from(!self.prefs.dark)))
-            .on_change(cx.listener(|shell, index, window, cx| {
-                let dark = *index == 0;
-                if shell.prefs.dark != dark {
-                    shell.prefs.dark = dark;
-                    apply_theme(dark, window, cx);
-                    shell.save_prefs(cx);
-                }
-            }));
-        let density = RadioGroup::horizontal("density")
-            .flex_none()
-            .child(t("settings.standard"))
-            .child(t("settings.compact"))
-            .selected_index(Some(usize::from(self.prefs.compact)))
-            .on_change(cx.listener(|shell, index, _, cx| {
-                let compact = *index == 1;
-                if shell.prefs.compact != compact {
-                    shell.prefs.compact = compact;
-                    shell.save_prefs(cx);
-                }
-            }));
+        let language = dropdown(
+            "language",
+            current.native_name().to_owned(),
+            Language::ALL
+                .into_iter()
+                .map(|language| {
+                    let action: MenuAction =
+                        Rc::new(move |shell, window, cx| shell.set_language(language, window, cx));
+                    (language.native_name().to_owned(), action)
+                })
+                .collect(),
+            cx,
+        );
+        let theme = dropdown(
+            "theme",
+            t(if self.prefs.dark {
+                "settings.dark"
+            } else {
+                "settings.light"
+            }),
+            vec![
+                (
+                    t("settings.dark"),
+                    Rc::new(
+                        |shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                            shell.set_dark(true, window, cx)
+                        },
+                    ) as MenuAction,
+                ),
+                (
+                    t("settings.light"),
+                    Rc::new(
+                        |shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                            shell.set_dark(false, window, cx)
+                        },
+                    ),
+                ),
+            ],
+            cx,
+        );
+        let density = dropdown(
+            "density",
+            t(if self.prefs.compact {
+                "settings.compact"
+            } else {
+                "settings.standard"
+            }),
+            vec![
+                (
+                    t("settings.standard"),
+                    Rc::new(
+                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
+                            shell.prefs.compact = false;
+                            shell.save_prefs(cx);
+                        },
+                    ) as MenuAction,
+                ),
+                (
+                    t("settings.compact"),
+                    Rc::new(
+                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
+                            shell.prefs.compact = true;
+                            shell.save_prefs(cx);
+                        },
+                    ),
+                ),
+            ],
+            cx,
+        );
         let directory = self
             .prefs
             .default_directory
@@ -835,6 +937,27 @@ impl Shell {
                         .gap(px(2.))
                         .child(t("settings.storage"))
                         .child(metadata(&self.store.0, ink)),
+                )
+                .child(
+                    div()
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(ink.line)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(div().flex_1().min_w_0().child(sponsor::row(ink, cx)))
+                        .child(
+                            action(
+                                "sponsor-open",
+                                t("sponsor.open"),
+                                cx,
+                                |shell, window, cx| shell.open_sponsor(window, cx),
+                            )
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.)),
+                        ),
                 ),
         )
     }
@@ -995,6 +1118,84 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// The sponsor window: a centred panel over a dimmed page.
+    fn sponsor_window(&self, ink: Ink, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.sponsor_open {
+            return None;
+        }
+        Some(
+            div()
+                .id("sponsor-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.close_sponsor(window, cx)),
+                )
+                .child(
+                    div()
+                        .id("sponsor-window")
+                        .debug_selector(|| "sponsor-window".into())
+                        .track_focus(&self.sponsor_focus)
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.close_sponsor(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .w(px(560.))
+                        .max_w(px(640.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(size::TITLE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(t("sponsor.title")),
+                                )
+                                .child(
+                                    action(
+                                        "sponsor-close",
+                                        t("sponsor.close"),
+                                        cx,
+                                        |shell, window, cx| shell.close_sponsor(window, cx),
+                                    )
+                                    .ghost()
+                                    .small()
+                                    .tooltip(t("sponsor.close")),
+                                ),
+                        )
+                        .child(sponsor::body(ink)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 fn preference_row(label: impl IntoElement, control: impl IntoElement, ink: Ink) -> Div {
     div()
         .flex()
@@ -1064,5 +1265,6 @@ impl Render for Shell {
             )
             .children(self.error_banner(ink, cx))
             .child(self.status_bar(ink))
+            .children(self.sponsor_window(ink, cx))
     }
 }

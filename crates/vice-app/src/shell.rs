@@ -13,7 +13,6 @@ use gpui_kit::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{cell::Cell, rc::Rc};
 use vice_core::{Game, Preferences, Project, Recent, SettingsStore};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,6 +53,8 @@ pub struct Shell {
     pub search_index: Option<SearchIndex>,
     pub hex: Option<HexView>,
     hex_id: u64,
+    pub sponsor_open: bool,
+    pub sponsor_focus: FocusHandle,
     pub editor: Option<Entity<Editor>>,
     pub show_editor: bool,
     close_prompt_pending: bool,
@@ -146,6 +147,8 @@ impl Shell {
             search_index: None,
             hex: None,
             hex_id: 0,
+            sponsor_open: false,
+            sponsor_focus: cx.focus_handle().tab_stop(true),
             editor: None,
             show_editor: false,
             close_prompt_pending: false,
@@ -656,6 +659,28 @@ impl Shell {
         cx.notify();
     }
 
+    /// Applies and saves the theme.
+    pub fn set_dark(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.dark != dark {
+            self.prefs.dark = dark;
+            crate::style::apply_theme(dark, window, cx);
+            self.save_prefs(cx);
+        }
+    }
+
+    /// Opens the sponsor window over the current page.
+    pub fn open_sponsor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sponsor_open = true;
+        window.focus(&self.sponsor_focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_sponsor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sponsor_open = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     /// Opens `path` in the read-only hex view in the centre pane.
     pub fn open_hex(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.project.is_none() {
@@ -678,11 +703,7 @@ impl Shell {
             len: None,
             signature: None,
             chunks: hex::ChunkCache::default(),
-            top_row: 0,
-            visible_rows: Rc::new(Cell::new(0)),
-            track: Rc::new(Cell::new(Default::default())),
-            dragging: false,
-            wheel_remainder: 0.,
+            scroll: UniformListScrollHandle::new(),
             mark: None,
             changed: false,
             error: None,
@@ -693,7 +714,7 @@ impl Shell {
         };
         window.focus(&view.focus, cx);
         self.hex = Some(view);
-        self.load_hex_chunks(cx);
+        self.ensure_hex_rows(0, 40, cx);
         cx.notify();
     }
 
@@ -713,100 +734,106 @@ impl Shell {
     }
 
     /// Requests every chunk the view could show from its top row.
-    fn load_hex_chunks(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = &self.hex else {
-            return;
-        };
-        let first = view.top_row * ROW_BYTES / CHUNK_BYTES;
-        let last = match view.len {
-            Some(0) => return,
-            Some(len) => ((view.top_row + LOOKAHEAD_ROWS) * ROW_BYTES).min(len - 1) / CHUNK_BYTES,
-            // The first read reports the length; until then, read only the start.
-            None => first,
-        };
-        for index in first..=last.max(first) {
-            self.load_hex_chunk(index, cx);
-        }
-    }
-
-    fn load_hex_chunk(&mut self, index: u64, cx: &mut Context<Self>) {
+    /// Ensures every chunk covering rows `first..=last`, plus a little lookahead, is loaded.
+    /// The uniform list calls this for its visible range as it renders.
+    pub fn ensure_hex_rows(&mut self, first: u64, last: u64, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
             return;
         };
         let Some(view) = &mut self.hex else {
             return;
         };
-        if view.chunks.get(index).is_some() {
-            return;
-        }
-        view.chunks.insert(index, Chunk::Loading);
-        view.chunks.trim(index);
-        let id = view.id;
-        let path = view.path.clone();
-        let read = cx.background_executor().spawn(async move {
-            project.read_asset_range(&path, index * CHUNK_BYTES, CHUNK_BYTES as usize)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = read.await;
-            let _ = this.update(cx, |shell, cx| {
-                let Some(view) = &mut shell.hex else {
-                    return;
-                };
-                if view.id != id || !matches!(view.chunks.get(index), Some(Chunk::Loading)) {
-                    return;
-                }
-                match result {
-                    Ok(range) => {
-                        match view.len {
-                            None => {
-                                view.len = Some(range.len);
-                                view.top_row = view.top_row.min(view.max_top_row());
-                            }
-                            Some(len) if len != range.len => view.changed = true,
-                            Some(_) => {}
-                        }
-                        if index == 0 {
-                            view.signature = hex::signature(&range.bytes);
-                        }
-                        view.chunks
-                            .insert(index, Chunk::Ready(Arc::from(range.bytes)));
-                    }
-                    Err(err) => {
-                        view.chunks.insert(index, Chunk::Failed);
-                        view.error = Some(tf(
-                            "hex.failed",
-                            &[
-                                ("path", &view.path.display().to_string()),
-                                ("reason", &read_reason(&err)),
-                            ],
-                        ));
-                    }
-                }
-                shell.load_hex_chunks(cx);
-                cx.notify();
+        let (first_byte, last_byte) = match view.len {
+            Some(0) => return,
+            Some(len) => (
+                first * ROW_BYTES,
+                ((last.saturating_add(LOOKAHEAD_ROWS)) * ROW_BYTES).min(len - 1),
+            ),
+            // Until the first chunk reports the length, read only the start.
+            None => (0, 0),
+        };
+        let first_chunk = first_byte / CHUNK_BYTES;
+        let last_chunk = last_byte / CHUNK_BYTES;
+        for index in first_chunk..=last_chunk {
+            if view.chunks.get(index).is_some() {
+                continue;
+            }
+            view.chunks.insert(index, Chunk::Loading);
+            view.chunks.trim(index);
+            let id = view.id;
+            let path = view.path.clone();
+            let project = project.clone();
+            let read = cx.background_executor().spawn(async move {
+                project.read_asset_range(&path, index * CHUNK_BYTES, CHUNK_BYTES as usize)
             });
-        })
-        .detach();
+            cx.spawn(async move |this, cx| {
+                let result = read.await;
+                let _ = this.update(cx, |shell, cx| {
+                    let Some(view) = &mut shell.hex else {
+                        return;
+                    };
+                    if view.id != id || !matches!(view.chunks.get(index), Some(Chunk::Loading)) {
+                        return;
+                    }
+                    match result {
+                        Ok(range) => {
+                            match view.len {
+                                None => view.len = Some(range.len),
+                                Some(len) if len != range.len => view.changed = true,
+                                Some(_) => {}
+                            }
+                            if index == 0 {
+                                view.signature = hex::signature(&range.bytes);
+                            }
+                            view.chunks
+                                .insert(index, Chunk::Ready(Arc::from(range.bytes)));
+                        }
+                        Err(err) => {
+                            view.chunks.insert(index, Chunk::Failed);
+                            view.error = Some(tf(
+                                "hex.failed",
+                                &[
+                                    ("path", &view.path.display().to_string()),
+                                    ("reason", &read_reason(&err)),
+                                ],
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
-    pub fn scroll_hex_to(&mut self, row: u64, cx: &mut Context<Self>) {
-        if let Some(view) = &mut self.hex {
-            view.top_row = row.min(view.max_top_row());
+    /// The row the uniform list currently shows first.
+    pub fn hex_top_row(&self) -> usize {
+        self.hex.as_ref().map_or(0, |view| view.top_row())
+    }
+
+    /// Scrolls the list so `row` starts at the top.
+    pub fn scroll_hex_to(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(view) = &self.hex {
+            view.scroll.scroll_to_item(row, ScrollStrategy::Top);
         }
-        self.load_hex_chunks(cx);
         cx.notify();
     }
 
+    /// Moves by `rows` from the current top row.
     pub fn scroll_hex_by(&mut self, rows: i64, cx: &mut Context<Self>) {
         let Some(view) = &self.hex else {
             return;
         };
-        let row = if rows < 0 {
-            view.top_row.saturating_sub(rows.unsigned_abs())
+        let top = view.top_row();
+        let max = hex::row_count(view.len.unwrap_or(0)).saturating_sub(1) as usize;
+        let target = if rows < 0 {
+            top.saturating_sub(rows.unsigned_abs() as usize)
         } else {
-            view.top_row.saturating_add(rows as u64)
-        };
-        self.scroll_hex_to(row, cx);
+            top.saturating_add(rows as usize)
+        }
+        .min(max);
+        view.scroll.scroll_to_item(target, ScrollStrategy::Top);
+        cx.notify();
     }
 
     /// Jumps to the offset typed in the Go to field and marks that byte.
@@ -828,7 +855,7 @@ impl Shell {
                 view.mark = Some(offset);
                 window.focus(&view.focus, cx);
                 // Keep two rows of context above the target.
-                let row = (offset / ROW_BYTES).saturating_sub(2);
+                let row = (offset / ROW_BYTES).saturating_sub(2) as usize;
                 self.scroll_hex_to(row, cx);
                 return;
             }
@@ -847,8 +874,9 @@ impl Shell {
             view.signature = None;
             view.changed = false;
             view.error = None;
+            view.scroll = UniformListScrollHandle::new();
         }
-        self.load_hex_chunks(cx);
+        self.ensure_hex_rows(0, 40, cx);
         cx.notify();
     }
 
@@ -857,7 +885,7 @@ impl Shell {
             view.chunks.clear_failed();
             view.error = None;
         }
-        self.load_hex_chunks(cx);
+        self.ensure_hex_rows(self.hex_top_row() as u64, 40, cx);
         cx.notify();
     }
 

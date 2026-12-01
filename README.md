@@ -34,7 +34,7 @@ On Windows, install the Rust MSVC toolchain, Visual Studio C++ Build Tools, the 
 cargo run --locked -p vice-app
 ```
 
-1. **Pick a game.** On Home, choose a game, or **Other Game** for any other folder. Click a series title to collapse or expand it; VICE remembers which series you collapsed.
+1. **Pick a game.** On Home, choose a game, or **Other Game** for any other folder. Click a series title to collapse or expand it; VICE remembers which series you collapsed. On wide windows, recent projects sit to the right of the game list.
 2. **Create a project.** Press **Ctrl+Shift+N**, choose a parent folder, and enter a new folder name. VICE creates the folder and a binary `project.VICEPF` manifest that records the project ID, name, and game.
 3. **Add files.** Copy your mod files in with File Explorer, then click **Refresh** in VICE.
 4. **Reopen later.** Pick the project under **Recent Projects** on Home, or press **Ctrl+O** and choose its `.VICEPF` file. VICE restores the game recorded in the file.
@@ -63,7 +63,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 
 - Click **Open in Hex Viewer** in Properties, or right-click a file, to see its bytes in the centre pane. Each row shows the offset, 16 bytes in hexadecimal, and their printable text. The view is read-only.
 - The header names the file's signature when it recognises one, such as a RAGE package (`RPF7`), a RAGE resource (`RSC7`), DDS, PNG, or ZIP. A signature only says what the header claims; it does not check the rest of the file.
-- Scroll with the wheel, the scrollbar, **Up**/**Down**, **Page Up**/**Page Down**, and **Home**/**End**. Files of any size open immediately: VICE reads 64 KiB at a time as you scroll and keeps only a few megabytes in memory.
+- Scroll with the wheel, **Up**/**Down**, **Page Up**/**Page Down**, and **Home**/**End**. Click a row to mark its first byte. Files of any size open immediately: VICE reads 64 KiB at a time as you scroll and keeps only a few megabytes in memory.
 - Press **Ctrl+G**, type an offset in decimal (`416`) or hexadecimal (`0x1A0`), and press **Enter** to jump there. Click a byte to mark it; its offset and value appear in the header.
 - If the file's size changes on disk while it is open, VICE says so and offers **Reload**. **Esc** returns to the list.
 
@@ -116,6 +116,14 @@ The script stops at the first stage that fails. It:
 The Windows filesystem tests need an NTFS temp directory and permission to create symlinks, which Windows Developer Mode provides.
 
 See [PRODUCT.md](PRODUCT.md) for product scope and [DESIGN.md](DESIGN.md) for the workbench design specification.
+
+## Sponsor
+
+VICE is free and open source. If it saves you time, you can support its development with crypto. Each code below holds only a receiving address; scan it with a wallet for that network.
+
+| BTC | ETH | SOL |
+|---|---|---|
+| ![BTC QR code](sponsor/sponsor-btc.svg) | ![ETH QR code](sponsor/sponsor-eth.svg) | ![SOL QR code](sponsor/sponsor-sol.svg) |
 
 ## Disclaimer
 
