@@ -24,6 +24,36 @@ const NEXT: &str = "icons/chevron-right.svg";
 const LOCK: &str = "icons/lock.svg";
 const LOCK_OPEN: &str = "icons/lock-open.svg";
 
+/// Rockstar's copyright and trademark notices, quoted from the official
+/// product listings of the games VICE supports. Legal notices stay in their
+/// original English wording in every interface language.
+const ROCKSTAR_NOTICES: &[(&str, &str)] = &[
+    (
+        "Grand Theft Auto IV",
+        "© 2006-2020 Rockstar Games, Inc. Rockstar Games, the Rockstar Games R* logo, Grand Theft Auto, Grand Theft Auto IV, Take-Two Interactive and their respective logos are trademarks and/or registered trademarks of Take-Two Interactive Software, Inc. in the U.S.A. and/or other foreign countries.",
+    ),
+    (
+        "Grand Theft Auto V",
+        "©2008 - 2015 Rockstar Games, Inc. Rockstar Games, Rockstar North, Grand Theft Auto, the GTA Five, and the Rockstar Games R* marks and logos are trademarks and/or registered trademarks of Take-Two Interactive Software, Inc. in the U.S.A. and/or foreign countries.",
+    ),
+    (
+        "Grand Theft Auto V Enhanced",
+        "© 2001–2025 Rockstar Games, Inc. Rockstar Games, Rockstar North, Grand Theft Auto, GTA Five, Grand Theft Auto Online, and R* Logo are marks/logos/copyrights of Take-Two Interactive.",
+    ),
+    (
+        "Red Dead Redemption",
+        "© 2004-2024 Rockstar Games, Inc. Rockstar Games, Red Dead, Red Dead Redemption, Undead Nightmare, and [R*] are copyrights and trademarks of Take-Two Interactive Software, Inc.",
+    ),
+    (
+        "Red Dead Redemption 2",
+        "©2005-19 Rockstar Games, Inc. Rockstar Games, Red Dead Redemption, R*, Redemption, Red Dead, Dead Eye are marks/logos/copyrights of Take-Two Interactive.",
+    ),
+    (
+        "Max Payne 3",
+        "©2004 - 2020 Rockstar Games, Inc. Rockstar Games, Rockstar Studios, Max Payne, and the Rockstar Games R* marks and logos are trademarks and/or registered trademarks of Take-Two Interactive Software, Inc. in the U.S.A. and/or foreign countries.",
+    ),
+];
+
 fn icon(path: &'static str, size: f32) -> Icon {
     Icon::default().path(path).with_size(px(size))
 }
@@ -1534,10 +1564,77 @@ impl Shell {
                     }),
             );
         }
-        body = body.child(row(
-            t("about.repository"),
-            "github.com/zayokami/VICE".into(),
-        ));
+        body = body
+            .child(
+                div()
+                    .id("about-disclaimer")
+                    .debug_selector(|| "about-disclaimer".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(size::META))
+                            .text_color(ink.quiet)
+                            .child(t("about.disclaimer")),
+                    )
+                    .child(div().child(t("about.disclaimer_body")))
+                    .child(
+                        div()
+                            .id("about-notices")
+                            .debug_selector(|| "about-notices".into())
+                            .mt(px(4.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(size::META))
+                                    .text_color(ink.quiet)
+                                    .child(t("about.disclaimer_notices")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(size::META))
+                                    .text_color(ink.quiet)
+                                    .child(t("about.disclaimer_notices_note")),
+                            )
+                            .children(ROCKSTAR_NOTICES.iter().map(|(game, notice)| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(size::META))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(*game),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(size::META))
+                                            .line_height(px(size::META_LINE))
+                                            .text_color(ink.quiet)
+                                            .whitespace_normal()
+                                            .child(*notice),
+                                    )
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(size::META))
+                                    .text_color(ink.quiet)
+                                    .whitespace_normal()
+                                    .child(
+                                        "All other marks and trademarks are properties \
+                                         of their respective owners. All rights reserved.",
+                                    ),
+                            ),
+                    ),
+            )
+            .child(row(
+                t("about.repository"),
+                "github.com/zayokami/VICE".into(),
+            ));
         Some(
             div()
                 .id("about-backdrop")

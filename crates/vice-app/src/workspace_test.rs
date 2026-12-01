@@ -383,6 +383,8 @@ fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) 
     assert!(view.debug_bounds("about-window").is_some());
     // The MIT text and the third-party section are present.
     assert!(view.debug_bounds("about-license").is_some());
+    assert!(view.debug_bounds("about-disclaimer").is_some());
+    assert!(view.debug_bounds("about-notices").is_some());
     // Groups collapse like disclosure sections.
     assert!(view.debug_bounds("about-deps-0").is_some());
     view.update(|window, cx| {
