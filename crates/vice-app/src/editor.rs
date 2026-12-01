@@ -6,6 +6,7 @@
 mod completion;
 mod menu;
 
+use crate::i18n::{problem_text, t, tf};
 use gpui_kit::{
     component::{
         ActiveTheme, Sizable,
@@ -44,31 +45,25 @@ pub fn init(cx: &mut App) {
 pub struct DocumentSaved(pub PathBuf);
 
 fn save_error_message(path: &Path, error: &io::Error) -> String {
-    const IN_USE: &str = "The file is in use. Close it in the other program, then save again.";
+    let in_use = || t("editor.in_use");
     let detail = match error.kind() {
-        ErrorKind::NotFound => {
-            "The file was moved or deleted. Restore the original file at this path, then save again."
-        }
+        ErrorKind::NotFound => t("editor.moved"),
         // Win32 ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
         #[cfg(windows)]
-        _ if matches!(error.raw_os_error(), Some(32 | 33)) => IN_USE,
-        ErrorKind::WouldBlock | ErrorKind::ResourceBusy => IN_USE,
-        ErrorKind::PermissionDenied => {
-            "Write access was denied. Check the read-only setting and your write permissions, then save again."
+        _ if matches!(error.raw_os_error(), Some(32 | 33)) => in_use(),
+        ErrorKind::WouldBlock | ErrorKind::ResourceBusy => in_use(),
+        ErrorKind::PermissionDenied if vice_core::Problem::of(error).is_none() => {
+            t("editor.denied")
         }
-        ErrorKind::ReadOnlyFilesystem => {
-            "The drive is read-only. Enable writing on the drive, then save again."
-        }
-        ErrorKind::StorageFull => "The drive is full. Free up space, then save again.",
+        ErrorKind::ReadOnlyFilesystem => t("editor.read_only_drive"),
+        ErrorKind::StorageFull => t("editor.drive_full"),
         // Core supplies English explanations for content, path and baseline checks.
-        _ if error.get_ref().is_some() => &error.to_string(),
-        _ => {
-            "A disk error interrupted the save. Copy your edits somewhere safe and check the file on disk before trying again."
-        }
+        _ if error.get_ref().is_some() => problem_text(error).into_owned(),
+        _ => t("editor.disk_error"),
     };
-    format!(
-        "Save failed for “{}”. {detail} Your draft is still in this tab.",
-        path.display()
+    tf(
+        "editor.save_failed",
+        &[("path", &path.display().to_string()), ("detail", &detail)],
     )
 }
 
@@ -255,9 +250,9 @@ impl Editor {
             return false;
         };
         if tab.composing(window, cx) {
-            tab.error = Some(format!(
-                "Save failed for “{}”. Finish or cancel text composition, then save again.",
-                tab.document.relative.display()
+            tab.error = Some(tf(
+                "editor.save_failed_composing",
+                &[("path", &tab.document.relative.display().to_string())],
             ));
             window.focus(&tab.buffer.focus_handle(cx), cx);
             cx.notify();
@@ -338,18 +333,18 @@ impl Editor {
             .items_center()
             .flex_wrap()
             .gap_2()
-            .child("Save changes before closing?")
+            .child(t("editor.confirm_close"))
             .child(
                 Button::new("editor-cancel")
                     .compact()
-                    .label("Cancel")
+                    .label(t("editor.cancel"))
                     .track_focus(&self.cancel_focus)
                     .on_click(cx.listener(|this, _, window, cx| this.cancel_close(window, cx))),
             )
             .child(
                 Button::new("editor-discard")
                     .compact()
-                    .label("Discard")
+                    .label(t("editor.discard"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.confirming == Some(id) {
                             this.close_at(this.active, window, cx);
@@ -360,7 +355,7 @@ impl Editor {
                 Button::new("editor-save-close")
                     .compact()
                     .primary()
-                    .label("Save and Close")
+                    .label(t("editor.save_close"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.confirming == Some(id) && this.save(window, cx) {
                             this.close_at(this.active, window, cx);
@@ -404,21 +399,17 @@ impl Render for Editor {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
         let Some(active) = self.tabs.get(self.active) else {
-            return root.child(
-                div()
-                    .p_3()
-                    .child("Choose Open as Text in Assets to edit a regular UTF-8 project file up to 1 MiB. A BOM is optional. Use consistent LF or CRLF line endings."),
-            );
+            return root.child(div().p_3().child(t("editor.empty")));
         };
         let path = active.document.relative.display().to_string();
         let composing = active.composing(window, cx);
-        let status = if composing {
-            "Finish or cancel text composition before saving or closing."
+        let status = t(if composing {
+            "editor.composing"
         } else if active.dirty(cx) {
-            "Unsaved"
+            "editor.unsaved"
         } else {
-            "Saved"
-        };
+            "editor.saved"
+        });
         let tabs = TabBar::new("editor-tabs")
             .flex_none()
             .min_w_0()
@@ -431,7 +422,10 @@ impl Render for Editor {
                 let relative = tab.document.relative.clone();
                 let path = relative.display().to_string();
                 let (label, accessible) = if tab.committed_dirty {
-                    (format!("● {title}"), format!("{path}, unsaved"))
+                    (
+                        format!("● {title}"),
+                        tf("editor.tab_unsaved", &[("path", &path)]),
+                    )
                 } else {
                     (title.clone(), path)
                 };
@@ -457,8 +451,8 @@ impl Render for Editor {
                 .child(
                     Button::new("editor-save")
                         .compact()
-                        .label("Save")
-                        .tooltip("Save (Ctrl+S)")
+                        .label(t("editor.save"))
+                        .tooltip(t("editor.save_tip"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.save(window, cx);
                         })),
@@ -466,8 +460,8 @@ impl Render for Editor {
                 .child(
                     Button::new("editor-close")
                         .compact()
-                        .label("Close Tab")
-                        .tooltip("Close Tab (Ctrl+W)")
+                        .label(t("editor.close_tab"))
+                        .tooltip(t("editor.close_tab_tip"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.request_close(window, cx)),
                         ),

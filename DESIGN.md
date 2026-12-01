@@ -46,7 +46,7 @@ The look is the category standard for a desktop explorer, finished to the level 
 
 All text and control pairs meet the contrast targets below in both palettes; re-measure when a value changes.
 
-Write interface labels, descriptions, and application messages in English. Show user-supplied names and paths in their original language. Use the UI font for filenames, field labels, and descriptions. Use monospace for paths, extensions, byte counts, and timestamps. Make file sizes easy to scan in the list and give the exact byte count in the inspector. Show zero bytes as 0 B and an unknown value as “—”. If a read fails, also give the reason. Long paths can use a middle ellipsis. Preserve filename extensions wherever possible and make full values accessible without hovering.
+Write interface labels, descriptions, and application messages in English first, as keys in `locales/en.json`; Simplified Chinese, Traditional Chinese, and Russian translations live beside it, and the language follows the system until the user picks one in Settings. Game titles stay as published in every language. Show user-supplied names and paths in their original language. Use the UI font for filenames, field labels, and descriptions. Use monospace for paths, extensions, byte counts, and timestamps. Make file sizes easy to scan in the list and give the exact byte count in the inspector. Show zero bytes as 0 B and an unknown value as “—”. If a read fails, also give the reason. Long paths can use a middle ellipsis. Preserve filename extensions wherever possible and make full values accessible without hovering.
 
 ## States and implementation constraints
 

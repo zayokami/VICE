@@ -2,6 +2,7 @@
 
 mod browser;
 mod editor;
+mod i18n;
 mod shell;
 mod style;
 mod views;
@@ -61,7 +62,6 @@ fn main() -> ExitCode {
     let window_failure = Rc::clone(&startup_failure);
     application().with_assets(assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
-        gpui_kit::component::set_locale("en");
         editor::init(cx);
         bind_project_keys(cx);
         cx.on_window_closed(|cx, _| {

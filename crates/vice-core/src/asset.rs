@@ -1,4 +1,4 @@
-use crate::{Project, text::regular_metadata};
+use crate::{Project, problem::problem, text::regular_metadata};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write,
@@ -20,8 +20,9 @@ impl Project {
 
         let check_cancelled = || {
             if cancelled() {
-                Err(io::Error::new(
+                Err(problem(
                     io::ErrorKind::Interrupted,
+                    "core.hash_cancelled",
                     "Hashing cancelled.",
                 ))
             } else {
@@ -33,8 +34,9 @@ impl Project {
         let before = regular_metadata(&file)?;
 
         let changed = || {
-            io::Error::new(
+            problem(
                 io::ErrorKind::InvalidData,
+                "core.asset_changed",
                 "The asset changed while hashing.",
             )
         };

@@ -1,8 +1,10 @@
 mod feedback;
 use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
+use crate::i18n::{self, Language, t, tf};
+pub(crate) use feedback::read_reason;
+use feedback::storage_write_error;
 pub(crate) use feedback::{Feedback, Recovery};
-use feedback::{read_reason, storage_write_error};
 use gpui_kit::{
     component::input::{InputEvent, InputState},
     *,
@@ -62,15 +64,18 @@ pub struct Shell {
 impl Shell {
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
         self.history.remove(index);
-        self.feedback = self.persist_history(Feedback::Status("Removed from recent projects"));
+        self.feedback = self.persist_history(Feedback::Status("status.recent_removed"));
         cx.notify();
     }
 
     fn persist_history(&self, success: Feedback) -> Feedback {
         if !self.history_writable {
-            return Feedback::error(format!(
-                "Project history applies to this session only. Check {} and restart VICE.",
-                self.store.0.join("history.json").display()
+            return Feedback::error(tf(
+                "error.history_session_only",
+                &[(
+                    "path",
+                    &self.store.0.join("history.json").display().to_string(),
+                )],
             ));
         }
         match self.store.save_history(&self.history) {
@@ -82,6 +87,21 @@ impl Shell {
     pub fn new(store: SettingsStore, cx: &mut Context<Self>) -> Self {
         let prefs = store.preferences();
         let history = store.history();
+        // Words the startup messages below in the saved or system language.
+        let language = prefs
+            .as_ref()
+            .ok()
+            .and_then(|prefs| prefs.language.as_deref())
+            .and_then(Language::from_code)
+            .unwrap_or_else(Language::system);
+        let locale_error = i18n::set_language(language, i18n::locale_dir().as_deref())
+            .err()
+            .map(|reason| {
+                tf(
+                    "error.locale_file",
+                    &[("language", language.native_name()), ("reason", &reason)],
+                )
+            });
         let errors = [
             ("settings.json", prefs.as_ref().err()),
             ("history.json", history.as_ref().err()),
@@ -89,9 +109,16 @@ impl Shell {
         .into_iter()
         .filter_map(|(file, error)| {
             error.map(|err| {
-                format!("Could not load {}. {} Check the file and restart VICE. Changes to it apply to this session only.", store.0.join(file).display(), read_reason(err))
+                tf(
+                    "error.load_storage",
+                    &[
+                        ("path", &store.0.join(file).display().to_string()),
+                        ("reason", &read_reason(err)),
+                    ],
+                )
             })
         })
+        .chain(locale_error)
         .collect::<Vec<_>>();
         Self {
             page: Page::Home,
@@ -129,15 +156,44 @@ impl Shell {
     pub fn save_prefs(&mut self, cx: &mut Context<Self>) {
         self.feedback = if self.prefs_writable {
             match self.store.save_preferences(&self.prefs) {
-                Ok(()) => Feedback::Status("Preferences saved"),
+                Ok(()) => Feedback::Status("status.prefs_saved"),
                 Err(err) => storage_write_error(&self.store.0.join("settings.json"), &err),
             }
         } else {
-            Feedback::error(format!(
-                "Preferences apply to this session only. Check {} and restart VICE.",
-                self.store.0.join("settings.json").display()
+            Feedback::error(tf(
+                "error.prefs_session_only",
+                &[(
+                    "path",
+                    &self.store.0.join("settings.json").display().to_string(),
+                )],
             ))
         };
+        cx.notify();
+    }
+
+    /// Switches the interface language, saves the choice, and reports a missing translation.
+    pub fn set_language(
+        &mut self,
+        language: Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = i18n::set_language(language, i18n::locale_dir().as_deref());
+        self.prefs.language = Some(language.code().to_owned());
+        self.save_prefs(cx);
+        if let Err(reason) = result {
+            self.feedback = Feedback::error(tf(
+                "error.locale_file",
+                &[("language", language.native_name()), ("reason", &reason)],
+            ));
+        }
+        // The open filter keeps its query; only its placeholder changes language.
+        if let Some(filter) = &self.asset_filter {
+            filter.input.update(cx, |input, cx| {
+                input.set_placeholder(t("assets.filter_placeholder"), window, cx)
+            });
+        }
+        window.refresh();
         cx.notify();
     }
 
@@ -165,7 +221,7 @@ impl Shell {
             let Some(game) = self.selected_game else {
                 self.page = Page::Home;
                 self.navigation_epoch += 1;
-                self.feedback = Feedback::Status("Select a game to start a new project.");
+                self.feedback = Feedback::Status("status.select_game_first");
                 cx.notify();
                 return;
             };
@@ -177,7 +233,7 @@ impl Shell {
                 .clone()
                 .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
                 .unwrap_or_default();
-            let dialog = cx.prompt_for_new_path(&parent, Some("Untitled"));
+            let dialog = cx.prompt_for_new_path(&parent, Some(&t("project.untitled")));
             cx.spawn(async move |this, cx| {
                 let result = dialog.await;
                 let _ = this.update(cx, |this, cx| {
@@ -188,16 +244,14 @@ impl Shell {
                         Ok(Ok(Some(path))) => this.load(path, Some(game), cx),
                         Ok(Ok(None)) => (),
                         Ok(Err(err)) => {
-                            this.feedback = Feedback::error(format!(
-                                "Could not select a project location. {err}"
+                            this.feedback = Feedback::error(tf(
+                                "error.pick_location",
+                                &[("reason", &err.to_string())],
                             ));
                             cx.notify();
                         }
                         Err(_) => {
-                            this.feedback = Feedback::error(
-                                "The location picker closed unexpectedly. Try New Project again."
-                                    .into(),
-                            );
+                            this.feedback = Feedback::error(t("error.picker_closed_new"));
                             cx.notify();
                         }
                     }
@@ -219,11 +273,11 @@ impl Shell {
             directories: directory,
             multiple: false,
             prompt: Some(
-                if directory {
-                    "Choose default project folder"
+                t(if directory {
+                    "dialog.choose_default_folder"
                 } else {
-                    "Open a .VICEPF project"
-                }
+                    "dialog.open_vicepf"
+                })
                 .into(),
             ),
         });
@@ -244,14 +298,11 @@ impl Shell {
                 Ok(Ok(None)) => (),
                 Ok(Err(err)) => {
                     this.feedback =
-                        Feedback::error(format!("Could not open the file picker. {err}"));
+                        Feedback::error(tf("error.open_picker", &[("reason", &err.to_string())]));
                     cx.notify();
                 }
                 Err(_) => {
-                    this.feedback = Feedback::error(
-                        "The file picker closed unexpectedly. Open it again to choose a location."
-                            .into(),
-                    );
+                    this.feedback = Feedback::error(t("error.picker_closed_open"));
                     cx.notify();
                 }
             });
@@ -271,7 +322,7 @@ impl Shell {
                 Some(game) => Project::create_for_game(&path, game),
                 None => Project::open(&path),
             };
-            result.map_err(|err| Feedback::project(&path, new_game.is_some(), &err))
+            result.map_err(|err| (path, err))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -295,7 +346,9 @@ impl Shell {
                         }
                         this.expand(PathBuf::new(), cx);
                     }
-                    Err(problem) => this.feedback = problem,
+                    Err((path, err)) => {
+                        this.feedback = Feedback::project(&path, new_game.is_some(), &err)
+                    }
                 }
                 cx.notify();
             });
@@ -315,13 +368,9 @@ impl Shell {
         let generation = self.generation;
         let folder = path.clone();
         let task = cx.background_executor().spawn(async move {
-            project.entries(&folder).map_err(|err| {
-                format!(
-                    "Could not read {}. {}",
-                    project.root.join(&folder).display(),
-                    read_reason(&err)
-                )
-            })
+            project
+                .entries(&folder)
+                .map_err(|err| (project.root.join(&folder), err))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -331,7 +380,13 @@ impl Shell {
                 }
                 let listing = match result {
                     Ok(entries) => Directory::Ready(entries),
-                    Err(message) => Directory::Failed(message),
+                    Err((path, err)) => Directory::Failed(tf(
+                        "error.read_folder",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("reason", &read_reason(&err)),
+                        ],
+                    )),
                 };
                 if let Some(index) = this.browser.set_directory(path, listing) {
                     this.list_scroll
@@ -388,7 +443,8 @@ impl Shell {
     pub fn focus_asset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.compact_pane = CompactPane::Content;
         let filter = self.asset_filter.get_or_insert_with(|| {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by filename…"));
+            let input = cx
+                .new(|cx| InputState::new(window, cx).placeholder(t("assets.filter_placeholder")));
             let events =
                 cx.subscribe_in(
                     &input,
@@ -447,8 +503,7 @@ impl Shell {
         self.page = Page::Workspace;
         self.show_editor = true;
         self.compact_pane = CompactPane::Content;
-        self.feedback =
-            Feedback::Status("Save or discard your changes before closing or switching projects.");
+        self.feedback = Feedback::Status("status.save_first");
         cx.notify();
         true
     }
@@ -461,13 +516,15 @@ impl Shell {
             return false;
         }
         self.close_prompt_pending = true;
+        let title = t("dialog.discard_title");
+        let detail = t("dialog.discard_detail");
         let answer = window.prompt(
             PromptLevel::Warning,
-            "Discard unsaved changes and quit?",
-            Some("Return to the workspace to save your changes."),
+            &title,
+            Some(&detail),
             &[
-                PromptButton::cancel("Return to Workspace"),
-                PromptButton::new("Discard and Quit"),
+                PromptButton::cancel(t("dialog.return")),
+                PromptButton::new(t("dialog.discard_quit")),
             ],
             cx,
         );
@@ -556,14 +613,7 @@ impl Shell {
         let read = cx.background_executor().spawn(async move {
             match project.open_text(&path) {
                 Ok(document) => Ok((project, document)),
-                Err(err) => Err(Feedback::Error {
-                    message: format!(
-                        "Could not open {} as text. {}",
-                        project.root.join(&path).display(),
-                        read_reason(&err)
-                    ),
-                    recovery: Recovery::RefreshAssets,
-                }),
+                Err(err) => Err((project.root.join(&path), err)),
             }
         });
         cx.spawn_in(window, async move |owner, cx| {
@@ -604,7 +654,18 @@ impl Shell {
                         shell.compact_pane = CompactPane::Content;
                         shell.feedback = Feedback::Idle;
                     }
-                    Err(problem) => shell.feedback = problem,
+                    Err((path, err)) => {
+                        shell.feedback = Feedback::Error {
+                            message: tf(
+                                "error.open_text",
+                                &[
+                                    ("path", &path.display().to_string()),
+                                    ("reason", &read_reason(&err)),
+                                ],
+                            ),
+                            recovery: Recovery::RefreshAssets,
+                        }
+                    }
                 }
                 cx.notify();
             });

@@ -1,4 +1,5 @@
 use super::invalid;
+use crate::problem::problem;
 use rustix::fs::{Mode, OFlags, openat};
 use std::{
     fs::File,
@@ -14,7 +15,10 @@ pub(super) fn open(root: &Path, relative: &Path, write: bool) -> io::Result<File
     let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
-            return Err(invalid("The path must be inside the project."));
+            return Err(invalid(
+                "core.outside_project",
+                "The path must be inside the project.",
+            ));
         };
         if parts.peek().is_none() {
             let access = if write { OFlags::RDWR } else { OFlags::RDONLY };
@@ -33,19 +37,21 @@ pub(super) fn open(root: &Path, relative: &Path, write: bool) -> io::Result<File
             Mode::empty(),
         )?);
     }
-    Err(invalid("Choose a regular file."))
+    Err(invalid("core.not_regular_file", "Choose a regular file."))
 }
 
 pub(super) fn check_writable(file: &File) -> io::Result<()> {
     let meta = file.metadata()?;
     if meta.permissions().readonly() {
-        return Err(io::Error::new(
+        return Err(problem(
             io::ErrorKind::PermissionDenied,
+            "core.read_only",
             "The file is read-only.",
         ));
     }
     if meta.nlink() != 1 || meta.mode() & 0o6000 != 0 {
         return Err(invalid(
+            "core.hard_links",
             "Cannot safely save a file with multiple hard links or special permission bits.",
         ));
     }
@@ -55,6 +61,7 @@ pub(super) fn check_writable(file: &File) -> io::Result<()> {
         Err(e) => return Err(e.into()),
         Ok(_) => {
             return Err(invalid(
+                "core.linux_capabilities",
                 "Cannot save this file because writing to it would clear its Linux capabilities.",
             ));
         }

@@ -1,4 +1,5 @@
 use super::{DocumentTab, Editor};
+use crate::i18n::{t, tf};
 use gpui_kit::{
     component::{
         input::{Copy, Cut, Editor as CodeEditor, Paste, Redo, SelectAll, Undo},
@@ -17,7 +18,7 @@ impl Editor {
                 CodeEditor::new(&buffer)
                     .h(relative(1.))
                     .w_full()
-                    .aria_label(format!("Edit {path}"))
+                    .aria_label(tf("editor.edit_label", &[("path", path)]))
                     .readonly(self.confirming.is_some())
                     // Keep Kit's right-click caret placement. The surrounding
                     // themed popup supplies the commands in place of its native menu.
@@ -37,14 +38,14 @@ impl Editor {
                         .and_then(|item| item.text())
                         .is_some_and(|text| !text.is_empty());
                 menu.action_context(buffer.focus_handle(cx))
-                    .menu_with_enable("Undo", Box::new(Undo), editable)
-                    .menu_with_enable("Redo", Box::new(Redo), editable)
+                    .menu_with_enable(t("editor.undo"), Box::new(Undo), editable)
+                    .menu_with_enable(t("editor.redo"), Box::new(Redo), editable)
                     .separator()
-                    .menu_with_enable("Cut", Box::new(Cut), editable && copyable)
-                    .menu_with_enable("Copy", Box::new(Copy), copyable)
-                    .menu_with_enable("Paste", Box::new(Paste), can_paste)
+                    .menu_with_enable(t("editor.cut"), Box::new(Cut), editable && copyable)
+                    .menu_with_enable(t("editor.copy"), Box::new(Copy), copyable)
+                    .menu_with_enable(t("editor.paste"), Box::new(Paste), can_paste)
                     .separator()
-                    .menu_with_enable("Select All", Box::new(SelectAll), has_text)
+                    .menu_with_enable(t("editor.select_all"), Box::new(SelectAll), has_text)
             })
     }
 }
@@ -65,13 +66,13 @@ pub(super) fn tab_menu(
             let path = path.clone();
             let owner = owner.clone();
             menu.item(
-                PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
+                PopupMenuItem::new(t("assets.copy_path")).on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                 }),
             )
             .separator()
             .item(
-                PopupMenuItem::new("Close Tab")
+                PopupMenuItem::new(t("editor.close_tab"))
                     .disabled(!can_close)
                     .on_click(move |_, window, cx| {
                         let _ = owner.update(cx, |editor, cx| {

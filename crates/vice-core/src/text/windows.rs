@@ -1,4 +1,5 @@
 use super::invalid;
+use crate::problem::problem;
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
@@ -54,8 +55,9 @@ fn check_name(name: &OsStr) -> io::Result<()> {
             n.len() == 1 && n.as_bytes()[0].is_ascii_digit() || matches!(n, "¹" | "²" | "³")
         })
     {
-        return Err(io::Error::new(
+        return Err(problem(
             io::ErrorKind::InvalidInput,
+            "core.device_name",
             "Choose a regular filename. Device names, aliases, and alternate data streams are unsupported.",
         ));
     }
@@ -67,7 +69,10 @@ pub(super) fn open(root: &Path, relative: &Path, write: bool) -> io::Result<File
     let volume = root.ancestors().last().unwrap();
     if !matches!(volume.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)))
     {
-        return Err(invalid("The project must be on a regular disk volume."));
+        return Err(invalid(
+            "core.volume_kind",
+            "The project must be on a regular disk volume.",
+        ));
     }
     let mut units = Vec::new();
     for part in path
@@ -76,7 +81,10 @@ pub(super) fn open(root: &Path, relative: &Path, write: bool) -> io::Result<File
         .components()
     {
         let Component::Normal(name) = part else {
-            return Err(invalid("The path must be inside the project."));
+            return Err(invalid(
+                "core.outside_project",
+                "The path must be inside the project.",
+            ));
         };
         check_name(name)?;
         if !units.is_empty() {
@@ -84,13 +92,17 @@ pub(super) fn open(root: &Path, relative: &Path, write: bool) -> io::Result<File
         }
         units.extend(name.encode_wide());
     }
-    let len = u16::try_from(units.len() * 2).map_err(|_| invalid("The file path is too long."))?;
+    let len = u16::try_from(units.len() * 2)
+        .map_err(|_| invalid("core.path_too_long", "The file path is too long."))?;
     let volume = OpenOptions::new()
         .access_mode(FILE_TRAVERSE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(volume)?;
     if crate::project::is_link(&volume.metadata()?) {
-        return Err(invalid("The volume root is a reparse point."));
+        return Err(invalid(
+            "core.volume_reparse",
+            "The volume root is a reparse point.",
+        ));
     }
     let name = UNICODE_STRING {
         Length: len,
@@ -118,6 +130,7 @@ pub(super) fn open(root: &Path, relative: &Path, write: bool) -> io::Result<File
     };
     if status == STATUS_REPARSE_POINT_ENCOUNTERED {
         return Err(invalid(
+            "core.path_link",
             "The project path contains a link or reparse point.",
         ));
     }
@@ -138,6 +151,7 @@ pub(super) fn check_writable(file: &File) -> io::Result<()> {
     }
     if info.nNumberOfLinks != 1 {
         return Err(invalid(
+            "core.hard_links",
             "Cannot safely save a file with multiple hard links.",
         ));
     }

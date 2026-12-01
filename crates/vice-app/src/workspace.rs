@@ -1,8 +1,9 @@
 use crate::{
     browser::{Checksum, Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
+    i18n::{t, tf},
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, row_height, size, ui_font},
-    views::action,
+    views::{action, game_label},
 };
 use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
@@ -48,12 +49,14 @@ fn entry_context_menu(
     row.context_menu(move |menu, window, _| {
         let target = path.clone();
         let menu = match kind {
-            EntryKind::Directory => menu.item(PopupMenuItem::new("Open Folder").on_click(
-                window.listener_for(&owner, move |shell, _, window, cx| {
-                    shell.navigate(target.clone(), window, cx)
-                }),
-            )),
-            EntryKind::File => menu.item(PopupMenuItem::new("Open as Text").on_click(
+            EntryKind::Directory => {
+                menu.item(PopupMenuItem::new(t("assets.open_folder")).on_click(
+                    window.listener_for(&owner, move |shell, _, window, cx| {
+                        shell.navigate(target.clone(), window, cx)
+                    }),
+                ))
+            }
+            EntryKind::File => menu.item(PopupMenuItem::new(t("assets.open_text")).on_click(
                 window.listener_for(&owner, move |shell, _, window, cx| {
                     shell.open_text(target.clone(), window, cx)
                 }),
@@ -62,7 +65,7 @@ fn entry_context_menu(
         };
         let copy = relative_path(&path);
         menu.item(
-            PopupMenuItem::new("Copy Relative Path").on_click(move |_, _, cx| {
+            PopupMenuItem::new(t("assets.copy_path")).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
             }),
         )
@@ -72,20 +75,26 @@ fn entry_context_menu(
 
 fn kind(entry: &Entry) -> String {
     match entry.kind {
-        EntryKind::Directory => "Folder".into(),
-        EntryKind::Link => "Link".into(),
-        EntryKind::Unavailable => "Unknown".into(),
+        EntryKind::Directory => t("kind.folder"),
+        EntryKind::Link => t("kind.link"),
+        EntryKind::Unavailable => t("kind.unknown"),
         EntryKind::File => entry
             .relative
             .extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_uppercase())
-            .unwrap_or_else(|| "File".into()),
+            .unwrap_or_else(|| t("kind.file")),
     }
 }
 fn item_count(count: usize) -> String {
-    let unit = if count == 1 { "item" } else { "items" };
-    format!("{count} {unit}")
+    tf(
+        if count == 1 {
+            "assets.count_one"
+        } else {
+            "assets.count_many"
+        },
+        &[("count", &count.to_string())],
+    )
 }
 fn bytes(value: Option<u64>) -> String {
     match value {
@@ -145,7 +154,7 @@ fn meta(value: String) -> Div {
         .child(value)
 }
 /// A small muted heading that opens a group of related fields.
-fn section_label(label: &'static str, ink: Ink) -> Div {
+fn section_label(label: String, ink: Ink) -> Div {
     div()
         .text_size(px(size::META))
         .line_height(px(size::META_LINE))
@@ -267,14 +276,15 @@ fn sort_header(
     let active = shell.browser.sort_column == column;
     let direction = shell.browser.sort_direction;
     let state = match (active, direction) {
-        (true, SortDirection::Ascending) => "ascending",
-        (true, SortDirection::Descending) => "descending",
-        (false, _) => "unsorted",
+        (true, SortDirection::Ascending) => t("column.ascending"),
+        (true, SortDirection::Descending) => t("column.descending"),
+        (false, _) => t("column.unsorted"),
     };
+    let label = t(label);
     let accessible_label = if column == SortColumn::Modified {
-        format!("Sort by modification time in UTC, {state}")
+        tf("column.sort_modified", &[("state", &state)])
     } else {
-        format!("Sort by {label}, {state}")
+        tf("column.sort", &[("column", &label), ("state", &state)])
     };
     let indicator = active.then(|| {
         icon(
@@ -332,19 +342,30 @@ impl Shell {
         if self.browser.filter().is_empty() {
             total
         } else {
-            format!("{} of {total}", self.browser.visible_len())
+            tf(
+                "assets.count_filtered",
+                &[
+                    ("visible", &self.browser.visible_len().to_string()),
+                    ("total", &total),
+                ],
+            )
         }
     }
 
     pub fn scope(&self) -> String {
         match self.browser.folders.get(&self.browser.current) {
-            Some(Directory::Ready(rows)) => format!(
-                "Current folder · {}, {} selected",
-                self.asset_count(rows.len()),
-                usize::from(self.browser.selected.is_some())
+            Some(Directory::Ready(rows)) => tf(
+                "status.scope",
+                &[
+                    ("count", &self.asset_count(rows.len())),
+                    (
+                        "selected",
+                        &usize::from(self.browser.selected.is_some()).to_string(),
+                    ),
+                ],
             ),
-            Some(Directory::Failed(_)) => "Couldn’t read folder".into(),
-            _ => "Loading folder…".into(),
+            Some(Directory::Failed(_)) => t("status.read_failed"),
+            _ => t("status.loading"),
         }
     }
 
@@ -383,7 +404,7 @@ impl Shell {
             TreeRowKind::Loading => {
                 return row
                     .text_color(ink.quiet)
-                    .child(div().pl(px(22.)).child("Loading folder…"))
+                    .child(div().pl(px(22.)).child(t("pane.loading")))
                     .into_any_element();
             }
             TreeRowKind::Retry => {
@@ -392,7 +413,7 @@ impl Shell {
                     .child(
                         action(
                             SharedString::from(format!("retry-dir:{}", path.display())),
-                            "Read failed · Retry",
+                            t("pane.read_failed_retry"),
                             cx,
                             move |shell, _, cx| {
                                 shell.browser.folders.remove(&retry);
@@ -426,9 +447,9 @@ impl Shell {
                 IconName::ChevronRight
             },
             if expanded {
-                format!("Collapse {label}")
+                tf("pane.collapse_named", &[("name", &label)])
             } else {
-                format!("Expand {label}")
+                tf("pane.expand_named", &[("name", &label)])
             },
             cx,
             move |shell, _, cx| {
@@ -647,16 +668,21 @@ impl Shell {
                 bar(ink)
                     .when(show_tree_button, |bar| {
                         bar.child(
-                            action("reveal-tree", "Folders", cx, move |shell, window, cx| {
-                                if shell.hide_tree && wide_tree {
-                                    shell.hide_tree = false;
-                                    window.focus(&shell.list_focus, cx);
-                                } else {
-                                    shell.compact_pane = CompactPane::Tree;
-                                    window.focus(&shell.inspector_focus, cx);
-                                }
-                                cx.notify();
-                            })
+                            action(
+                                "reveal-tree",
+                                t("pane.folders"),
+                                cx,
+                                move |shell, window, cx| {
+                                    if shell.hide_tree && wide_tree {
+                                        shell.hide_tree = false;
+                                        window.focus(&shell.list_focus, cx);
+                                    } else {
+                                        shell.compact_pane = CompactPane::Tree;
+                                        window.focus(&shell.inspector_focus, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )
                             .ghost()
                             .compact()
                             .small()
@@ -668,7 +694,7 @@ impl Shell {
                         utility(
                             "parent",
                             IconName::ArrowUp,
-                            "Up One Level (Backspace)",
+                            t("assets.up"),
                             cx,
                             move |shell, window, cx| shell.navigate(target.clone(), window, cx),
                         )
@@ -685,14 +711,14 @@ impl Shell {
                     .child(utility(
                         "filter-assets",
                         IconName::Search,
-                        "Filter filenames in this folder (Ctrl+F)",
+                        t("assets.filter"),
                         cx,
                         |shell, window, cx| shell.focus_asset_filter(window, cx),
                     ))
                     .child(utility(
                         "refresh",
                         IconName::RefreshCw,
-                        "Refresh",
+                        t("assets.refresh"),
                         cx,
                         |shell, _, cx| shell.refresh(cx),
                     ))
@@ -700,7 +726,7 @@ impl Shell {
                         bar.child(utility(
                             "properties",
                             IconName::PanelRightOpen,
-                            "Properties",
+                            t("pane.properties"),
                             cx,
                             move |shell, window, cx| {
                                 if wide {
@@ -732,7 +758,7 @@ impl Shell {
                         .child(
                             Input::new(&filter.input)
                                 .id("asset-filter-input")
-                                .aria_label("Filter filenames in this folder")
+                                .aria_label(t("assets.filter_label"))
                                 .small()
                                 .flex_1()
                                 .min_w_0(),
@@ -740,21 +766,22 @@ impl Shell {
                         .child(utility(
                             "close-filter",
                             IconName::Close,
-                            "Clear and close filter (Esc)",
+                            t("assets.filter_close"),
                             cx,
                             |shell, window, cx| shell.close_asset_filter(window, cx),
                         )),
                 )
             });
         let header = table_row(
-            sort_header(self, "Name", "sort-name", SortColumn::Name, ink, cx).overflow_hidden(),
-            sort_header(self, "Type", "sort-type", SortColumn::Type, ink, cx)
+            sort_header(self, "column.name", "sort-name", SortColumn::Name, ink, cx)
+                .overflow_hidden(),
+            sort_header(self, "column.type", "sort-type", SortColumn::Type, ink, cx)
                 .debug_selector(|| "header-kind".into()),
-            sort_header(self, "Size", "sort-size", SortColumn::Size, ink, cx),
+            sort_header(self, "column.size", "sort-size", SortColumn::Size, ink, cx),
             show_time.then(|| {
                 sort_header(
                     self,
-                    "Modified",
+                    "column.modified",
                     "sort-modified",
                     SortColumn::Modified,
                     ink,
@@ -796,15 +823,15 @@ impl Shell {
                 notice(ink)
                     .text_color(ink.quiet)
                     .child(if entries.is_empty() {
-                        "This folder is empty. Add files in File Explorer, then refresh."
+                        t("assets.empty")
                     } else {
-                        "No filenames in this folder match the filter."
+                        t("assets.no_match")
                     })
                     .child(div().child(if entries.is_empty() {
                         command(
                             "empty-refresh",
                             IconName::RefreshCw,
-                            "Refresh",
+                            t("assets.refresh"),
                             cx,
                             |shell, _, cx| shell.refresh(cx),
                         )
@@ -812,7 +839,7 @@ impl Shell {
                         command(
                             "empty-clear-filter",
                             IconName::Close,
-                            "Clear Filter",
+                            t("assets.clear_filter"),
                             cx,
                             |shell, window, cx| shell.close_asset_filter(window, cx),
                         )
@@ -832,11 +859,11 @@ impl Shell {
                 .child(div().child(command(
                     "retry",
                     IconName::RefreshCw,
-                    "Retry",
+                    t("assets.retry"),
                     cx,
                     |shell, _, cx| shell.refresh(cx),
                 ))),
-            _ => notice(ink).text_color(ink.quiet).child("Loading folder…"),
+            _ => notice(ink).text_color(ink.quiet).child(t("pane.loading")),
         };
         let owner = cx.entity();
         body.child(
@@ -844,7 +871,7 @@ impl Shell {
                 .id("asset-focus")
                 .test_support()
                 .role(Role::ListBox)
-                .aria_label("Assets")
+                .aria_label(t("assets.list_label"))
                 .track_focus(&self.list_focus)
                 .tab_stop(true)
                 .flex_1()
@@ -893,7 +920,7 @@ impl Shell {
                 .child(contents)
                 .context_menu(move |menu, window, _| {
                     menu.item(
-                        PopupMenuItem::new("Refresh").on_click(
+                        PopupMenuItem::new(t("assets.refresh")).on_click(
                             window.listener_for(&owner, |shell, _, _, cx| shell.refresh(cx)),
                         ),
                     )
@@ -912,13 +939,13 @@ impl Shell {
         let status = match state {
             Checksum::Idle => div()
                 .text_color(ink.quiet)
-                .child("Not calculated. Hashing reads every byte on disk.")
+                .child(t("sha.idle"))
                 .into_any_element(),
             Checksum::Calculating(_) => div()
                 .id("sha256-status")
                 .role(Role::Status)
                 .text_color(ink.quiet)
-                .child("Calculating…")
+                .child(t("sha.calculating"))
                 .into_any_element(),
             Checksum::Failed(reason) => div()
                 .id("sha256-error")
@@ -950,7 +977,7 @@ impl Shell {
             commands = commands.child(command(
                 "copy-sha256",
                 IconName::Copy,
-                "Copy SHA-256",
+                t("sha.copy"),
                 cx,
                 |shell, _, cx| {
                     if let Checksum::Ready(value) = &shell.browser.checksum {
@@ -964,25 +991,29 @@ impl Shell {
                 command(
                     "cancel-sha256",
                     IconName::Close,
-                    "Cancel",
+                    t("sha.cancel"),
                     cx,
                     |shell, _, cx| {
                         shell.browser.checksum = Checksum::Idle;
                         cx.notify();
                     },
                 )
-                .accessibility_label("Cancel SHA-256 calculation"),
+                .accessibility_label(t("sha.cancel_label")),
             )
         } else {
             let (label, glyph) = match state {
-                Checksum::Ready(_) => ("Recalculate", IconName::RefreshCw),
-                Checksum::Failed(_) => ("Retry", IconName::RefreshCw),
-                _ => ("Calculate", IconName::Play),
+                Checksum::Ready(_) => (t("sha.recalculate"), IconName::RefreshCw),
+                Checksum::Failed(_) => (t("sha.retry"), IconName::RefreshCw),
+                _ => (t("sha.calculate"), IconName::Play),
             };
-            let button = command("calculate-sha256", glyph, label, cx, |shell, _, cx| {
-                shell.calculate_sha256(cx)
-            })
-            .accessibility_label(format!("{label} SHA-256"));
+            let button = command(
+                "calculate-sha256",
+                glyph,
+                label.clone(),
+                cx,
+                |shell, _, cx| shell.calculate_sha256(cx),
+            )
+            .accessibility_label(tf("sha.action_label", &[("action", &label)]));
             // Calculate is the pane's next step until a digest exists.
             commands.child(if matches!(state, Checksum::Idle) {
                 button.primary()
@@ -991,7 +1022,7 @@ impl Shell {
             })
         };
         section(ink)
-            .child(section_label("SHA-256", ink))
+            .child(section_label(t("sha.title"), ink))
             .child(status)
             .child(commands)
     }
@@ -1013,12 +1044,12 @@ impl Shell {
         let file = entry_kind == EntryKind::File;
         let kind_label = match entry {
             Some(e) if e.kind == EntryKind::File && e.relative.extension().is_some() => {
-                format!("{} file", kind(e))
+                tf("kind.typed_file", &[("type", &kind(e))])
             }
             Some(e) => kind(e),
-            None => "Current folder".into(),
+            None => t("kind.current_folder"),
         };
-        let field = |label: &'static str, value: String| {
+        let field = |label: String, value: String| {
             div()
                 .w_full()
                 .flex()
@@ -1037,27 +1068,29 @@ impl Shell {
         };
         panel(ink)
             .child(
-                bar(ink).child(div().flex_1().child("Properties")).child(
-                    utility(
-                        "hide-inspector",
-                        IconName::PanelRightClose,
-                        if wide {
-                            "Hide Properties"
-                        } else {
-                            "Back to Assets"
-                        },
-                        cx,
-                        move |shell, window, cx| {
-                            if wide {
-                                shell.hide_inspector = true;
-                            }
-                            shell.compact_pane = CompactPane::Content;
-                            window.focus(&shell.list_focus, cx);
-                            cx.notify();
-                        },
-                    )
-                    .track_focus(&self.inspector_focus),
-                ),
+                bar(ink)
+                    .child(div().flex_1().child(t("pane.properties")))
+                    .child(
+                        utility(
+                            "hide-inspector",
+                            IconName::PanelRightClose,
+                            t(if wide {
+                                "pane.hide_properties"
+                            } else {
+                                "pane.back_to_assets"
+                            }),
+                            cx,
+                            move |shell, window, cx| {
+                                if wide {
+                                    shell.hide_inspector = true;
+                                }
+                                shell.compact_pane = CompactPane::Content;
+                                window.focus(&shell.list_focus, cx);
+                                cx.notify();
+                            },
+                        )
+                        .track_focus(&self.inspector_focus),
+                    ),
             )
             .child(
                 div()
@@ -1100,7 +1133,7 @@ impl Shell {
                     )
                     .child(
                         section(ink)
-                            .child(section_label("Location", ink))
+                            .child(section_label(t("props.location"), ink))
                             .child(
                                 meta(relative)
                                     .debug_selector(|| "inspector-relative".into())
@@ -1111,7 +1144,7 @@ impl Shell {
                             .child(div().flex().mx(px(-6.)).child(command(
                                 "copy-relative",
                                 IconName::Copy,
-                                "Copy Relative Path",
+                                t("assets.copy_path"),
                                 cx,
                                 move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
@@ -1121,17 +1154,17 @@ impl Shell {
                     .when_some(entry, |body, entry| {
                         body.child(
                             section(ink)
-                                .child(section_label("Details", ink))
+                                .child(section_label(t("props.details"), ink))
                                 .when(entry.kind == EntryKind::File, |rows| {
                                     rows.when_some(entry.relative.extension(), |rows, ext| {
                                         rows.child(field(
-                                            "Extension",
+                                            t("props.extension"),
                                             format!(".{}", ext.to_string_lossy()),
                                         ))
                                     })
-                                    .child(field("Size", bytes(entry.bytes)))
+                                    .child(field(t("props.size"), bytes(entry.bytes)))
                                     .child(field(
-                                        "Bytes",
+                                        t("props.bytes"),
                                         entry
                                             .bytes
                                             .map(|n| format!("{n} B"))
@@ -1139,7 +1172,7 @@ impl Shell {
                                     ))
                                 })
                                 .child(field(
-                                    "Modified",
+                                    t("props.modified"),
                                     modified(entry.modified, "%Y-%m-%d %H:%M UTC"),
                                 ))
                                 .children(entry.metadata_error.as_ref().map(|err| {
@@ -1158,7 +1191,7 @@ impl Shell {
                                         .child(
                                             div()
                                                 .min_w_0()
-                                                .child(format!("Couldn’t read properties: {err}")),
+                                                .child(tf("props.read_error", &[("reason", err)])),
                                         )
                                 })),
                         )
@@ -1167,7 +1200,7 @@ impl Shell {
                                 .child(section(ink).child(div().flex().mx(px(-6.)).child(command(
                                     "open-text",
                                     IconName::FileText,
-                                    "Open as Text",
+                                    t("assets.open_text"),
                                     cx,
                                     |shell, window, cx| shell.open_selected_text(window, cx),
                                 ))))
@@ -1181,14 +1214,19 @@ impl Shell {
         panel(ink)
             .child(
                 bar(ink)
-                    .child(div().flex_1().child("Folders"))
+                    .child(div().flex_1().child(t("pane.folders")))
                     .when(narrow, |head| {
                         head.child(
-                            action("hide-tree", "Back to Assets", cx, |shell, window, cx| {
-                                shell.compact_pane = CompactPane::Content;
-                                window.focus(&shell.list_focus, cx);
-                                cx.notify();
-                            })
+                            action(
+                                "hide-tree",
+                                t("pane.back_to_assets"),
+                                cx,
+                                |shell, window, cx| {
+                                    shell.compact_pane = CompactPane::Content;
+                                    window.focus(&shell.list_focus, cx);
+                                    cx.notify();
+                                },
+                            )
                             .ghost()
                             .compact()
                             .small()
@@ -1199,7 +1237,7 @@ impl Shell {
                         head.child(utility(
                             "hide-folders",
                             IconName::PanelLeftClose,
-                            "Hide Folders",
+                            t("pane.hide_folders"),
                             cx,
                             |shell, window, cx| {
                                 shell.hide_tree = true;
@@ -1246,18 +1284,21 @@ impl Shell {
                         .text_size(px(22.))
                         .line_height(px(28.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(game.label()),
+                        .child(game_label(game)),
                 )
-                .children(game.note().map(|note| {
+                .children(crate::views::game_note(game).map(|note| {
                     div()
                         .text_size(px(size::META))
                         .line_height(px(size::META_LINE))
                         .text_color(ink.quiet)
                         .child(note)
                 }))
-                .child(div().mt(px(12.)).text_color(ink.quiet).child(
-                    "Create a project folder for this game, or open an existing project file.",
-                ))
+                .child(
+                    div()
+                        .mt(px(12.))
+                        .text_color(ink.quiet)
+                        .child(t("home.game_intro")),
+                )
                 .child(div().mt(px(16.)).child(self.project_actions(cx)))
                 .into_any_element();
         }
@@ -1303,9 +1344,9 @@ impl Shell {
                 bar(ink)
                     .bg(ink.panel)
                     .child(div().flex_1().child(if self.show_editor {
-                        "Text Editor"
+                        t("pane.text_editor")
                     } else {
-                        "Assets"
+                        t("pane.assets")
                     }))
                     .child(command(
                         "switch-surface",
@@ -1314,11 +1355,11 @@ impl Shell {
                         } else {
                             IconName::FileText
                         },
-                        if self.show_editor {
-                            "Back to Assets"
+                        t(if self.show_editor {
+                            "pane.back_to_assets"
                         } else {
-                            "Back to Editor"
-                        },
+                            "pane.back_to_editor"
+                        }),
                         cx,
                         |shell, window, cx| shell.toggle_editor(window, cx),
                     )),

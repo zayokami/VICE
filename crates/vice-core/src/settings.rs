@@ -1,4 +1,4 @@
-use crate::Project;
+use crate::{Project, problem::problem_with};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
@@ -19,6 +19,9 @@ pub struct Preferences {
     /// Titles of the game sections collapsed on Home.
     #[serde(default)]
     pub collapsed_sections: Vec<String>,
+    /// The interface language tag, such as `zh-CN`. `None` follows the system.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl Default for Preferences {
@@ -30,6 +33,7 @@ impl Default for Preferences {
             inspector_width: default_inspector_width(),
             default_directory: None,
             collapsed_sections: Vec::new(),
+            language: None,
         }
     }
 }
@@ -96,9 +100,11 @@ impl SettingsStore {
         if let Some(version) = version
             && version != 1
         {
-            return Err(io::Error::new(
+            return Err(problem_with(
                 io::ErrorKind::InvalidData,
+                "core.storage_version",
                 format!("Unsupported storage format version {version}."),
+                vec![("version", version.to_string())],
             ));
         }
         Ok(record?.data)

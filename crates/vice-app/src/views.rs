@@ -1,5 +1,6 @@
 use crate::{
     FilterAssets, NewProject, OpenProject,
+    i18n::{self, Language, t, tf},
     shell::{Feedback, Page, Recovery, Shell},
     style::{Ink, apply_theme, meta_font, size, ui_font},
 };
@@ -54,7 +55,7 @@ fn section_title(label: &str) -> Div {
 }
 
 /// A group heading with an optional quiet note on the right.
-fn group_heading(label: &str, note: Option<&'static str>, ink: Ink) -> Div {
+fn group_heading(label: &str, note: Option<String>, ink: Ink) -> Div {
     div()
         .flex()
         .items_baseline()
@@ -73,6 +74,46 @@ fn group_heading(label: &str, note: Option<&'static str>, ink: Ink) -> Div {
 #[unsafe(export_name = "KMFDM better than the best")]
 fn divider(ink: Ink) -> Div {
     div().flex_none().w(px(1.)).h(px(16.)).bg(ink.line)
+}
+
+/// The saved id of the Home section that lists single titles.
+const OTHER_GAMES: &str = "other";
+
+/// A game's display title. Published titles stay as released; only Other Game translates.
+pub(crate) fn game_label(game: Game) -> String {
+    match game {
+        Game::Generic => t("game.other"),
+        _ => game.label().to_owned(),
+    }
+}
+
+fn game_short_label(game: Game) -> String {
+    match game {
+        Game::Generic => t("game.other"),
+        _ => game.short_label().to_owned(),
+    }
+}
+
+pub(crate) fn game_note(game: Game) -> Option<String> {
+    let key = match game {
+        Game::GtaIv => "game.note.gta_iv",
+        Game::Rdr => "game.note.rdr",
+        Game::GtaVi => "game.note.gta_vi",
+        Game::Generic => "game.note.generic",
+        _ => return None,
+    };
+    Some(t(key))
+}
+
+/// The display name of a Home section, keyed by the series name or `OTHER_GAMES`.
+fn section_name(section: &str) -> String {
+    match section {
+        "Grand Theft Auto" => t("game.series.gta"),
+        "Red Dead Redemption" => t("game.series.rdr"),
+        "Max Payne" => t("game.series.mp"),
+        OTHER_GAMES => t("home.other_games"),
+        other => other.to_owned(),
+    }
 }
 
 pub(crate) fn action(
@@ -145,15 +186,15 @@ impl Shell {
             )
             .child(divider(ink))
             .child(div().w(px(8.)));
-        for (page, label) in [
-            (Page::Home, "Home"),
-            (Page::Workspace, "Workspace"),
-            (Page::Projects, "Projects"),
+        for (page, id, key) in [
+            (Page::Home, "Home", "nav.home"),
+            (Page::Workspace, "Workspace", "nav.workspace"),
+            (Page::Projects, "Projects", "nav.projects"),
         ] {
             let selected = self.page == page;
             let enabled = self.can_navigate_to(page);
             let inset = px(if width < 760. { 8. } else { 10. });
-            let button = action(label, label, cx, move |shell, window, cx| {
+            let button = action(id, t(key), cx, move |shell, window, cx| {
                 shell.navigate_to(page, window, cx)
             })
             .ghost()
@@ -217,11 +258,14 @@ impl Shell {
                         )
                     })
                     .child(
-                        action("close-project", "Close Project", cx, |shell, _, cx| {
-                            shell.close(cx)
-                        })
-                        .accessibility_label("Close Project")
-                        .tooltip(format!("Close {}", project.name))
+                        action(
+                            "close-project",
+                            t("nav.close_project"),
+                            cx,
+                            |shell, _, cx| shell.close(cx),
+                        )
+                        .accessibility_label(t("nav.close_project"))
+                        .tooltip(tf("nav.close_named", &[("name", &project.name)]))
                         .ghost()
                         .small()
                         .occlude()
@@ -233,8 +277,8 @@ impl Shell {
             .child(divider(ink))
             .child(
                 Button::new("Settings")
-                    .accessibility_label("Settings")
-                    .tooltip("Settings")
+                    .accessibility_label(t("nav.settings"))
+                    .tooltip(t("nav.settings"))
                     .tab_stop(true)
                     .ghost()
                     .occlude()
@@ -274,23 +318,23 @@ impl Shell {
                 .opacity(0.75)
                 .child(keys)
         };
-        let open = action("open", "Open Project", cx, |shell, _, cx| {
+        let open = action("open", t("project.open"), cx, |shell, _, cx| {
             shell.pick(false, cx)
         })
         .icon(icon(OPEN, size::ICON))
         .h(px(32.))
         .px(px(12.))
-        .tooltip("Open a project file · Ctrl+O")
+        .tooltip(t("project.open_tip"))
         .child(shortcut("Ctrl+O"))
         // Opening is the first step on Home until a project is active.
         .when(home && self.project.is_none(), |b| b.primary());
-        let new = action("new", "New Project", cx, |shell, _, cx| {
+        let new = action("new", t("project.new"), cx, |shell, _, cx| {
             shell.pick(true, cx)
         })
         .icon(icon("icons/plus.svg", size::ICON))
         .h(px(32.))
         .px(px(12.))
-        .tooltip("Create a project in a new folder · Ctrl+Shift+N")
+        .tooltip(t("project.new_tip"))
         .child(shortcut("Ctrl+Shift+N"))
         .when(starting, |b| b.primary());
         div()
@@ -300,13 +344,13 @@ impl Shell {
             .gap(px(8.))
             .when_some(self.project.as_ref().filter(|_| home), |row, project| {
                 row.child(
-                    action("resume", "Resume Project", cx, |shell, window, cx| {
+                    action("resume", t("project.resume"), cx, |shell, window, cx| {
                         shell.navigate_to(Page::Workspace, window, cx)
                     })
                     .primary()
                     .h(px(32.))
                     .px(px(12.))
-                    .tooltip(format!("Resume {}", project.name))
+                    .tooltip(tf("project.resume_named", &[("name", &project.name)]))
                     .child(icon(NEXT, size::ICON_SMALL)),
                 )
             })
@@ -316,8 +360,8 @@ impl Shell {
 
     fn recent_projects(&self, home: bool, ink: Ink, cx: &Context<Self>) -> Div {
         let list = div().flex().flex_col().child(group_heading(
-            "Recent Projects",
-            (!self.history.is_empty()).then_some("Last action"),
+            &t("home.recent"),
+            (!self.history.is_empty()).then(|| t("home.last_action")),
             ink,
         ));
         if self.history.is_empty() {
@@ -327,7 +371,7 @@ impl Shell {
                     .border_t_1()
                     .border_color(ink.line)
                     .text_color(ink.quiet)
-                    .child("No recent projects. Open a project file or create a project to see it here."),
+                    .child(t("home.no_recent")),
             );
         }
         let mut rows = div()
@@ -354,7 +398,7 @@ impl Shell {
                 .min_w_0()
                 .h(px(48.))
                 .px(px(12.))
-                .accessibility_label(format!("Open {}", recent.name))
+                .accessibility_label(tf("project.open_named", &[("name", &recent.name)]))
                 .tooltip(recent.path.display().to_string())
                 .child(
                     div()
@@ -384,7 +428,11 @@ impl Shell {
                                 .flex_none()
                                 .text_size(px(size::META))
                                 .text_color(ink.quiet)
-                                .child(if recent.created { "Created" } else { "Opened" }),
+                                .child(t(if recent.created {
+                                    "project.created"
+                                } else {
+                                    "project.opened"
+                                })),
                         )
                         .child(icon(NEXT, size::ICON_SMALL).text_color(ink.quiet)),
                 )
@@ -407,14 +455,17 @@ impl Shell {
                     .child(item)
                     .when(!home, |row| {
                         row.child(
-                            action(("forget", index), "Remove", cx, move |shell, _, cx| {
-                                shell.forget(index, cx)
-                            })
+                            action(
+                                ("forget", index),
+                                t("project.remove"),
+                                cx,
+                                move |shell, _, cx| shell.forget(index, cx),
+                            )
                             .compact()
                             .ghost()
                             .small()
                             .mr(px(8.))
-                            .tooltip("Remove from recent projects. Project files stay on disk."),
+                            .tooltip(t("project.remove_tip")),
                         )
                     }),
             );
@@ -433,14 +484,15 @@ impl Shell {
             Game::GtaVi => "game-gta-vi",
             Game::Generic => "game-generic",
         };
-        let label = match game.note() {
-            Some(note) => format!("{}, {note}", game.label()),
-            None => game.label().to_owned(),
+        let note = game_note(game);
+        let label = match &note {
+            Some(note) => format!("{}, {note}", game_label(game)),
+            None => game_label(game),
         };
         let selected = self.selected_game == Some(game);
         Button::new(id)
             .accessibility_label(label)
-            .tooltip(game.label())
+            .tooltip(game_label(game))
             .tab_stop(true)
             .ghost()
             .toggled(selected)
@@ -461,12 +513,12 @@ impl Shell {
                             .text_color(ink.text)
                             .when(selected, |label| label.font_weight(FontWeight::SEMIBOLD))
                             .child(if grouped {
-                                game.short_label()
+                                game_short_label(game)
                             } else {
-                                game.label()
+                                game_label(game)
                             }),
                     )
-                    .children(game.note().map(|note| {
+                    .children(note.map(|note| {
                         div()
                             .min_w_0()
                             .truncate()
@@ -490,29 +542,34 @@ impl Shell {
     /// One franchise: a level-2 title over its games. Single titles go untitled.
     fn franchise(
         &self,
-        title: Option<&'static str>,
+        key: Option<&'static str>,
         games: &[Game],
         ink: Ink,
         cx: &Context<Self>,
     ) -> Div {
-        let collapsed = title.is_some_and(|title| {
+        let collapsed = key.is_some_and(|section| {
             self.prefs
                 .collapsed_sections
                 .iter()
-                .any(|section| section == title)
+                .any(|saved| saved == section)
         });
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .children(title.map(|title| {
+            .children(key.map(|section| {
                 let count = games.len();
-                Button::new(SharedString::from(format!("section:{title}")))
+                let title = section_name(section);
+                Button::new(SharedString::from(format!("section:{section}")))
                     .ghost()
                     .tab_stop(true)
                     .aria_expanded(!collapsed)
-                    .accessibility_label(title)
-                    .tooltip(if collapsed { "Expand" } else { "Collapse" })
+                    .accessibility_label(title.clone())
+                    .tooltip(t(if collapsed {
+                        "home.expand"
+                    } else {
+                        "home.collapse"
+                    }))
                     .h(px(32.))
                     .mx(px(-8.))
                     .px(px(8.))
@@ -534,15 +591,19 @@ impl Shell {
                                 .text_color(ink.quiet),
                             )
                             .child(
-                                section_title(title)
-                                    .debug_selector(move || format!("section-title:{title}")),
+                                section_title(&title)
+                                    .debug_selector(move || format!("section-title:{section}")),
                             )
                             .when(collapsed, |row| {
                                 row.child(
                                     div().text_size(px(size::META)).text_color(ink.quiet).child(
-                                        format!(
-                                            "{count} {}",
-                                            if count == 1 { "game" } else { "games" }
+                                        tf(
+                                            if count == 1 {
+                                                "home.game_count_one"
+                                            } else {
+                                                "home.game_count_many"
+                                            },
+                                            &[("count", &count.to_string())],
                                         ),
                                     ),
                                 )
@@ -550,10 +611,10 @@ impl Shell {
                     )
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         let sections = &mut shell.prefs.collapsed_sections;
-                        if let Some(index) = sections.iter().position(|section| section == title) {
+                        if let Some(index) = sections.iter().position(|saved| saved == section) {
                             sections.remove(index);
                         } else {
-                            sections.push(title.to_owned());
+                            sections.push(section.to_owned());
                         }
                         shell.save_prefs(cx);
                     }))
@@ -569,7 +630,7 @@ impl Shell {
                         .children(
                             games
                                 .iter()
-                                .map(|game| self.game_row(*game, game.series() == title, ink, cx)),
+                                .map(|game| self.game_row(*game, game.series() == key, ink, cx)),
                         ),
                 )
             })
@@ -601,7 +662,7 @@ impl Shell {
         for (title, games) in &franchises {
             sections = sections.child(self.franchise(Some(title), games, ink, cx));
         }
-        sections = sections.child(self.franchise(Some("Other Games"), &others, ink, cx));
+        sections = sections.child(self.franchise(Some(OTHER_GAMES), &others, ink, cx));
         div()
             .w_full()
             .max_w(px(704.))
@@ -611,12 +672,12 @@ impl Shell {
             .px(px(32.))
             .pt(px(if width >= 760. { 40. } else { 24. }))
             .pb(px(32.))
-            .child(page_title("Games", ink).debug_selector(|| "home-title".into()))
+            .child(page_title(&t("home.title"), ink).debug_selector(|| "home-title".into()))
             .child(
                 div()
                     .mt(px(8.))
                     .text_color(ink.quiet)
-                    .child("Choose a game to open its workspace. No game installation is needed."),
+                    .child(t("home.intro")),
             )
             .child(div().mt(px(24.)).child(sections))
             .child(div().mt(px(24.)).child(self.project_actions(cx)))
@@ -626,10 +687,14 @@ impl Shell {
     }
 
     fn projects(&self, ink: Ink, cx: &Context<Self>) -> Div {
-        let mut body = div().child(page_title("Projects", ink));
+        let mut body = div().child(page_title(&t("projects.title"), ink));
         if let Some(project) = &self.project {
             body = body
-                .child(div().mt(px(24.)).child(section_title("Current Project")))
+                .child(
+                    div()
+                        .mt(px(24.))
+                        .child(section_title(&t("projects.current"))),
+                )
                 .child(
                     preference_row(
                         div()
@@ -639,7 +704,7 @@ impl Shell {
                             .child(metadata(&project.root, ink)),
                         action(
                             "project-workspace",
-                            "Open Workspace",
+                            t("projects.open_workspace"),
                             cx,
                             |shell, window, cx| shell.navigate_to(Page::Workspace, window, cx),
                         ),
@@ -658,10 +723,27 @@ impl Shell {
     }
 
     fn settings(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let current = i18n::language();
+        let language = Language::ALL
+            .into_iter()
+            .fold(
+                RadioGroup::horizontal("language").flex_none().flex_wrap(),
+                |group, language| group.child(language.native_name()),
+            )
+            .selected_index(
+                Language::ALL
+                    .iter()
+                    .position(|language| *language == current),
+            )
+            .on_change(cx.listener(|shell, index, window, cx| {
+                if let Some(language) = Language::ALL.get(*index).copied() {
+                    shell.set_language(language, window, cx);
+                }
+            }));
         let theme = RadioGroup::horizontal("theme")
             .flex_none()
-            .child("Dark")
-            .child("Light")
+            .child(t("settings.dark"))
+            .child(t("settings.light"))
             .selected_index(Some(usize::from(!self.prefs.dark)))
             .on_change(cx.listener(|shell, index, window, cx| {
                 let dark = *index == 0;
@@ -673,8 +755,8 @@ impl Shell {
             }));
         let density = RadioGroup::horizontal("density")
             .flex_none()
-            .child("Standard")
-            .child("Compact")
+            .child(t("settings.standard"))
+            .child(t("settings.compact"))
             .selected_index(Some(usize::from(self.prefs.compact)))
             .on_change(cx.listener(|shell, index, _, cx| {
                 let compact = *index == 1;
@@ -692,23 +774,41 @@ impl Shell {
                 div()
                     .text_size(px(size::META))
                     .text_color(ink.quiet)
-                    .child("Home folder")
+                    .child(t("settings.home_folder"))
             });
-        div().child(page_title("Settings", ink)).child(
+        div().child(page_title(&t("settings.title"), ink)).child(
             div()
                 .mt(px(8.))
-                .child(preference_row("Theme", theme, ink).border_t_0())
+                .child(
+                    preference_row(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(t("settings.language"))
+                            .child(
+                                div()
+                                    .text_size(px(size::META))
+                                    .text_color(ink.quiet)
+                                    .child(t("settings.language_note")),
+                            ),
+                        language,
+                        ink,
+                    )
+                    .border_t_0(),
+                )
+                .child(preference_row(t("settings.theme"), theme, ink))
                 .child(preference_row(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child("File row spacing")
+                        .child(t("settings.spacing"))
                         .child(
                             div()
                                 .text_size(px(size::META))
                                 .text_color(ink.quiet)
-                                .child("Standard rows are 28 px tall, compact rows 24 px."),
+                                .child(t("settings.spacing_note")),
                         ),
                     density,
                     ink,
@@ -718,9 +818,9 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child("Default project location")
+                        .child(t("settings.location"))
                         .child(directory),
-                    action("folder", "Choose folder…", cx, |shell, _, cx| {
+                    action("folder", t("settings.choose_folder"), cx, |shell, _, cx| {
                         shell.pick_existing(true, cx)
                     }),
                     ink,
@@ -733,7 +833,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child("Local settings and project history")
+                        .child(t("settings.storage"))
                         .child(metadata(&self.store.0, ink)),
                 ),
         )
@@ -749,7 +849,7 @@ impl Shell {
                 actions = actions.child(
                     action(
                         "choose-project-file",
-                        "Choose Project File…",
+                        t("error.choose_project_file"),
                         cx,
                         |shell, _, cx| shell.pick(false, cx),
                     )
@@ -762,7 +862,7 @@ impl Shell {
                     actions = actions.child(
                         action(
                             "remove-missing-project",
-                            "Remove from Recents",
+                            t("error.remove_missing"),
                             cx,
                             move |shell, _, cx| {
                                 if let Some(index) =
@@ -780,7 +880,7 @@ impl Shell {
                 actions = actions.child(
                     action(
                         "choose-project-location",
-                        "Choose Location…",
+                        t("error.choose_location"),
                         cx,
                         |shell, _, cx| shell.pick(true, cx),
                     )
@@ -791,7 +891,7 @@ impl Shell {
                 actions = actions.child(
                     action(
                         "refresh-after-error",
-                        "Refresh Files",
+                        t("error.refresh_files"),
                         cx,
                         |shell, _, cx| shell.refresh(cx),
                     )
@@ -834,7 +934,7 @@ impl Shell {
                         )
                         .child(
                             actions.child(
-                                action("dismiss-error", "Dismiss", cx, |shell, _, cx| {
+                                action("dismiss-error", t("error.dismiss"), cx, |shell, _, cx| {
                                     shell.feedback = Feedback::Idle;
                                     cx.notify();
                                 })
@@ -851,18 +951,18 @@ impl Shell {
             && let Some(project) = &self.project
         {
             let context = if self.show_editor {
-                "Text Editor".to_owned()
+                t("status.text_editor")
             } else {
                 self.scope()
             };
-            (Some(project.game.label()), context)
+            (Some(game_label(project.game)), context)
         } else {
-            (None, "Local workspace".to_owned())
+            (None, t("status.local"))
         };
         let feedback = match &self.feedback {
-            Feedback::Status(status) => *status,
-            _ if self.project.is_none() => "No project open",
-            _ => "",
+            Feedback::Status(key) => t(key),
+            _ if self.project.is_none() => t("status.no_project"),
+            _ => String::new(),
         };
         div()
             .flex_none()
@@ -886,7 +986,7 @@ impl Shell {
                     .id("shell-feedback")
                     .role(Role::Status)
                     .min_w_0()
-                    .child(feedback.to_owned()),
+                    .child(feedback),
             )
     }
 }

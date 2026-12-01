@@ -1,4 +1,8 @@
-use crate::{Project, project::is_link};
+use crate::{
+    Project,
+    problem::{problem, problem_with},
+    project::is_link,
+};
 use std::{
     fs::{File, Metadata},
     io::{self, Read, Seek, Write},
@@ -29,18 +33,22 @@ pub struct TextDocument {
     crlf: bool,
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(code: &'static str, message: &'static str) -> io::Error {
+    problem(io::ErrorKind::InvalidData, code, message)
 }
 
 fn too_large() -> io::Error {
-    invalid("The file exceeds the 1 MiB text editing limit.")
+    invalid(
+        "core.text_too_large",
+        "The file exceeds the 1 MiB text editing limit.",
+    )
 }
 
 pub(crate) fn regular_metadata(file: &File) -> io::Result<Metadata> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || is_link(&metadata) {
         return Err(invalid(
+            "core.not_regular_file",
             "Only regular files inside the project can be opened.",
         ));
     }
@@ -72,17 +80,24 @@ fn editor_text(text: &str) -> io::Result<(String, bool)> {
             b'\r' if bytes.next() == Some(b'\n') => crlf = true,
             b'\r' => {
                 return Err(invalid(
+                    "core.lone_cr",
                     "This file contains a lone CR. Editing would change its line endings.",
                 ));
             }
             b'\n' => lf = true,
             b'\t' => (),
-            0..=31 | 127 => return Err(invalid("The file contains binary control bytes.")),
+            0..=31 | 127 => {
+                return Err(invalid(
+                    "core.control_bytes",
+                    "The file contains binary control bytes.",
+                ));
+            }
             _ => (),
         }
     }
     if lf && crlf {
         return Err(invalid(
+            "core.mixed_endings",
             "This file has mixed LF and CRLF line endings. Editing would change them.",
         ));
     }
@@ -102,6 +117,7 @@ impl TextDocument {
         let bom = self.baseline.starts_with(BOM);
         if !bom && text.as_bytes().starts_with(BOM) {
             return Err(invalid(
+                "core.leading_bom",
                 "Cannot save a leading U+FEFF in a file without a BOM. It would be read as a BOM.",
             ));
         }
@@ -135,8 +151,9 @@ impl Project {
                 .components()
                 .all(|part| matches!(part, Component::Normal(_)))
         {
-            return Err(io::Error::new(
+            return Err(problem(
                 io::ErrorKind::InvalidInput,
+                "core.relative_path",
                 "Choose a file path relative to the project folder.",
             ));
         }
@@ -151,7 +168,7 @@ impl Project {
         let (root, mut file) = self.open_asset_reader(relative)?;
         let baseline = read_bytes(&mut file)?;
         let source = std::str::from_utf8(baseline.strip_prefix(BOM).unwrap_or(&baseline))
-            .map_err(|_| invalid("The file is not valid UTF-8 text."))?;
+            .map_err(|_| invalid("core.not_utf8", "The file is not valid UTF-8 text."))?;
         let (text, crlf) = editor_text(source)?;
         Ok(TextDocument {
             relative: relative.to_owned(),
@@ -173,8 +190,9 @@ impl Project {
             || self.text_root()? != document.root
             || document.relative != document.opened_relative
         {
-            return Err(io::Error::new(
+            return Err(problem(
                 io::ErrorKind::InvalidInput,
+                "core.document_retargeted",
                 "The document's project or relative path has changed.",
             ));
         }
@@ -182,8 +200,9 @@ impl Project {
         let mut file =
             platform::open(&document.root, &document.opened_relative, true).map_err(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
-                    io::Error::new(
+                    problem(
                         e.kind(),
+                        "core.save_missing",
                         "Cannot save the file because it was deleted or moved.",
                     )
                 } else {
@@ -192,7 +211,9 @@ impl Project {
             })?;
         let current = read_bytes(&mut file)?;
         if current != document.baseline {
-            return Err(io::Error::other(
+            return Err(problem(
+                io::ErrorKind::Other,
+                "core.changed_on_disk",
                 "The file has changed on disk. Copy your edits somewhere safe before closing this draft, then reopen the file and merge your changes.",
             ));
         }
@@ -200,11 +221,19 @@ impl Project {
             platform::check_writable(&file)?;
             if let Err(write_error) = write_bytes(&mut file, &bytes) {
                 if let Err(restore_error) = write_bytes(&mut file, &current) {
-                    return Err(io::Error::other(format!(
-                        "Writing failed ({}). Restoring the original file also failed ({}). Copy your edits somewhere safe and check the file on disk.",
-                        write_error.kind(),
-                        restore_error.kind(),
-                    )));
+                    return Err(problem_with(
+                        io::ErrorKind::Other,
+                        "core.restore_failed",
+                        format!(
+                            "Writing failed ({}). Restoring the original file also failed ({}). Copy your edits somewhere safe and check the file on disk.",
+                            write_error.kind(),
+                            restore_error.kind(),
+                        ),
+                        vec![
+                            ("write", write_error.kind().to_string()),
+                            ("restore", restore_error.kind().to_string()),
+                        ],
+                    ));
                 }
                 return Err(write_error);
             }

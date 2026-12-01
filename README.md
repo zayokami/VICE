@@ -1,83 +1,108 @@
 # VICE — VI Command and Edit
 
-VICE is a native Windows workbench for PC game mod authors, built with Rust, GPUI, and GPUI-Kit. Browse a mod project, find the file you need, and copy its project-relative path into a script or configuration file.
+**A mod and asset tool for RAGE engine games.**
 
-VICE works with ordinary folders. You can start a project without installing a game, move it to another drive, and reopen it from its manifest.
+VICE is a native Windows workbench for people who mod Rockstar's RAGE engine games. Open a mod project, find the file you need, check that it is the right one, and copy its project-relative path into a script or config file. VICE is written in Rust with GPUI and GPUI-Kit.
+
+VICE works on ordinary folders. You don't need the game installed to start a project, and you can move a project to another drive and reopen it from its manifest.
 
 ## Supported games
 
-Choose one of these games on Home, or choose **Other Game** for any other project folder:
+| Series | Games |
+|---|---|
+| Grand Theft Auto | IV: The Complete Edition · V Legacy (PC) · V Enhanced (PC) · VI (future release) |
+| Red Dead Redemption | Red Dead Redemption (PC), including Undead Nightmare · Red Dead Redemption 2 (PC) |
+| Max Payne | Max Payne 3 |
 
-- Grand Theft Auto IV: The Complete Edition
-- Red Dead Redemption (PC), including Undead Nightmare
-- Max Payne 3
-- Grand Theft Auto V Legacy (PC)
-- Grand Theft Auto V Enhanced (PC)
-- Red Dead Redemption 2 (PC)
-- Grand Theft Auto VI (future release)
+**Other Game** covers any other project folder.
 
-The chosen game is saved in the project manifest. The workspace currently works the same for every game: it browses, inspects, and hashes files and edits text, without reading game-specific archive or resource formats.
+The game you pick is saved in the project manifest. For now every game gets the same workspace: browsing, file properties, SHA-256 checksums, and text editing. VICE doesn't yet read game-specific archive or resource formats.
 
-## Run from source
+## Features
 
-On Windows, install the Rust MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and CMake. This workspace is tested with Rust 1.100.1 on `x86_64-pc-windows-msvc`. From the repository root, run:
+- **Browse.** A three-pane workspace: folder tree, file list, and Properties. Sort by name, type, size, or modified time, and filter the current folder by filename.
+- **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand and copy it for comparison.
+- **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Saving never overwrites a file that changed on disk.
+- **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
+- **Multilingual.** The interface comes in English, Simplified Chinese, Traditional Chinese, and Russian.
+
+## Get started
+
+On Windows, install the Rust MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and CMake. The workspace is tested with Rust 1.100.1 on `x86_64-pc-windows-msvc`. From the repository root, run:
 
 ```powershell
 cargo run --locked -p vice-app
 ```
 
-## Browse your first project
+1. **Pick a game.** On Home, choose a game, or **Other Game** for any other folder. Click a series title to collapse or expand it; VICE remembers which series you collapsed.
+2. **Create a project.** Press **Ctrl+Shift+N**, choose a parent folder, and enter a new folder name. VICE creates the folder and a binary `project.VICEPF` manifest that records the project ID, name, and game.
+3. **Add files.** Copy your mod files in with File Explorer, then click **Refresh** in VICE.
+4. **Reopen later.** Pick the project under **Recent Projects** on Home, or press **Ctrl+O** and choose its `.VICEPF` file. VICE restores the game recorded in the file.
 
-1. On Home, select a game from the list or **Other Game** to enter its workspace. Click a series title to collapse or expand it; VICE remembers collapsed series. Every choice works with local files and requires no game installation.
-2. Press **Ctrl+Shift+N**, choose a parent directory, and enter a new folder name. VICE creates the folder and a binary `project.VICEPF` file containing the project ID, name, and game.
-3. Add your mod files using Windows File Explorer, then refresh the VICE workspace. Select a folder in the tree to list its contents. Double-click a directory in the list (or press **Enter**) to browse it; **Backspace** returns to its parent.
-4. Drag the pane dividers to fit long filenames, or hide the Folders and Properties panes from their headers and bring them back from the asset toolbar. Open Settings with the gear in the upper-right corner. Under Theme, choose Dark or Light. VICE applies the choice immediately and remembers it the next time you launch. Settings also offers Standard or Compact row spacing and the default location for new projects. Use **Close** next to the project name in the title bar to close the project.
-5. Reopen a recent project from Home, or press **Ctrl+O** and choose its `.VICEPF` file. VICE loads the game recorded in the file. Legacy `vice.project.json` files open in the **Other Game** workspace and keep their original format.
+The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`. If a recent project has moved, click it and use **Choose Project File…** to locate the manifest; **Remove from Recents** drops the entry and leaves the files on disk. Legacy `vice.project.json` files open in the **Other Game** workspace and keep their original format.
 
-The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`.
+## Using the workspace
 
-If a recent project has moved, click its entry and use **Choose Project File…** to open the manifest at its new location. VICE updates the recent entry using the project ID. **Remove from Recents** drops the missing path from history and leaves the project files on disk.
+### Browse
 
-## Inspect assets
+- Select a folder in the tree to list it. In the tree, **Left** and **Right** collapse and expand a folder.
+- Double-click a folder in the list, or press **Enter**, to open it. **Backspace** goes up one level.
+- Click **Name**, **Type**, **Size**, or **Modified** to sort. Click the same heading again to reverse the order. Folders stay first, and entries with unreadable metadata stay last.
+- Press **Ctrl+F** to filter the current folder by filename or extension, such as `.dds`. Matching ignores case. **Enter** moves to the results, and **Esc** clears the filter.
+- Hide **Folders** or **Properties** from their pane headers, and bring them back from the file-list toolbar. In a narrow window, **Properties** temporarily replaces the list and returns you to the same row.
 
-Press **Ctrl+F** in the asset browser to filter the current folder. Type part of a filename or an extension such as `.dds`. Matching ignores case and includes folders. Press **Enter** to move focus to the results, then use the arrow keys to select a match. **Esc** clears the filter. Refresh keeps the query, and entering another folder starts with its full listing.
+### Verify
 
-Use **Up** and **Down** in the file list to compare entries without leaving the keyboard. Click **Name**, **Type**, **Size**, or **Modified** to sort the current folder. Click the active heading again to reverse its order. Folders remain grouped first, and entries with unavailable metadata remain last. The inspector shows the selected path, file size in bytes, and last modification time in UTC. Press **Ctrl+C** to copy the selected entry’s project-relative path. In a narrow window, open **Properties** to inspect a file and return to the same selection.
+- Use **Up** and **Down** to compare files. Properties updates in place and shows the path, size, exact byte count, and modification time in UTC.
+- Press **Ctrl+C**, or click **Copy Relative Path**, to copy the selected file's project-relative path. Right-click any row for the same command.
+- Under **SHA-256**, click **Calculate** to hash the bytes on disk, then **Copy SHA-256** to copy all 64 lowercase hex digits. Selecting another file or refreshing cancels a pending calculation. Use **Recalculate** after an external change.
 
-Right-click a file to open it as text or copy its project-relative path. The same menu on a folder, in the list or the tree, offers **Open Folder**. Right-click the empty area of the list to refresh it.
+### Edit text
 
-To verify a file's contents, select it and choose **Calculate** in the **SHA-256** section of Properties. Use **Copy SHA-256** to copy all 64 lowercase hex digits for comparison with a reference checksum or another file. The checksum covers the bytes on disk, including binary assets. Selecting another file or refreshing the folder clears the result and cancels a pending read. Use **Recalculate** after an external change.
+- Double-click a text file, press **Enter** on it, or click **Open as Text**. Files open as tabs. **Back to Assets** returns to the list and keeps your drafts.
+- **Ctrl+S** saves, **Ctrl+W** closes a tab, and **Ctrl+PageUp** / **Ctrl+PageDown** switch tabs. Closing a tab with unsaved edits asks you to save or discard them.
+- Completions come from language keywords and identifiers already in the file. Press **Tab** to accept a suggestion or **Esc** to dismiss it. With no suggestion, **Tab** indents.
+- The editor accepts UTF-8 files up to 1 MiB. It keeps a BOM if one is present, and keeps LF or CRLF line endings. Files with mixed line endings or binary control bytes stay out of the editor. If the file changes on disk, VICE keeps your edits in the tab instead of overwriting the other version.
 
-See [DESIGN.md](DESIGN.md) for the workspace specification and [PRODUCT.md](PRODUCT.md) for the product scope.
+### Settings
 
-## Edit text
+Open Settings with the gear in the title bar to choose the interface language, Dark or Light, Standard or Compact row spacing, and the default location for new projects. Changes apply immediately and are remembered.
 
-Double-click a text file, select it and press **Enter**, or choose **Open as Text** in the inspector. Files open as tabs in the center pane. Use **Back to Assets** to browse for another file without closing your drafts. The editor opens local UTF-8 text and configuration files; it does not execute scripts.
-
-Use **Ctrl+PageUp** and **Ctrl+PageDown** to cycle through open tabs. Tabs show the filename and add folder names when needed to distinguish files with the same name. The editor status line shows the active file’s full project-relative path.
-
-Right-click in the editor for **Undo**, **Redo**, **Cut**, **Copy**, **Paste**, and **Select All**. Right-click a tab to copy its project-relative path or close it. Closing a tab with unsaved edits prompts you to save or discard them.
-
-The editor highlights JSON, TOML, and Lua as you type. Start typing a language keyword or an identifier already used in the file. When a suggestion appears at the caret, press **Tab** to insert the suggested suffix or **Esc** to dismiss it. With no suggestion, **Tab** indents.
-
-The editor accepts files up to 1 MiB and preserves their UTF-8 BOM (if present) and LF or CRLF line endings. Files with mixed line endings or binary control bytes stay out of the editor.
-
-Press **Ctrl+S** to save the active document or **Ctrl+W** to close its tab. If the file changed on disk, VICE keeps your edits in the tab rather than overwriting the other version. Copy any edits you want to keep before discarding the tab and reopening the file.
+On first launch VICE follows the Windows display language: Simplified Chinese, Traditional Chinese (Taiwan, Hong Kong, and Macau), Russian, or English for anything else. File and folder names always keep their original language, and game titles stay as published. Use **Close Project** in the title bar to close the current project.
 
 ## Development
 
-- `crates/vice-app` — the native window, navigation, file picker, and workspace views.
-- `crates/vice-core` — project manifests, directory browsing, preferences, and recent projects. Independent of the UI.
+| Crate | Contents |
+|---|---|
+| `crates/vice-app` | The window, navigation, workspace views, and text editor (GPUI-Kit 0.11). |
+| `crates/vice-core` | Project manifests, directory listing, file access, SHA-256, preferences, and recent projects. Independent of the UI. |
 
-Use `vice_core::with_vicepf` to inspect a binary manifest. On Windows, the callback borrows the project UUID and UTF-8 name directly from a read-only file mapping. `VicepfView::parse` accepts an existing byte slice. Opening a workspace keeps an owned project summary and releases the mapping when loading finishes.
+### Translations
 
-Run the strict checks from PowerShell:
+Interface text lives in `locales/<code>.json`, one flat JSON object per language (`en`, `zh-CN`, `zh-TW`, `ru`). Placeholders such as `{name}` are filled at runtime. The build copies the folder next to the executable, and VICE reads it from there at startup; English is also compiled in, so a missing or damaged file falls back to English with a notice. A test checks that every language has every English key with the same placeholders.
+
+To change wording, edit the JSON and restart VICE. To add a key, add it to `en.json` first, then to every other file. Error messages that VICE writes in `vice-core` carry a stable `core.*` code (`vice_core::Problem`), so the app can translate them; errors reported by Windows keep the system's own text.
+
+### Project files
+
+`vice_core::with_vicepf` inspects a binary manifest. On Windows, its callback borrows the project UUID and UTF-8 name directly from a read-only file mapping. `VicepfView::parse` accepts an existing byte slice.
+
+Run the strict checks from PowerShell before submitting changes:
 
 ```powershell
 .\scripts\test-strict.ps1
 ```
 
-The script checks formatting, runs Clippy across all workspace targets with warnings treated as errors, runs the workspace tests including ignored cases, and builds the Windows Release executable. It exits on the first failed stage. The Windows filesystem tests use an NTFS temporary directory and require permission to create file symlinks (available with Windows Developer Mode).
+The script stops at the first stage that fails. It:
+
+1. Checks formatting.
+2. Runs Clippy on all targets with warnings treated as errors.
+3. Runs every workspace test, including ignored ones.
+4. Builds the Release executable into `.local\strict-target`.
+
+The Windows filesystem tests need an NTFS temp directory and permission to create symlinks, which Windows Developer Mode provides.
+
+See [PRODUCT.md](PRODUCT.md) for product scope and [DESIGN.md](DESIGN.md) for the workbench design specification.
 
 ## License
 

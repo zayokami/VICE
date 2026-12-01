@@ -1,3 +1,4 @@
+use crate::problem::{problem, problem_with};
 use serde::Deserialize;
 use std::{
     ffi::OsStr,
@@ -122,9 +123,11 @@ impl LegacyManifest {
         if let Some(version) = version
             && version != 1
         {
-            return Err(io::Error::new(
+            return Err(problem_with(
                 io::ErrorKind::InvalidData,
+                "core.legacy_version",
                 format!("Unsupported legacy manifest version {version}."),
+                vec![("version", version.to_string())],
             ));
         }
         manifest.map_err(Into::into)
@@ -169,8 +172,8 @@ pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn invalid_manifest(reason: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, reason)
+fn invalid_manifest(code: &'static str, reason: &'static str) -> io::Error {
+    problem(io::ErrorKind::InvalidData, code, reason)
 }
 
 fn open_manifest(path: &Path, mut options: fs::OpenOptions) -> io::Result<(fs::File, usize)> {
@@ -190,8 +193,9 @@ fn open_manifest(path: &Path, mut options: fs::OpenOptions) -> io::Result<(fs::F
     let file = match options.open(path) {
         // Some platforms reject a link during open, before we can inspect its handle.
         Err(_) if fs::symlink_metadata(path).is_ok_and(|metadata| is_link(&metadata)) => {
-            Err(io::Error::new(
+            Err(problem(
                 io::ErrorKind::InvalidInput,
+                "core.manifest_link",
                 "Select the manifest file directly. Links are not supported.",
             ))
         }
@@ -199,13 +203,15 @@ fn open_manifest(path: &Path, mut options: fs::OpenOptions) -> io::Result<(fs::F
     }?;
     let metadata = file.metadata()?;
     if is_link(&metadata) || !metadata.is_file() {
-        return Err(io::Error::new(
+        return Err(problem(
             io::ErrorKind::InvalidInput,
+            "core.manifest_not_file",
             "The project manifest must be a regular file.",
         ));
     }
     if metadata.len() > MAX_MANIFEST_BYTES as u64 {
         return Err(invalid_manifest(
+            "core.manifest_too_large",
             "The project manifest exceeds the 64 KiB limit.",
         ));
     }
@@ -219,6 +225,7 @@ fn read_manifest(path: &Path) -> io::Result<Vec<u8>> {
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(invalid_manifest(
+            "core.manifest_too_large",
             "The project manifest exceeds the 64 KiB limit.",
         ));
     }
@@ -238,33 +245,48 @@ impl<'a> VicepfView<'a> {
     pub fn parse(bytes: &'a [u8]) -> io::Result<Self> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(invalid_manifest(
+                "core.manifest_too_large",
                 "The project manifest exceeds the 64 KiB limit.",
             ));
         }
-        let (header, name) = bytes
-            .split_first_chunk::<HEADER_LEN>()
-            .ok_or_else(|| invalid_manifest("Incomplete VICEPF header."))?;
+        let (header, name) = bytes.split_first_chunk::<HEADER_LEN>().ok_or_else(|| {
+            invalid_manifest("core.vicepf_incomplete", "Incomplete VICEPF header.")
+        })?;
         if !header.starts_with(MAGIC) {
-            return Err(invalid_manifest("Invalid VICEPF signature."));
+            return Err(invalid_manifest(
+                "core.vicepf_signature",
+                "Invalid VICEPF signature.",
+            ));
         }
         if header[6] != VERSION {
-            return Err(io::Error::new(
+            return Err(problem_with(
                 io::ErrorKind::InvalidData,
+                "core.vicepf_version",
                 format!("Unsupported VICEPF version {}.", header[6]),
+                vec![("version", header[6].to_string())],
             ));
         }
         let game = Game::ALL
             .into_iter()
             .find(|game| *game as u8 == header[7])
-            .ok_or_else(|| invalid_manifest("Unknown VICEPF game identifier."))?;
+            .ok_or_else(|| {
+                invalid_manifest("core.vicepf_game", "Unknown VICEPF game identifier.")
+            })?;
         let id = Uuid::from_bytes_ref(header[8..24].try_into().unwrap());
         if name.len() != usize::from(u16::from_le_bytes([header[24], header[25]])) {
-            return Err(invalid_manifest("Incorrect VICEPF project name length."));
+            return Err(invalid_manifest(
+                "core.vicepf_name_length",
+                "Incorrect VICEPF project name length.",
+            ));
         }
-        let name = std::str::from_utf8(name)
-            .map_err(|_| invalid_manifest("The project name is not valid UTF-8."))?;
+        let name = std::str::from_utf8(name).map_err(|_| {
+            invalid_manifest("core.name_not_utf8", "The project name is not valid UTF-8.")
+        })?;
         if name.trim().is_empty() {
-            return Err(invalid_manifest("The project name is missing."));
+            return Err(invalid_manifest(
+                "core.name_missing",
+                "The project name is missing.",
+            ));
         }
         Ok(Self { id, game, name })
     }
@@ -308,8 +330,9 @@ impl Project {
             .and_then(|name| name.to_str())
             .filter(|name| !name.trim().is_empty() && name.len() <= MAX_MANIFEST_BYTES - HEADER_LEN)
             .ok_or_else(|| {
-                io::Error::new(
+                problem(
                     io::ErrorKind::InvalidInput,
+                    "core.folder_name",
                     "Choose a valid name for the project folder.",
                 )
             })?;
@@ -346,15 +369,19 @@ impl Project {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("VICEPF"))
         {
-            return Err(io::Error::new(
+            return Err(problem(
                 io::ErrorKind::InvalidInput,
+                "core.manifest_kind",
                 "Select a .VICEPF file or a legacy vice.project.json file.",
             ));
         }
         let (id, game, name) = if legacy {
             let manifest = LegacyManifest::parse(&read_manifest(path)?)?;
             if manifest.name.trim().is_empty() {
-                return Err(invalid_manifest("The project name is missing."));
+                return Err(invalid_manifest(
+                    "core.name_missing",
+                    "The project name is missing.",
+                ));
             }
             (manifest.project_id, Game::Generic, manifest.name)
         } else {
@@ -373,15 +400,17 @@ impl Project {
         let mut directory = self.root.clone();
         for component in relative.components() {
             let Component::Normal(name) = component else {
-                return Err(io::Error::new(
+                return Err(problem(
                     io::ErrorKind::InvalidInput,
+                    "core.outside_project",
                     "The path must be inside the project.",
                 ));
             };
             directory.push(name);
             if is_link(&fs::symlink_metadata(&directory)?) {
-                return Err(io::Error::new(
+                return Err(problem(
                     io::ErrorKind::InvalidInput,
+                    "core.directory_link",
                     "Cannot follow directory links.",
                 ));
             }

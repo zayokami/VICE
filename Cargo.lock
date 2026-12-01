@@ -7604,6 +7604,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "lsp-types",
+ "serde_json",
  "tempfile",
  "unicode-ident",
  "vice-core",

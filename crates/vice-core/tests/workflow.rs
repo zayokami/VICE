@@ -403,6 +403,7 @@ fn legacy_preferences_default_only_the_missing_fields() {
         Some(Path::new("projects"))
     );
     assert!(prefs.collapsed_sections.is_empty());
+    assert_eq!(prefs.language, None);
 
     prefs.inspector_width = 350.;
     prefs.collapsed_sections = vec!["Grand Theft Auto".into()];
@@ -424,6 +425,7 @@ fn preferences_and_history_survive_a_fresh_session() {
         inspector_width: 350.,
         default_directory: Some(home.path().join("projects")),
         collapsed_sections: vec!["Red Dead Redemption".into()],
+        language: Some("ru".into()),
     };
     store.save_preferences(&Preferences::default()).unwrap();
     store.save_preferences(&settings).unwrap();
@@ -437,6 +439,7 @@ fn preferences_and_history_survive_a_fresh_session() {
     assert_eq!(prefs.inspector_width, settings.inspector_width);
     assert_eq!(prefs.default_directory, settings.default_directory);
     assert_eq!(prefs.collapsed_sections, settings.collapsed_sections);
+    assert_eq!(prefs.language, settings.language);
     assert_eq!(
         (prefs.dark, prefs.compact),
         (settings.dark, settings.compact)

@@ -86,9 +86,10 @@ fn new_project_shortcut_on_home_requests_a_game_without_creating_files(cx: &mut 
         assert!(shell.page == Page::Home);
         assert_eq!(shell.selected_game, None);
         assert!(shell.project.is_none());
-        assert!(
-            matches!(shell.feedback, Feedback::Status(message) if message.contains("Select a game"))
-        );
+        assert!(matches!(
+            shell.feedback,
+            Feedback::Status("status.select_game_first")
+        ));
     });
     assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
 }
@@ -270,12 +271,46 @@ fn home_titles_and_game_rows_share_one_left_edge(cx: &mut TestAppContext) {
     for selector in [
         "section-title:Grand Theft Auto",
         "section-title:Red Dead Redemption",
-        "section-title:Other Games",
+        "section-title:other",
     ] {
         let title = view.debug_bounds(selector).unwrap();
         // The title text follows a 16 px disclosure arrow and an 8 px gap.
         assert_eq!(title.left(), page + px(24.), "{selector}");
     }
+}
+
+#[gpui_kit::test]
+fn settings_switch_the_interface_language_and_remember_it(cx: &mut TestAppContext) {
+    use crate::i18n::{self, Language};
+    use gpui_kit::test::TestQueryExt;
+
+    let temp = tempdir().unwrap();
+    let locales = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        // English needs no file; other languages read locales/<code>.json.
+        i18n::set_language(Language::English, None).unwrap();
+        window.click("Settings", cx);
+        window.render_frame(cx);
+        assert!(window.find_by_label("Dark").visible());
+        // Point the shell at the repository's locale files for this test.
+        i18n::set_language(Language::SimplifiedChinese, Some(&locales)).unwrap();
+        shell.update(cx, |shell, cx| {
+            shell.prefs.language = Some("zh-CN".into());
+            shell.save_prefs(cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find_by_label("深色").visible());
+        assert_eq!(window.find("Home").label(), Some("主页"));
+        i18n::set_language(Language::Russian, Some(&locales)).unwrap();
+        window.render_frame(cx);
+        assert_eq!(window.find("Home").label(), Some("Главная"));
+        assert!(window.find_by_label("Тёмная").visible());
+        i18n::set_language(Language::English, None).unwrap();
+    })
+    .unwrap();
+    let saved = cx.read(|cx| shell.read(cx).store.preferences().unwrap());
+    assert_eq!(saved.language.as_deref(), Some("zh-CN"));
 }
 
 fn click_label(window: &mut Window, label: &str, cx: &mut App) {
@@ -1254,9 +1289,10 @@ fn dirty_document_blocks_project_switch_and_close_from_the_list(cx: &mut TestApp
         window.click("close-project", cx);
         assert_eq!(shell.read(cx).project.as_ref().unwrap().root, original);
         assert!(shell.read(cx).show_editor);
-        assert!(
-            matches!(shell.read(cx).feedback, Feedback::Status(message) if message.contains("Save"))
-        );
+        assert!(matches!(
+            shell.read(cx).feedback,
+            Feedback::Status("status.save_first")
+        ));
         assert!(editor_is_dirty(&shell, cx));
     })
     .unwrap();
