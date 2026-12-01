@@ -5,6 +5,7 @@ mod checksum;
 mod editor;
 mod hex;
 mod i18n;
+mod motion;
 mod search;
 mod shell;
 mod sponsor;

@@ -25,6 +25,18 @@ A single click on a regular file selects it. It does not open an editor, run a s
 
 The editor's status line gives the caret position, selection length, line endings, file type, BOM, and save state, with the path on the left. Line commands (comment, move, duplicate, delete) act on the lines a selection touches and are one undo step each. Wrap and whitespace display are saved with the preferences. Text documents share the center pane with the asset list. A single click still inspects; Enter, double-click, or **Open as Text** opens an editor tab. Opening the same project-relative path again reuses its buffer. Switching surfaces keeps the list selection and open drafts; closing a modified tab requires a decision. An unsuccessful save leaves the draft in place.
 
+## Motion
+
+Motion shows where a surface came from, never decoration. All curves are non-linear; durations stay between 130 and 180 ms, so nothing makes the user wait.
+
+| Role | Spec | Applied to |
+|---|---|---|
+| Enter | 180 ms, cubic-bezier(0.05, 0.7, 0.1, 1.0) | A centre surface (assets, search, hex, editor), a page, an expanded Home section, the error banner |
+| Exit | 130 ms, cubic-bezier(0.3, 0, 0.8, 0.15) | The sponsor window fading out |
+| Reveal | Opacity 0.2 → 1 and a 4–8 px rise | Paired with both curves; the layout box never moves |
+
+GPUI finishes every animation immediately when the system asks for reduced motion, so keyboard flow and screen-reader use are unaffected. No orchestrated page-load sequences; menus and dialogs open in place.
+
 ## Shared design tokens
 
 The look is the category standard for a desktop explorer, finished to the level of Zed and Linear: neutral surfaces, one blue accent, dense rows, and familiar controls. Use those products for their emphasis on content and understated hierarchy, and Unreal for its property inspection workflow. Avoid copying their branding or code. Dark is the initial theme. Settings presents Dark and Light side by side. Selecting either applies it immediately and restores that choice on the next launch. Both palettes fill the same semantic roles, defined in `crates/vice-app/src/style.rs` (`Ink` and `size`).

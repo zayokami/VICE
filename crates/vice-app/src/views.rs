@@ -589,7 +589,8 @@ impl Shell {
         key: Option<&'static str>,
         games: &[Game],
         ink: Ink,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Div {
         let collapsed = key.is_some_and(|section| {
             self.prefs
@@ -664,7 +665,8 @@ impl Shell {
                     }))
             }))
             .when(!collapsed, |section| {
-                section.child(
+                section.child(crate::motion::reveal(
+                    format!("home-rows:{}", key.unwrap_or("other")),
                     div()
                         .flex()
                         .flex_col()
@@ -676,11 +678,20 @@ impl Shell {
                                 .iter()
                                 .map(|game| self.game_row(*game, game.series() == key, ink, cx)),
                         ),
-                )
+                    4.,
+                    window,
+                    cx,
+                ))
             })
     }
 
-    pub(crate) fn home(&self, width: f32, ink: Ink, cx: &Context<Self>) -> Div {
+    pub(crate) fn home(
+        &self,
+        width: f32,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut franchises: Vec<(&'static str, Vec<Game>)> = Vec::new();
         for game in Game::ALL {
             let Some(series) = game.series() else {
@@ -704,9 +715,9 @@ impl Shell {
         others.push(Game::Generic);
         let mut sections = div().flex().flex_col().gap(px(24.));
         for (title, games) in &franchises {
-            sections = sections.child(self.franchise(Some(title), games, ink, cx));
+            sections = sections.child(self.franchise(Some(title), games, ink, window, cx));
         }
-        sections = sections.child(self.franchise(Some(OTHER_GAMES), &others, ink, cx));
+        sections = sections.child(self.franchise(Some(OTHER_GAMES), &others, ink, window, cx));
         let actions = self.project_actions(cx);
         let recent = (!self.history.is_empty()).then(|| {
             div()
@@ -962,7 +973,12 @@ impl Shell {
         )
     }
 
-    fn error_banner(&self, ink: Ink, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+    fn error_banner(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let Feedback::Error { message, recovery } = &self.feedback else {
             return None;
         };
@@ -1067,6 +1083,7 @@ impl Shell {
                         ),
                 ),
         )
+        .map(|banner| crate::motion::reveal("shell-error-banner", banner, 4., window, cx))
     }
 
     fn status_bar(&self, ink: Ink) -> Div {
@@ -1120,20 +1137,28 @@ impl Shell {
 
 impl Shell {
     /// The sponsor window: a centred panel over a dimmed page.
-    fn sponsor_window(&self, ink: Ink, cx: &Context<Self>) -> Option<AnyElement> {
-        if !self.sponsor_open {
+    fn sponsor_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let sample = crate::motion::presence("sponsor-window", self.sponsor_open, window, cx);
+        if !sample.should_render() {
             return None;
         }
+        let progress = sample.progress;
+        let leaving = crate::motion::is_leaving(sample);
         Some(
             div()
                 .id("sponsor-backdrop")
                 .absolute()
                 .inset_0()
-                .occlude()
+                .when(!leaving, |backdrop| backdrop.occlude())
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(cx.theme().overlay)
+                .bg(crate::motion::scrim(cx.theme().overlay, progress))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|shell, _, window, cx| shell.close_sponsor(window, cx)),
@@ -1161,6 +1186,9 @@ impl Shell {
                         .p(px(20.))
                         .rounded(px(8.))
                         .bg(ink.panel)
+                        .opacity(0.2 + 0.8 * progress)
+                        .relative()
+                        .top(crate::motion::leaving_offset(sample, crate::motion::RISE))
                         .border_1()
                         .border_color(ink.line)
                         .shadow_lg()
@@ -1216,19 +1244,37 @@ impl Render for Shell {
         let workspace = self.page == Page::Workspace && self.project.is_some();
         let content = match self.page {
             Page::Workspace => self.workspace(window, cx),
-            Page::Home => self.home(width, ink, cx).into_any_element(),
-            Page::Projects | Page::Settings => div()
-                .w_full()
-                .max_w(px(704.))
-                .pt(px(40.))
-                .pb(px(32.))
-                .px(px(32.))
-                .child(if self.page == Page::Projects {
+            Page::Home => crate::motion::reveal(
+                "page-home",
+                div().size_full().child(self.home(width, ink, window, cx)),
+                crate::motion::RISE,
+                window,
+                cx,
+            ),
+            Page::Projects | Page::Settings => {
+                let page = if self.page == Page::Projects {
                     self.projects(ink, cx)
                 } else {
                     self.settings(ink, cx)
-                })
-                .into_any_element(),
+                };
+                crate::motion::reveal(
+                    if self.page == Page::Projects {
+                        "page-projects"
+                    } else {
+                        "page-settings"
+                    },
+                    div()
+                        .w_full()
+                        .max_w(px(704.))
+                        .pt(px(40.))
+                        .pb(px(32.))
+                        .px(px(32.))
+                        .child(page),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                )
+            }
         };
         div()
             .key_context(if workspace && !self.show_editor {
@@ -1263,8 +1309,8 @@ impl Render for Shell {
                     .when(!workspace, |view| view.overflow_y_scroll())
                     .child(content),
             )
-            .children(self.error_banner(ink, cx))
+            .children(self.error_banner(ink, window, cx))
             .child(self.status_bar(ink))
-            .children(self.sponsor_window(ink, cx))
+            .children(self.sponsor_window(ink, window, cx))
     }
 }

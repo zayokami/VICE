@@ -2021,11 +2021,11 @@ impl Shell {
             )
     }
 
-    pub fn workspace(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    pub fn workspace(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let width = f32::from(window.viewport_size().width);
         let ink = Ink::new(self.prefs.dark);
         let Some(game) = self.selected_game else {
-            return self.home(width, ink, cx).into_any_element();
+            return self.home(width, ink, window, cx).into_any_element();
         };
         if self.project.is_none() {
             return div()
@@ -2121,14 +2121,29 @@ impl Shell {
                     )),
             );
         }
-        let content = match (&self.editor, self.show_editor) {
-            (Some(editor), true) => editor.clone().into_any_element(),
-            _ if self.hex.is_some() => self.hex_view(ink, cx).into_any_element(),
-            _ if self.search.is_some() => self.search_view(ink, cx).into_any_element(),
-            _ => self
-                .assets(ink, wide, !tree, width >= TREE_BREAK, show_time, cx)
-                .into_any_element(),
+        let (surface, content) = match (&self.editor, self.show_editor) {
+            (Some(editor), true) if editor.read(cx).has_tabs() => {
+                ("centre-editor", editor.clone().into_any_element())
+            }
+            _ if self.hex.is_some() => ("centre-hex", self.hex_view(ink, cx).into_any_element()),
+            _ if self.search.is_some() => (
+                "centre-search",
+                self.search_view(ink, cx).into_any_element(),
+            ),
+            _ => (
+                "centre-assets",
+                self.assets(ink, wide, !tree, width >= TREE_BREAK, show_time, cx)
+                    .into_any_element(),
+            ),
         };
+        // Each surface rises and fades in as it takes the centre pane.
+        let content = crate::motion::reveal(
+            surface,
+            div().size_full().child(content),
+            crate::motion::RISE,
+            window,
+            cx,
+        );
         group = group.child(
             resizable_panel()
                 .size_range(px(420.)..px(10000.))
