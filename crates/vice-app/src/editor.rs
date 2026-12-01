@@ -10,7 +10,7 @@ mod menu;
 use crate::i18n::{problem_text, t, tf};
 use gpui_kit::{
     component::{
-        ActiveTheme, Sizable,
+        ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
         input::{
             EditorState, Escape, Input, InputEditsEvent, InputEvent, InputState, Rope, RopeExt,
@@ -174,6 +174,8 @@ pub struct Editor {
     tab_scroll: ScrollHandle,
     confirming: Option<EntityId>,
     cancel_focus: FocusHandle,
+    /// Edit Mode is off: the buffer and line commands refuse changes.
+    pub read_only: bool,
     options: ViewOptions,
     line_prompt: Option<LinePrompt>,
 }
@@ -191,8 +193,17 @@ impl Editor {
             tab_scroll: ScrollHandle::new(),
             confirming: None,
             cancel_focus: cx.focus_handle().tab_stop(true),
+            read_only: false,
             options,
             line_prompt: None,
+        }
+    }
+
+    /// Turns the read-only state on or off with Edit Mode.
+    pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
+        if self.read_only != read_only {
+            self.read_only = read_only;
+            cx.notify();
         }
     }
 
@@ -228,6 +239,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let Some(buffer) = self.editable_tab(window, cx) else {
             return;
         };
@@ -309,6 +323,14 @@ impl Editor {
 
     pub fn has_tabs(&self) -> bool {
         !self.tabs.is_empty()
+    }
+
+    /// The active tab's buffer text, for tests outside this module.
+    #[cfg(test)]
+    pub fn active_text(&self, cx: &App) -> Option<String> {
+        self.tabs
+            .get(self.active)
+            .map(|tab| tab.buffer.read(cx).text().to_string())
     }
 
     fn tab_titles(&self) -> &[String] {
@@ -436,6 +458,14 @@ impl Editor {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.error = Some(t("editor.locked_save"));
+                window.focus(&tab.buffer.focus_handle(cx), cx);
+            }
+            cx.notify();
+            return false;
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return false;
         };
@@ -633,13 +663,17 @@ impl Render for Editor {
         };
         let path = active.document.relative.display().to_string();
         let composing = active.composing(window, cx);
-        let status = t(if composing {
+        let mut status = t(if composing {
             "editor.composing"
         } else if active.dirty(cx) {
             "editor.unsaved"
         } else {
             "editor.saved"
         });
+        if self.read_only {
+            status.push_str("  ·  ");
+            status.push_str(&t("editor.readonly"));
+        }
         let tabs = TabBar::new("editor-tabs")
             .flex_none()
             .min_w_0()
@@ -704,8 +738,13 @@ impl Render for Editor {
                 .child(
                     Button::new("editor-save")
                         .compact()
+                        .disabled(self.read_only)
                         .label(t("editor.save"))
-                        .tooltip(t("editor.save_tip"))
+                        .tooltip(if self.read_only {
+                            t("editor.locked_save")
+                        } else {
+                            t("editor.save_tip")
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.save(window, cx);
                         })),

@@ -758,6 +758,38 @@ impl Shell {
                             .text_color(ink.quiet)
                             .child(count)
                     }))
+                    .child(
+                        Button::new("edit-mode")
+                            .accessibility_label(t(if self.prefs.edit_locked {
+                                "editmode.unlock_hint"
+                            } else {
+                                "editmode.lock_hint"
+                            }))
+                            .tooltip(t(if self.prefs.edit_locked {
+                                "editmode.unlock_hint"
+                            } else {
+                                "editmode.lock_hint"
+                            }))
+                            .tab_stop(true)
+                            .ghost()
+                            .compact()
+                            .size(px(size::ICON_BUTTON))
+                            .icon(
+                                Icon::default()
+                                    .path(if self.prefs.edit_locked {
+                                        "icons/lock.svg"
+                                    } else {
+                                        "icons/lock-open.svg"
+                                    })
+                                    .with_size(px(size::ICON)),
+                            )
+                            .text_color(if self.prefs.edit_locked {
+                                ink.quiet
+                            } else {
+                                ink.focus
+                            })
+                            .on_click(cx.listener(|shell, _, _, cx| shell.toggle_edit_lock(cx))),
+                    )
                     .child(utility(
                         "filter-assets",
                         IconName::Search,

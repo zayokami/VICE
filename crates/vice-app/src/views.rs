@@ -20,6 +20,8 @@ use vice_core::Game;
 const FOLDER: &str = "icons/folder.svg";
 const OPEN: &str = "icons/folder-open.svg";
 const NEXT: &str = "icons/chevron-right.svg";
+const LOCK: &str = "icons/lock.svg";
+const LOCK_OPEN: &str = "icons/lock-open.svg";
 
 fn icon(path: &'static str, size: f32) -> Icon {
     Icon::default().path(path).with_size(px(size))
@@ -319,6 +321,41 @@ impl Shell {
                     )
             }))
             .child(divider(ink))
+            .when(width >= 760., |bar| {
+                bar.child(
+                    Button::new("edit-mode")
+                        .accessibility_label(t(if self.prefs.edit_locked {
+                            "editmode.unlock_hint"
+                        } else {
+                            "editmode.lock_hint"
+                        }))
+                        .tooltip(t(if self.prefs.edit_locked {
+                            "editmode.unlock_hint"
+                        } else {
+                            "editmode.lock_hint"
+                        }))
+                        .tab_stop(true)
+                        .ghost()
+                        .occlude()
+                        .icon(
+                            Icon::default()
+                                .path(if self.prefs.edit_locked {
+                                    LOCK
+                                } else {
+                                    LOCK_OPEN
+                                })
+                                .with_size(px(size::ICON)),
+                        )
+                        .size(px(size::ICON_BUTTON))
+                        .ml(px(8.))
+                        .text_color(if self.prefs.edit_locked {
+                            ink.quiet
+                        } else {
+                            ink.focus
+                        })
+                        .on_click(cx.listener(|shell, _, _, cx| shell.toggle_edit_lock(cx))),
+                )
+            })
             .child(
                 Button::new("Settings")
                     .accessibility_label(t("nav.settings"))
@@ -1225,6 +1262,108 @@ impl Shell {
 }
 
 impl Shell {
+    /// The Edit Mode confirmation: turning writes back on asks first.
+    fn unlock_edit_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.unlock_prompt {
+            return None;
+        }
+        let dont_ask = self.unlock_prompt_dont_ask;
+        Some(
+            div()
+                .id("unlock-edit-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .child(crate::motion::reveal(
+                    "unlock-edit",
+                    div()
+                        .id("unlock-edit")
+                        .debug_selector(|| "unlock-edit".into())
+                        .role(Role::Alert)
+                        .w(px(460.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(size::TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t("editmode.confirm_title")),
+                        )
+                        .child(
+                            div()
+                                .text_color(ink.quiet)
+                                .child(t("editmode.confirm_body")),
+                        )
+                        .child(
+                            action(
+                                "unlock-dont-ask",
+                                format!(
+                                    "{} {}",
+                                    if dont_ask { "✓" } else { "  " },
+                                    t("editmode.dont_ask")
+                                ),
+                                cx,
+                                |shell, _, cx| {
+                                    shell.unlock_prompt_dont_ask = !shell.unlock_prompt_dont_ask;
+                                    cx.notify();
+                                },
+                            )
+                            .ghost()
+                            .small()
+                            .h(px(size::BUTTON)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    action(
+                                        "stay-locked",
+                                        t("editmode.stay_locked"),
+                                        cx,
+                                        |shell, _, cx| shell.cancel_unlock(cx),
+                                    )
+                                    .small()
+                                    .h(px(size::BUTTON)),
+                                )
+                                .child(
+                                    action(
+                                        "unlock-edit-confirm",
+                                        t("editmode.unlock_button"),
+                                        cx,
+                                        |shell, _, cx| shell.confirm_unlock(cx),
+                                    )
+                                    .primary()
+                                    .small()
+                                    .h(px(size::BUTTON)),
+                                ),
+                        ),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// A blocking notice shown when a monitored game or multiplayer client starts.
     fn game_block_window(
         &self,
@@ -1375,5 +1514,6 @@ impl Render for Shell {
             .child(self.status_bar(ink))
             .children(self.sponsor_window(ink, window, cx))
             .children(self.game_block_window(ink, window, cx))
+            .children(self.unlock_edit_window(ink, window, cx))
     }
 }

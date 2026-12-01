@@ -240,6 +240,16 @@ mod tests {
     }
 
     #[test]
+    fn a_sighting_is_taken_once() {
+        take_detected();
+        assert_eq!(take_detected(), None);
+        remember("FiveM.exe".into());
+        remember("RedM.exe".into());
+        assert_eq!(take_detected().as_deref(), Some("FiveM.exe"));
+        assert_eq!(take_detected(), None);
+    }
+
+    #[test]
     fn names_that_are_too_long_or_not_ascii_are_skipped() {
         let long = vec![b'a' as u16; 80];
         assert!(lowercase_name(&long).is_none());

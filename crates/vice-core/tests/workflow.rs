@@ -509,6 +509,8 @@ fn preferences_and_history_survive_a_fresh_session() {
         default_directory: Some(home.path().join("projects")),
         collapsed_sections: vec!["Red Dead Redemption".into()],
         language: Some("ru".into()),
+        edit_locked: false,
+        edit_lock_prompt: false,
         editor_soft_wrap: true,
         editor_whitespace: true,
     };
@@ -529,6 +531,7 @@ fn preferences_and_history_survive_a_fresh_session() {
         (prefs.editor_soft_wrap, prefs.editor_whitespace),
         (true, true)
     );
+    assert_eq!((prefs.edit_locked, prefs.edit_lock_prompt), (false, false));
     assert_eq!(
         (prefs.dark, prefs.compact),
         (settings.dark, settings.compact)

@@ -77,6 +77,10 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Press **Ctrl+G** and type a line number, or `line:column`, to jump there. **Ctrl+/** comments or uncomments the selected lines (Lua `--`, TOML and YAML `#`, XML `<!-- -->`), **Alt+Up** and **Alt+Down** move them, **Ctrl+Shift+D** duplicates them, and **Ctrl+Shift+K** deletes them. The same commands, **Alt+Z** to wrap long lines, and a **Show Whitespace** toggle are in the right-click menu; wrap and whitespace are remembered.
 - The editor accepts UTF-8 files up to 1 MiB. It keeps a BOM if one is present, and keeps LF or CRLF line endings. Files with mixed line endings or binary control bytes stay out of the editor. If the file changes on disk, VICE keeps your edits in the tab instead of overwriting the other version.
 
+### Edit Mode
+
+VICE starts with **Edit Mode off**: the text editor is read-only and the lock icon in the title bar shows a closed lock. Click the lock to turn Edit Mode on; the first time, VICE asks for confirmation and offers **Don't show this again**. Clicking the lock while Edit Mode is on locks it again immediately, and refuses while a draft has unsaved changes. The choice is saved with the preferences.
+
 ### Settings
 
 Open Settings with the gear in the title bar to choose the interface language, Dark or Light, Standard or Compact row spacing, and the default location for new projects. Changes apply immediately and are remembered.

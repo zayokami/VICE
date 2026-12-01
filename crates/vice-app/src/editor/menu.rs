@@ -21,6 +21,7 @@ impl Editor {
         let buffer = tab.buffer.clone();
         let commentable = lines::comment_style(&tab.document.relative).is_some();
         let options = self.options;
+        let read_only = self.read_only;
         div()
             .id(("editor-surface", buffer.entity_id()))
             .size_full()
@@ -29,7 +30,7 @@ impl Editor {
                     .h(relative(1.))
                     .w_full()
                     .aria_label(tf("editor.edit_label", &[("path", path)]))
-                    .readonly(self.confirming.is_some())
+                    .readonly(self.read_only || self.confirming.is_some())
                     // Keep Kit's right-click caret placement. The surrounding
                     // themed popup supplies the commands in place of its native menu.
                     .context_menu(|menu, _, _| menu),
@@ -37,7 +38,8 @@ impl Editor {
             .context_menu(move |menu, window, cx| {
                 let capabilities = buffer.read(cx).context_menu_capabilities();
                 let copyable = capabilities.is_copyable();
-                let editable = capabilities.is_editable()
+                let editable = !read_only
+                    && capabilities.is_editable()
                     && buffer.update(cx, |state, cx| {
                         state.marked_text_range(window, cx).is_none()
                     });

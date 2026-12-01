@@ -57,6 +57,10 @@ pub struct Shell {
     pub sponsor_focus: FocusHandle,
     /// The game or multiplayer client that made VICE close itself.
     pub game_block: Option<String>,
+    /// The Edit Mode unlock prompt is open.
+    pub unlock_prompt: bool,
+    /// The prompt's "don't show this again" choice for this opening.
+    pub unlock_prompt_dont_ask: bool,
     pub editor: Option<Entity<Editor>>,
     pub show_editor: bool,
     close_prompt_pending: bool,
@@ -152,6 +156,8 @@ impl Shell {
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
+            unlock_prompt: false,
+            unlock_prompt_dont_ask: false,
             editor: None,
             show_editor: false,
             close_prompt_pending: false,
@@ -671,6 +677,56 @@ impl Shell {
         }
     }
 
+    fn sync_editor_lock(&mut self, cx: &mut Context<Self>) {
+        let locked = self.prefs.edit_locked;
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |editor, cx| editor.set_read_only(locked, cx));
+        }
+    }
+
+    pub fn set_edit_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
+        if self.prefs.edit_locked != locked {
+            self.prefs.edit_locked = locked;
+            self.sync_editor_lock(cx);
+            self.save_prefs(cx);
+            cx.notify();
+        }
+    }
+
+    /// Title-bar lock: locking is immediate, unlocking may ask first.
+    pub fn toggle_edit_lock(&mut self, cx: &mut Context<Self>) {
+        if self.prefs.edit_locked {
+            if self.prefs.edit_lock_prompt {
+                self.unlock_prompt = true;
+                self.unlock_prompt_dont_ask = false;
+            } else {
+                self.set_edit_locked(false, cx);
+            }
+        } else {
+            if self.has_unsaved(cx) {
+                self.feedback = Feedback::Status("status.save_before_lock");
+                cx.notify();
+                return;
+            }
+            self.set_edit_locked(true, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_unlock(&mut self, cx: &mut Context<Self>) {
+        if self.unlock_prompt_dont_ask {
+            self.prefs.edit_lock_prompt = false;
+        }
+        self.unlock_prompt = false;
+        self.set_edit_locked(false, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_unlock(&mut self, cx: &mut Context<Self>) {
+        self.unlock_prompt = false;
+        cx.notify();
+    }
+
     /// Shows the closing notice without leaving; tests use this.
     pub fn show_game_block(&mut self, exe: String, cx: &mut Context<Self>) {
         self.game_block = Some(exe);
@@ -1137,6 +1193,8 @@ impl Shell {
                             editor
                         });
                         editor.update(cx, |editor, cx| editor.open(document, window, cx));
+                        let locked = shell.prefs.edit_locked;
+                        editor.update(cx, |editor, cx| editor.set_read_only(locked, cx));
                         shell.show_editor = true;
                         shell.compact_pane = CompactPane::Content;
                         shell.feedback = Feedback::Idle;

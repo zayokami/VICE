@@ -25,7 +25,10 @@ fn open_shell(cx: &mut TestAppContext, directory: &Path) -> (AnyWindowHandle, En
         };
         gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| {
-                let shell = Shell::new(SettingsStore(directory.join("settings")), cx);
+                let mut shell = Shell::new(SettingsStore(directory.join("settings")), cx);
+                // Most tests exercise editing, so they start with Edit Mode on.
+                // The lock itself is covered by its own tests below.
+                shell.prefs.edit_locked = false;
                 let owner = cx.weak_entity();
                 window.on_window_should_close(cx, move |window, cx| {
                     owner
@@ -300,20 +303,86 @@ fn home_titles_and_game_rows_share_one_left_edge(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn edit_mode_starts_locked_and_unlocking_asks_with_an_opt_out(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.set_edit_locked(true, cx));
+        window.render_frame(cx);
+        assert!(shell.read(cx).prefs.edit_locked);
+        window.click("edit-mode", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("unlock-edit-confirm").is_some());
+        // Keep locked leaves everything as it was.
+        window.click("stay-locked", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("unlock-edit-confirm").is_none());
+        assert!(shell.read(cx).prefs.edit_locked);
+        // Unlock with the opt-out chosen.
+        window.click("edit-mode", cx);
+        window.render_frame(cx);
+        window.click("unlock-dont-ask", cx);
+        window.click("unlock-edit-confirm", cx);
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(!shell.prefs.edit_locked);
+        let prefs = shell.store.preferences().unwrap();
+        assert!(!prefs.edit_locked);
+        assert!(!prefs.edit_lock_prompt);
+    });
+    // With the prompt off, locking and unlocking no longer asks.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("edit-mode", cx);
+        assert!(shell.read(cx).prefs.edit_locked);
+        window.click("edit-mode", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("unlock-edit-confirm").is_none());
+        assert!(!shell.read(cx).prefs.edit_locked);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn edit_mode_off_keeps_the_editor_read_only(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("down", cx);
+        shell.update(cx, |shell, cx| shell.set_edit_locked(true, cx));
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = shell.read(cx).editor.clone().unwrap();
+        assert!(editor.read(cx).read_only);
+        let before = editor.read(cx).active_text(cx).unwrap();
+        window.input("x", cx);
+        window.press("ctrl-s", cx);
+        assert_eq!(editor.read(cx).active_text(cx).unwrap(), before);
+        assert!(!editor.read(cx).is_dirty(cx));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn a_running_game_makes_vice_show_a_closing_notice(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_shell(cx, temp.path());
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("game-block").is_none());
-        shell.update(cx, |shell, cx| {
-            shell.show_game_block("FiveM.exe".into(), cx);
-        });
+        shell.update(cx, |shell, cx| shell.block_for_game("FiveM.exe".into(), cx));
     })
     .unwrap();
     let mut view = VisualTestContext::from_window(handle, cx);
     view.update(|window, cx| window.render_frame(cx));
+    // The blocking notice names the notice and offers the immediate exit.
     assert!(view.debug_bounds("game-block").is_some());
+    assert!(view.update(|window, _| window.find("quit-now").visible()));
 }
 
 #[gpui_kit::test]

@@ -22,6 +22,12 @@ pub struct Preferences {
     /// The interface language tag, such as `zh-CN`. `None` follows the system.
     #[serde(default)]
     pub language: Option<String>,
+    /// Edit Mode is off until the user turns it on.
+    #[serde(default = "default_true")]
+    pub edit_locked: bool,
+    /// Ask before turning Edit Mode on.
+    #[serde(default = "default_true")]
+    pub edit_lock_prompt: bool,
     /// Wrap long lines in the text editor.
     #[serde(default)]
     pub editor_soft_wrap: bool,
@@ -39,6 +45,8 @@ impl Default for Preferences {
             inspector_width: default_inspector_width(),
             default_directory: None,
             collapsed_sections: Vec::new(),
+            edit_locked: true,
+            edit_lock_prompt: true,
             language: None,
             editor_soft_wrap: false,
             editor_whitespace: false,
@@ -48,6 +56,10 @@ impl Default for Preferences {
 
 fn default_inspector_width() -> f32 {
     280.
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
