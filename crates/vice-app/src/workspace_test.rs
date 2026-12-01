@@ -369,6 +369,29 @@ fn edit_mode_off_keeps_the_editor_read_only(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, _) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Settings", cx);
+        window.render_frame(cx);
+        window.click("about-open", cx);
+    })
+    .unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("about-window").is_some());
+    // The MIT text and the third-party section are present.
+    assert!(view.debug_bounds("about-license").is_some());
+    // Escape closes it.
+    view.update(|window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    });
+    assert!(view.debug_bounds("about-window").is_none());
+}
+
+#[gpui_kit::test]
 fn a_running_game_makes_vice_show_a_closing_notice(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_shell(cx, temp.path());

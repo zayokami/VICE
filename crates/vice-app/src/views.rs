@@ -1007,6 +1007,38 @@ impl Shell {
                             .h(px(size::BUTTON))
                             .px(px(8.)),
                         ),
+                )
+                .child(
+                    div()
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(ink.line)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(t("settings.about"))
+                                .child(
+                                    div()
+                                        .text_size(px(size::META))
+                                        .text_color(ink.quiet)
+                                        .child(t("settings.about_note")),
+                                ),
+                        )
+                        .child(
+                            action("about-open", t("about.open"), cx, |shell, window, cx| {
+                                shell.open_about(window, cx)
+                            })
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.)),
+                        ),
                 ),
         )
     }
@@ -1263,6 +1295,231 @@ impl Shell {
 }
 
 impl Shell {
+    fn about_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let sample = crate::motion::presence("about-window", self.about_open, window, cx);
+        if !sample.should_render() {
+            return None;
+        }
+        let progress = sample.progress;
+        let leaving = crate::motion::is_leaving(sample);
+        let third_party: &[(&str, &str)] = &[
+            (
+                "gpui-kit, gpui-base, gpui-component, gpui-pre, gpui-fast",
+                "Apache-2.0",
+            ),
+            ("gpui-kit-assets", "Apache-2.0"),
+            ("Lucide icons", "ISC"),
+            ("anyhow", "MIT OR Apache-2.0"),
+            ("chrono", "MIT OR Apache-2.0"),
+            ("lsp-types", "MIT"),
+            ("unicode-ident", "(MIT OR Apache-2.0) AND Unicode-3.0"),
+            ("serde, serde_json", "MIT OR Apache-2.0"),
+            ("sha2", "MIT OR Apache-2.0"),
+            ("tempfile", "MIT OR Apache-2.0"),
+            ("uuid", "Apache-2.0 OR MIT"),
+            ("memmap2", "MIT OR Apache-2.0"),
+            (
+                "rustix",
+                "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+            ),
+            ("windows-sys", "MIT OR Apache-2.0"),
+            (
+                "tree-sitter-lua, tree-sitter-toml-ng, tree-sitter-html, tree-sitter-yaml",
+                "MIT",
+            ),
+        ];
+        let row = |label: String, value: String| {
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font(meta_font())
+                        .text_size(px(size::META))
+                        .line_height(px(size::META_LINE))
+                        .min_w_0()
+                        .text_right()
+                        .child(value),
+                )
+        };
+        Some(
+            div()
+                .id("about-backdrop")
+                .absolute()
+                .inset_0()
+                .when(!leaving, |backdrop| backdrop.occlude())
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(crate::motion::scrim(cx.theme().overlay, progress))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.close_about(window, cx)),
+                )
+                .child(crate::motion::reveal(
+                    "about-window",
+                    div()
+                        .id("about-window")
+                        .debug_selector(|| "about-window".into())
+                        .role(Role::Alert)
+                        .track_focus(&self.about_focus)
+                        .w(px(560.))
+                        .max_w(px(640.))
+                        .max_h(px(520.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .opacity(0.2 + 0.8 * progress)
+                        .relative()
+                        .top(crate::motion::leaving_offset(sample, crate::motion::RISE))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(size::TITLE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(t("about.title")),
+                                )
+                                .child(
+                                    action(
+                                        "about-close",
+                                        t("about.close"),
+                                        cx,
+                                        |shell, window, cx| shell.close_about(window, cx),
+                                    )
+                                    .ghost()
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .px(px(8.)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("about-body")
+                                .overflow_y_scroll()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.))
+                                .child(row(
+                                    t("about.version"),
+                                    env!("CARGO_PKG_VERSION").to_owned(),
+                                ))
+                                .child(row(t("about.developer"), "zayoka".into()))
+                                .child(row(t("about.copyright"), "© 2026 zayoka".into()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(size::META))
+                                                .text_color(ink.quiet)
+                                                .child(t("about.license")),
+                                        )
+                                        .child(div().child(t("about.license_note")))
+                                        .child(
+                                            div()
+                                                .id("about-license")
+                                                .debug_selector(|| "about-license".into())
+                                                .font(meta_font())
+                                                .text_size(px(size::META))
+                                                .line_height(px(size::META_LINE))
+                                                .max_h(px(120.))
+                                                .overflow_y_scroll()
+                                                .p(px(8.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(ink.line)
+                                                .whitespace_normal()
+                                                .child(include_str!("../../../LICENSE")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(size::META))
+                                                .text_color(ink.quiet)
+                                                .child(t("about.third_party")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(size::META))
+                                                .text_color(ink.quiet)
+                                                .child(t("about.third_party_note")),
+                                        )
+                                        .children(third_party.iter().map(|(name, license)| {
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .justify_between()
+                                                .gap(px(12.))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .text_size(px(size::META))
+                                                        .child(*name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(size::META))
+                                                        .text_color(ink.quiet)
+                                                        .child(*license),
+                                                )
+                                        })),
+                                )
+                                .child(row(
+                                    t("about.repository"),
+                                    "github.com/zayokami/VICE".into(),
+                                )),
+                        )
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.close_about(window, cx);
+                                cx.stop_propagation();
+                            }
+                        })),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+}
+
+impl Shell {
     /// The Edit Mode confirmation: turning writes back on asks first.
     fn unlock_edit_window(
         &self,
@@ -1507,5 +1764,6 @@ impl Render for Shell {
             .children(self.sponsor_window(ink, window, cx))
             .children(self.game_block_window(ink, window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
+            .children(self.about_window(ink, window, cx))
     }
 }

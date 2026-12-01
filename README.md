@@ -81,6 +81,10 @@ The manifest travels with the project. Preferences and recent projects stay on y
 
 VICE starts with **Edit Mode off**: the text editor is read-only and the lock icon in the title bar shows a closed lock. Click the lock to turn Edit Mode on; the first time, VICE asks for confirmation and offers **Don't show this again**. Clicking the lock while Edit Mode is on locks it again immediately, and refuses while a draft has unsaved changes. The choice is saved with the preferences.
 
+### About
+
+**Settings > About > View** opens a window with the version, developer, copyright, the full MIT license text, and the licenses of the open-source projects VICE uses (direct runtime dependencies, with versions pinned in `Cargo.lock`).
+
 ### Settings
 
 Open Settings with the gear in the title bar to choose the interface language, Dark or Light, Standard or Compact row spacing, and the default location for new projects. Changes apply immediately and are remembered.

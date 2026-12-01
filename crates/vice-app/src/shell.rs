@@ -57,6 +57,9 @@ pub struct Shell {
     pub sponsor_focus: FocusHandle,
     /// The game or multiplayer client that made VICE close itself.
     pub game_block: Option<String>,
+    /// The About window is open.
+    pub about_open: bool,
+    pub about_focus: FocusHandle,
     /// The Edit Mode unlock prompt is open.
     pub unlock_prompt: bool,
     /// The prompt's "don't show this again" choice for this opening.
@@ -156,6 +159,8 @@ impl Shell {
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
+            about_open: false,
+            about_focus: cx.focus_handle().tab_stop(true),
             unlock_prompt: false,
             unlock_prompt_dont_ask: false,
             editor: None,
@@ -724,6 +729,18 @@ impl Shell {
 
     pub fn cancel_unlock(&mut self, cx: &mut Context<Self>) {
         self.unlock_prompt = false;
+        cx.notify();
+    }
+
+    pub fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.about_open = true;
+        window.focus(&self.about_focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.about_open = false;
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
