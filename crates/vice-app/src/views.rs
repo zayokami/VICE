@@ -9,6 +9,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         menu::{DropdownMenu as _, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
@@ -1311,22 +1312,13 @@ impl Shell {
                                 .child(t("editmode.confirm_body")),
                         )
                         .child(
-                            action(
-                                "unlock-dont-ask",
-                                format!(
-                                    "{} {}",
-                                    if dont_ask { "✓" } else { "  " },
-                                    t("editmode.dont_ask")
-                                ),
-                                cx,
-                                |shell, _, cx| {
-                                    shell.unlock_prompt_dont_ask = !shell.unlock_prompt_dont_ask;
+                            Checkbox::new("unlock-dont-ask")
+                                .label(t("editmode.dont_ask"))
+                                .checked(dont_ask)
+                                .on_click(cx.listener(|shell, checked: &bool, _, cx| {
+                                    shell.unlock_prompt_dont_ask = *checked;
                                     cx.notify();
-                                },
-                            )
-                            .ghost()
-                            .small()
-                            .h(px(size::BUTTON)),
+                                })),
                         )
                         .child(
                             div()
