@@ -103,12 +103,8 @@ fn main() -> ExitCode {
     if let Some(exit) = single_instance() {
         return exit;
     }
-    if let Some(exe) = game_watch::running_game() {
-        return startup_error(&format!(
-            "VICE cannot start while {} is running. Close the game or its multiplayer client, then open VICE again.",
-            exe
-        ));
-    }
+    // A game that is already running is reported by the in-app notice, so VICE
+    // opens first and tells the user there instead of failing before the window.
     game_watch::spawn_watcher();
     let Some(data) = std::env::var_os("LOCALAPPDATA")
         .filter(|path| !path.is_empty())

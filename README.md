@@ -85,7 +85,7 @@ On first launch VICE follows the Windows display language: Simplified Chinese, T
 
 ## While a game is running
 
-GTA Online, Red Dead Online, FiveM, and RedM cannot be told apart from the same game's story mode without reading the game's memory, which VICE never does. So while a monitored process runs, VICE refuses to start, and if one appears while VICE is open, VICE shows a notice and closes itself within a few seconds. Monitored processes are:
+GTA Online, Red Dead Online, FiveM, and RedM cannot be told apart from the same game's story mode without reading the game's memory, which VICE never does. So while a monitored process runs, VICE opens with a notice and closes itself within a few seconds, whether the game was already running or starts while VICE is open. Monitored processes are:
 
 - Grand Theft Auto V: `GTA5.exe`, `GTA5_Enhanced.exe`, `PlayGTAV.exe`, `PlayGTAV_Enhanced.exe`, `GTAVLauncher.exe`
 - Red Dead Redemption 2: `RDR2.exe`, `PlayRDR2.exe`
