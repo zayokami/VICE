@@ -782,7 +782,6 @@ impl Shell {
                 true
             }
         });
-        others.push(Game::Generic);
         let mut sections = div().flex().flex_col().gap(px(24.));
         for (title, games) in &franchises {
             sections = sections.child(self.franchise(Some(title), games, ink, window, cx));
@@ -995,17 +994,6 @@ impl Shell {
             ],
             cx,
         );
-        let directory = self
-            .prefs
-            .default_directory
-            .as_ref()
-            .map(|p| metadata(p, ink))
-            .unwrap_or_else(|| {
-                div()
-                    .text_size(px(size::META))
-                    .text_color(ink.quiet)
-                    .child(t("settings.home_folder"))
-            });
         div().child(page_title(&t("settings.title"), ink)).child(
             div()
                 .mt(px(8.))
@@ -1085,18 +1073,6 @@ impl Shell {
                         .mt(px(28.))
                         .child(section_title(&t("settings.section_workspace"))),
                 )
-                .child(preference_row(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(t("settings.location"))
-                        .child(directory),
-                    action("folder", t("settings.choose_folder"), cx, |shell, _, cx| {
-                        shell.pick_existing(true, cx)
-                    }),
-                    ink,
-                ))
                 .child(toggle_row(
                     "setting-reopen-last",
                     t("settings.reopen"),

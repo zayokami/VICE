@@ -123,9 +123,6 @@ fn new_project_shortcut_on_home_requests_a_game_without_creating_files(cx: &mut 
     let temp = tempdir().unwrap();
     let (handle, shell) = open_shell(cx, temp.path());
     cx.update_window(handle, |_, window, cx| {
-        shell.update(cx, |shell, _| {
-            shell.prefs.default_directory = Some(temp.path().to_owned());
-        });
         window.press("ctrl-shift-n", cx);
     })
     .unwrap();
@@ -156,7 +153,7 @@ fn created_project_persists_the_selected_game_and_restores_it_from_home(cx: &mut
         window.render_frame(cx);
         assert!(shell.read(cx).page == Page::Home);
         assert_eq!(shell.read(cx).selected_game, None);
-        assert!(window.find("game-generic").visible());
+        assert!(window.try_find("game-generic").is_none());
         for _ in 0..32 {
             if window.find("game-gta-vi").focused() == Some(true) {
                 break;
@@ -208,8 +205,8 @@ fn created_project_persists_the_selected_game_and_restores_it_from_home(cx: &mut
     cx.simulate_window_resize(handle, size(px(1100.), px(800.)));
     cx.update_window(handle, |_, window, cx| {
         window.click("Home", cx);
-        window.click("game-generic", cx);
-        assert_eq!(shell.read(cx).selected_game, Some(Game::Generic));
+        window.click("game-max-payne-3", cx);
+        assert_eq!(shell.read(cx).selected_game, Some(Game::MaxPayne3));
         assert!(shell.read(cx).project.is_none());
         window.click("Home", cx);
         window.click(("recent", 0usize), cx);
@@ -263,13 +260,13 @@ fn home_lists_every_game_and_a_new_title_restores_its_workspace(cx: &mut TestApp
             ("game-rdr", "Red Dead Redemption, Includes Undead Nightmare"),
             ("game-rdr-2", "Red Dead Redemption 2"),
             ("game-max-payne-3", "Max Payne 3"),
-            ("game-generic", "Other Game, Any project folder"),
         ];
         for (id, label) in choices {
             let choice = window.find(id);
             assert!(choice.visible(), "{id}");
             assert_eq!(choice.label(), Some(label));
         }
+        assert!(window.try_find("game-generic").is_none());
         window.click("game-max-payne-3", cx);
         assert_eq!(shell.read(cx).selected_game, Some(Game::MaxPayne3));
         window.click("open", cx);
@@ -1820,7 +1817,7 @@ fn failed_creation_keeps_the_dialog_and_preserves_existing_files(cx: &mut TestAp
     let (handle, shell) = open_shell(cx, temp.path());
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("game-generic", cx);
+        window.click("game-max-payne-3", cx);
         window.click("new", cx);
     })
     .unwrap();
@@ -1903,7 +1900,7 @@ fn preferences_write_failure_recovers_on_the_next_change(cx: &mut TestAppContext
 
     fs::remove_file(&folder).unwrap();
     shell.update(cx, |shell, cx| {
-        shell.prefs.default_directory = Some(temp.path().to_owned());
+        shell.prefs.show_background_activity = false;
         shell.save_prefs(cx);
     });
     view.update(|window, cx| {
@@ -1911,7 +1908,7 @@ fn preferences_write_failure_recovers_on_the_next_change(cx: &mut TestAppContext
         assert!(window.try_find("dismiss-error").is_none());
         let saved = shell.read(cx).store.preferences().unwrap();
         assert!(saved.compact);
-        assert_eq!(saved.default_directory.as_deref(), Some(temp.path()));
+        assert!(!saved.show_background_activity);
     });
 }
 
@@ -2627,7 +2624,7 @@ fn switching_games_from_home_keeps_a_dirty_document_in_its_original_project(
     cx.update_window(handle, |_, window, cx| {
         assert!(editor_is_dirty(&shell, cx));
         window.click("Home", cx);
-        window.click("game-generic", cx);
+        window.click("game-max-payne-3", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -2862,7 +2859,7 @@ fn workspace_navigation_requires_a_selected_game(cx: &mut TestAppContext) {
         assert!(shell.read(cx).page == Page::Projects);
 
         window.click("Home", cx);
-        window.click("game-generic", cx);
+        window.click("game-gta-v-legacy", cx);
         assert!(shell.read(cx).project.is_none());
         window.click("Settings", cx);
         assert_eq!(window.find("Workspace").disabled(), None);

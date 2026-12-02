@@ -14,8 +14,6 @@ A project is an ordinary folder of mod files with a small manifest, so you can m
 | Red Dead Redemption | Red Dead Redemption (PC), including Undead Nightmare · Red Dead Redemption 2 (PC) |
 | Max Payne | Max Payne 3 |
 
-**Other Game** covers any other project folder.
-
 The game you pick is saved in the project manifest. Every game gets the same workspace: browsing, file properties, SHA-256 checksums, and text editing, plus the archive and texture formats listed below.
 
 ## Features
@@ -37,12 +35,12 @@ On Windows, install the Rust MSVC toolchain, Visual Studio C++ Build Tools, the 
 cargo run --locked -p vice-app
 ```
 
-1. **Pick a game.** On Home, choose a game, or **Other Game** for any other folder. Click a series title to collapse or expand it; VICE remembers which series you collapsed. On wide windows, recent projects sit to the right of the game list.
-2. **Create a project.** Press **Ctrl+Shift+N** to open the in-app project picker. Browse or type the game's installation folder, then name a new project folder inside it. VICE creates that folder and a binary `project.VICEPF` manifest that records the project ID, name, and game. If the chosen folder does not contain the game's executable, VICE warns but lets you continue. For **Other Game**, choose a parent folder for the new project instead. The picker stays inside VICE; no File Explorer window opens.
+1. **Pick a game.** On Home, choose a game. Click a series title to collapse or expand it; VICE remembers which series you collapsed. On wide windows, recent projects sit to the right of the game list.
+2. **Create a project.** Press **Ctrl+Shift+N** to open the in-app project picker. Browse or type the game's installation folder, then name a new project folder inside it. VICE creates that folder and a binary `project.VICEPF` manifest that records the project ID, name, and game. If the chosen folder does not contain the game's executable, VICE warns but lets you continue. The picker stays inside VICE; no File Explorer window opens.
 3. **Add files.** Copy your mod files in with File Explorer, then click **Refresh** in VICE.
 4. **Reopen later.** Pick the project under **Recent Projects** on Home, or press **Ctrl+O** and choose its `.VICEPF` file. VICE restores the game recorded in the file.
 
-The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`. If a recent project has moved, click it and use **Choose Project File…** to locate the manifest; **Remove from Recents** drops the entry and leaves the files on disk. Legacy `vice.project.json` files open in the **Other Game** workspace and keep their original format.
+The manifest travels with the project. Preferences and recent projects stay on your machine under `%LOCALAPPDATA%\VICE`. If a recent project has moved, click it and use **Choose Project File…** to locate the manifest; **Remove from Recents** drops the entry and leaves the files on disk. Legacy `vice.project.json` files still open and keep their original format.
 
 ## Using the workspace
 
@@ -109,7 +107,7 @@ VICE starts with **Edit Mode off**: the text editor is read-only and the lock ic
 
 ### Settings
 
-Open Settings with the gear in the title bar. **General** sets the interface language, Dark or Light, and Standard or Compact row spacing. **Editor** controls line wrapping, whitespace marks, and whether Edit Mode asks before turning on. **Workspace** sets the default Other Game location, whether the last project reopens at launch, and whether encrypted archives may read keys from local game files. **Background** shows the running and queued job counts in the status line and sets the concurrent job limit to Auto, 2, 3, or 4. Changes apply immediately and are remembered. The same page links to the sponsor window, opens the GitHub repository so you can star the project, and opens About.
+Open Settings with the gear in the title bar. **General** sets the interface language, Dark or Light, and Standard or Compact row spacing. **Editor** controls line wrapping, whitespace marks, and whether Edit Mode asks before turning on. **Workspace** sets whether the last project reopens at launch and whether encrypted archives may read keys from local game files. **Background** shows the running and queued job counts in the status line and sets the concurrent job limit to Auto, 2, 3, or 4. Changes apply immediately and are remembered. The same page links to the sponsor window, opens the GitHub repository so you can star the project, and opens About.
 
 On first launch VICE follows the Windows display language: Simplified Chinese, Traditional Chinese (Taiwan, Hong Kong, and Macau), Russian, or English for anything else. File and folder names always keep their original language, and game titles stay as published. Use **Close Project** in the title bar to close the current project.
 
