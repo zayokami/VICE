@@ -1034,6 +1034,80 @@ fn selecting_an_rpf_opens_its_archive(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn selecting_a_gta_iv_rpf_opens_its_archive(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/gtiv.rpf"),
+        crate::rpf::tests::sample_rpf2(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/gtiv.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-section").is_some());
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("rpf-view").is_some());
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        assert_eq!(archive.header.version, 0x5250_4632);
+        assert_eq!(archive.entries.len(), 3);
+        assert_eq!(archive.entries[1].name, "hello.txt");
+        assert_eq!(surface.visible, vec![1, 2]);
+    });
+    view.update(|window, cx| window.click("rpf-close", cx));
+    assert!(cx.read(|cx| shell.read(cx).rpf.is_none()));
+}
+
+#[gpui_kit::test]
+fn selecting_a_gta_iv_wtd_opens_its_texture_dictionary(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/wall.wtd"),
+        crate::wtd::tests::sample_wtd(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.wtd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("wtd-section").is_some());
+    view.update(|window, cx| window.click("open-wtd", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("wtd-view").is_some());
+    cx.read(|cx| {
+        let surface = shell.read(cx).wtd.as_ref().expect("the texture dictionary");
+        let dictionary = surface.dictionary.as_ref().expect("the parsed dictionary");
+        assert_eq!(dictionary.textures.len(), 1);
+        assert_eq!(dictionary.textures[0].name, "wall");
+        assert!(surface.image.is_some());
+        assert!(surface.error.is_none());
+    });
+    view.update(|window, cx| window.click("wtd-close", cx));
+    assert!(cx.read(|cx| shell.read(cx).wtd.is_none()));
+}
+
+#[gpui_kit::test]
 fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 2);

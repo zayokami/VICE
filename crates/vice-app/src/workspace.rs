@@ -1798,7 +1798,7 @@ impl Shell {
         let count = surface.visible.len();
         let encryption = archive
             .map(|archive| rpf::encryption_name(archive.header.encryption))
-            .unwrap_or("—");
+            .unwrap_or_else(|| "—".into());
         let summary = div()
             .flex()
             .flex_none()
@@ -1825,7 +1825,7 @@ impl Shell {
                         &[("count", &count.to_string())],
                     )),
             )
-            .child(div().child(tf("rpf.encryption", &[("encryption", encryption)])));
+            .child(div().child(tf("rpf.encryption", &[("encryption", encryption.as_str())])));
         let rows = (!surface.visible.is_empty()).then(|| {
             uniform_list(
                 "rpf-rows",
@@ -1892,11 +1892,12 @@ impl Shell {
                         .child(t("rpf.encrypted_entry")),
                 );
             }
-            if let rpf::RpfEntryKind::Resource {
-                system_flags,
-                graphics_flags,
-                ..
-            } = entry.kind
+            if archive.is_some_and(|archive| archive.header.version == rpf::RPF7_MAGIC)
+                && let rpf::RpfEntryKind::Resource {
+                    system_flags,
+                    graphics_flags,
+                    ..
+                } = entry.kind
             {
                 panel = panel.child(
                     meta(format!("0x{system_flags:08X} · 0x{graphics_flags:08X}"))
@@ -2029,6 +2030,329 @@ impl Shell {
                             }
                             "backspace" => shell.archive_up(cx),
                             "escape" => shell.close_archive(window, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(body),
+            )
+    }
+
+    fn wtd_texture_row(&self, index: usize, ink: Ink, cx: &Context<Self>) -> AnyElement {
+        let Some(surface) = &self.wtd else {
+            return div().into_any_element();
+        };
+        let Some(dictionary) = surface.dictionary.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(texture) = dictionary.textures.get(index) else {
+            return div().into_any_element();
+        };
+        let selected = surface.selected == Some(index);
+        let name = if texture.name.is_empty() {
+            t("wtd.unnamed")
+        } else {
+            texture.name.clone()
+        };
+        let details = format!(
+            "{} × {} · {}",
+            texture.width,
+            texture.height,
+            texture.format.name()
+        );
+        div()
+            .id(("wtd-texture", index))
+            .test_support()
+            .w_full()
+            .h(px(row_height(self.prefs.compact) + 18.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .px(px(size::PANE_X))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(ink.selected))
+            .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
+            .child(div().min_w_0().truncate().text_color(ink.text).child(name))
+            .child(
+                div()
+                    .text_size(px(size::META))
+                    .line_height(px(size::META_LINE))
+                    .text_color(ink.quiet)
+                    .truncate()
+                    .child(details),
+            )
+            .on_click(cx.listener(move |shell, _, window, cx| {
+                shell.select_wtd_texture(index, cx);
+                if let Some(surface) = &shell.wtd {
+                    window.focus(&surface.focus, cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn wtd_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(surface) = &self.wtd else {
+            return div();
+        };
+        let dictionary = surface.dictionary.as_ref();
+        let count = dictionary
+            .map(|dictionary| dictionary.textures.len())
+            .unwrap_or(0);
+        let summary = dictionary.map(|_| {
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .min_h(px(28.))
+                .px(px(size::PANE_X))
+                .border_b_1()
+                .border_color(ink.line)
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(
+                    div()
+                        .id("wtd-count")
+                        .debug_selector(|| "wtd-count".into())
+                        .child(tf(
+                            if count == 1 {
+                                "wtd.count_one"
+                            } else {
+                                "wtd.count_many"
+                            },
+                            &[("count", &count.to_string())],
+                        )),
+                )
+        });
+        let body = if let Some(dictionary) = dictionary {
+            if dictionary.textures.is_empty() {
+                notice(ink)
+                    .text_color(ink.quiet)
+                    .child(t("wtd.empty"))
+                    .into_any_element()
+            } else {
+                let selected = surface
+                    .selected
+                    .and_then(|index| dictionary.textures.get(index));
+                let (max_width, max_height) = selected
+                    .map(|texture| (texture.width.max(1) as f32, texture.height.max(1) as f32))
+                    .unwrap_or((1., 1.));
+                let details = selected.map(|texture| {
+                    let name = if texture.name.is_empty() {
+                        t("wtd.unnamed")
+                    } else {
+                        texture.name.clone()
+                    };
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .px(px(size::PANE_X))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(ink.line)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink.text)
+                                .child(name),
+                        )
+                        .child(
+                            meta(tf(
+                                if texture.levels == 1 {
+                                    "texture.summary_one"
+                                } else {
+                                    "texture.summary_many"
+                                },
+                                &[
+                                    ("width", &texture.width.to_string()),
+                                    ("height", &texture.height.to_string()),
+                                    ("format", &texture.format.name()),
+                                    ("count", &texture.levels.to_string()),
+                                ],
+                            ))
+                            .text_color(ink.quiet)
+                            .truncate(),
+                        )
+                });
+                let preview = if let Some(image) = &surface.image {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(16.))
+                        .child(
+                            img(image.clone())
+                                .object_fit(ObjectFit::Contain)
+                                .w_full()
+                                .h_full()
+                                .max_w(px(max_width))
+                                .max_h(px(max_height)),
+                        )
+                        .into_any_element()
+                } else if let Some(error) = &surface.image_error {
+                    notice(ink)
+                        .child(
+                            div()
+                                .id("wtd-decode-error")
+                                .role(Role::Alert)
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .text_color(ink.error)
+                                .child(
+                                    icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)),
+                                )
+                                .child(div().min_w_0().child(error.clone())),
+                        )
+                        .child(command(
+                            "wtd-decode-retry",
+                            IconName::RefreshCw,
+                            t("assets.retry"),
+                            cx,
+                            |shell, _, cx| shell.retry_wtd_texture(cx),
+                        ))
+                        .into_any_element()
+                } else {
+                    notice(ink)
+                        .text_color(ink.quiet)
+                        .child(t("texture.reading"))
+                        .into_any_element()
+                };
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w(px(260.))
+                            .flex_none()
+                            .border_r_1()
+                            .border_color(ink.line)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                uniform_list(
+                                    "wtd-textures",
+                                    dictionary.textures.len(),
+                                    cx.processor(
+                                        move |shell, range: std::ops::Range<usize>, _, cx| {
+                                            range
+                                                .map(|index| shell.wtd_texture_row(index, ink, cx))
+                                                .collect()
+                                        },
+                                    ),
+                                )
+                                .track_scroll(&surface.scroll)
+                                .w_full()
+                                .flex_1()
+                                .min_h_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .children(details)
+                            .child(preview),
+                    )
+                    .into_any_element()
+            }
+        } else if let Some(error) = &surface.error {
+            notice(ink)
+                .child(
+                    div()
+                        .id("wtd-error")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_color(ink.error)
+                        .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                        .child(div().min_w_0().child(error.clone())),
+                )
+                .child(command(
+                    "wtd-retry",
+                    IconName::RefreshCw,
+                    t("assets.retry"),
+                    cx,
+                    |shell, window, cx| shell.retry_wtd(window, cx),
+                ))
+                .into_any_element()
+        } else {
+            notice(ink)
+                .text_color(ink.quiet)
+                .child(t("wtd.reading"))
+                .into_any_element()
+        };
+        panel(ink)
+            .bg(ink.canvas)
+            .debug_selector(|| "wtd-view".into())
+            .child(
+                bar(ink)
+                    .on_action(
+                        cx.listener(|shell, _: &Escape, window, cx| shell.close_wtd(window, cx)),
+                    )
+                    .child(icon(IconName::FileImage, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(t("wtd.title")),
+                    )
+                    .child(
+                        meta(relative_path(&surface.path))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(utility(
+                        "wtd-close",
+                        IconName::Close,
+                        t("wtd.close"),
+                        cx,
+                        |shell, window, cx| shell.close_wtd(window, cx),
+                    )),
+            )
+            .children(summary)
+            .child(
+                div()
+                    .id("wtd-focus")
+                    .test_support()
+                    .role(Role::ListBox)
+                    .aria_label(t("wtd.title"))
+                    .track_focus(&surface.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "up" | "down" => {
+                                if let Some(index) =
+                                    shell.step_wtd(event.keystroke.key == "down", cx)
+                                    && let Some(surface) = &shell.wtd
+                                {
+                                    surface
+                                        .scroll
+                                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                                }
+                            }
+                            "escape" => shell.close_wtd(window, cx),
                             _ => return,
                         }
                         cx.stop_propagation();
@@ -3057,11 +3381,59 @@ impl Shell {
         )
     }
 
+    /// The selected GTA IV `.wtd` can open as a texture dictionary.
+    fn wtd_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
+        let state = self.headers.as_ref()?;
+        if !state
+            .path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("wtd"))
+        {
+            return None;
+        }
+        let headers = state.result.as_ref()?.as_ref().ok()?;
+        let header = headers.wtd.as_ref()?;
+        let body = if header.is_supported() {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .whitespace_normal()
+                        .child(t("props.wtd_hint")),
+                )
+                .child(command(
+                    "open-wtd",
+                    IconName::FileImage,
+                    t("props.wtd_open"),
+                    cx,
+                    |shell, window, cx| shell.open_wtd(window, cx),
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .text_color(ink.warning)
+                .whitespace_normal()
+                .child(t("props.wtd_unsupported"))
+                .into_any_element()
+        };
+        Some(
+            section(ink)
+                .debug_selector(|| "wtd-section".into())
+                .child(section_label(t("props.wtd"), ink))
+                .child(body),
+        )
+    }
+
     /// The selected RPF archive can open read-only when its TOC is not encrypted.
     fn archive_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
         let state = self.headers.as_ref()?;
         let headers = state.result.as_ref()?.as_ref().ok()?;
         let header = headers.rpf.as_ref()?;
+        let encryption = rpf::encryption_name(header.encryption);
         let body = if rpf::is_readable(header) {
             div()
                 .flex()
@@ -3076,7 +3448,7 @@ impl Shell {
                             "props.archive_entries",
                             &[
                                 ("count", &header.entries.to_string()),
-                                ("encryption", rpf::encryption_name(header.encryption)),
+                                ("encryption", encryption.as_str()),
                             ],
                         )),
                 )
@@ -3088,13 +3460,16 @@ impl Shell {
                     |shell, window, cx| shell.open_archive(window, cx),
                 ))
                 .into_any_element()
-        } else if header.version == rpf::RPF7_MAGIC {
+        } else if matches!(
+            header.version,
+            rpf::RPF7_MAGIC | rpf::RPF2_MAGIC | rpf::RPF3_MAGIC
+        ) {
             div()
                 .text_color(ink.warning)
                 .whitespace_normal()
                 .child(tf(
                     "props.archive_encrypted",
-                    &[("encryption", rpf::encryption_name(header.encryption))],
+                    &[("encryption", encryption.as_str())],
                 ))
                 .into_any_element()
         } else {
@@ -3628,6 +4003,7 @@ impl Shell {
                                 })),
                         )
                         .children(self.ytd_section(ink, cx))
+                        .children(self.wtd_section(ink, cx))
                         .children(self.archive_section(ink, cx))
                         .children(self.resource_section(ink))
                         .children(self.texture_section(ink, cx))
@@ -3822,6 +4198,7 @@ impl Shell {
             (Some(editor), true) if editor.read(cx).has_tabs() => {
                 ("centre-editor", editor.clone().into_any_element())
             }
+            _ if self.wtd.is_some() => ("centre-wtd", self.wtd_view(ink, cx).into_any_element()),
             _ if self.rpf.is_some() => ("centre-rpf", self.rpf_view(ink, cx).into_any_element()),
             _ if self.ytd.is_some() => ("centre-ytd", self.ytd_view(ink, cx).into_any_element()),
             _ if self.texture_preview.is_some() => (

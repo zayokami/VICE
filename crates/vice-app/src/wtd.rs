@@ -1,0 +1,490 @@
+//! GTA IV texture dictionaries (`.wtd`). The standalone file is a GTA IV RSC5
+//! resource: a 14-byte header, then a raw-deflate stream holding the system and
+//! graphics sections. Only the base mip is decoded for the preview.
+
+use flate2::read::DeflateDecoder;
+use gpui_kit::{FocusHandle, RenderImage, UniformListScrollHandle};
+use std::{fmt, io::Read as _, path::PathBuf, sync::Arc};
+
+const WTD_MAGIC: u32 = 0x0543_5352;
+const TEXTURE_TYPE: u32 = 8;
+const CODEC_DEFLATE: u16 = 0xDA78;
+#[cfg(test)]
+const CODEC_LZX: u16 = 0xF505;
+const SYSTEM_BASE: u32 = 0x5000_0000;
+const GRAPHICS_BASE: u32 = 0x6000_0000;
+const MAX_SYSTEM: u64 = 64 * 1024 * 1024;
+const MAX_GRAPHICS: u64 = 512 * 1024 * 1024;
+pub const MAX_WTD_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WtdHeader {
+    pub resource_type: u32,
+    pub flags: u32,
+    pub codec: u16,
+}
+
+impl WtdHeader {
+    pub fn system_size(self) -> u64 {
+        system_size(self.flags)
+    }
+
+    pub fn graphics_size(self) -> u64 {
+        graphics_size(self.flags)
+    }
+
+    pub fn is_supported(self) -> bool {
+        self.resource_type == TEXTURE_TYPE && self.codec == CODEC_DEFLATE
+    }
+}
+
+#[derive(Debug)]
+pub enum WtdError {
+    NotWtd,
+    Incomplete,
+    UnsupportedType(u32),
+    UnsupportedCodec(u16),
+    TooLarge,
+    Deflate(String),
+    Malformed(&'static str),
+}
+
+impl fmt::Display for WtdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotWtd => f.write_str("not a GTA IV texture dictionary"),
+            Self::Incomplete => f.write_str("the resource header is incomplete"),
+            Self::UnsupportedType(resource_type) => {
+                write!(
+                    f,
+                    "resource type {resource_type}, expected a texture dictionary"
+                )
+            }
+            Self::UnsupportedCodec(codec) => {
+                write!(f, "unsupported compression codec 0x{codec:04X}")
+            }
+            Self::TooLarge => f.write_str("the texture dictionary is too large"),
+            Self::Deflate(reason) => write!(f, "corrupt deflate stream: {reason}"),
+            Self::Malformed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WtdFormat {
+    Dxt1,
+    Dxt3,
+    Dxt5,
+    A8R8G8B8,
+    L8,
+    Unknown(u32),
+}
+
+impl WtdFormat {
+    fn from_u32(value: u32) -> Self {
+        match value {
+            0x3154_5844 => Self::Dxt1,
+            0x3354_5844 => Self::Dxt3,
+            0x3554_5844 => Self::Dxt5,
+            21 => Self::A8R8G8B8,
+            50 => Self::L8,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            Self::Dxt1 => "DXT1".into(),
+            Self::Dxt3 => "DXT3".into(),
+            Self::Dxt5 => "DXT5".into(),
+            Self::A8R8G8B8 => "A8R8G8B8".into(),
+            Self::L8 => "L8".into(),
+            Self::Unknown(value) => format!("Unknown (0x{value:08X})"),
+        }
+    }
+
+    fn block_bytes(self) -> Option<usize> {
+        match self {
+            Self::Dxt1 => Some(8),
+            Self::Dxt3 | Self::Dxt5 => Some(16),
+            _ => None,
+        }
+    }
+
+    fn base_size(self, width: u16, height: u16) -> Option<usize> {
+        let (w, h) = (usize::from(width), usize::from(height));
+        match self {
+            Self::Dxt1 | Self::Dxt3 | Self::Dxt5 => {
+                let bytes = self.block_bytes()?;
+                Some(w.div_ceil(4).max(1) * h.div_ceil(4).max(1) * bytes)
+            }
+            Self::A8R8G8B8 => Some(w * h * 4),
+            Self::L8 => Some(w * h),
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+pub struct WtdTexture {
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    pub format: WtdFormat,
+    pub levels: u8,
+    /// 0 = 2D, 1 = cube, 3 = volume.
+    pub kind: u8,
+    pub data_offset: usize,
+    pub data_size: usize,
+}
+
+pub struct WtdDictionary {
+    graphics: Vec<u8>,
+    pub textures: Vec<WtdTexture>,
+}
+
+impl WtdDictionary {
+    pub fn to_dds(&self, index: usize) -> Result<Vec<u8>, String> {
+        let texture = self
+            .textures
+            .get(index)
+            .ok_or_else(|| "texture index out of range".to_owned())?;
+        if texture.kind != 0 {
+            return Err("cube and volume textures are not previewed yet".into());
+        }
+        let base = texture
+            .format
+            .base_size(texture.width, texture.height)
+            .ok_or_else(|| "unknown texture format".to_owned())?;
+        let end = texture
+            .data_offset
+            .checked_add(base)
+            .ok_or_else(|| "pixel data is out of bounds".to_owned())?;
+        let pixels = self
+            .graphics
+            .get(texture.data_offset..end)
+            .ok_or_else(|| "pixel data is out of bounds".to_owned())?;
+        Ok(write_dds(texture, pixels))
+    }
+}
+
+pub fn parse_header(head: &[u8]) -> Option<WtdHeader> {
+    if head.len() < 14 || u32_at(head, 0) != WTD_MAGIC {
+        return None;
+    }
+    Some(WtdHeader {
+        resource_type: u32_at(head, 4),
+        flags: u32_at(head, 8),
+        codec: u16_at(head, 12),
+    })
+}
+
+pub fn parse(bytes: &[u8]) -> Result<WtdDictionary, WtdError> {
+    let header = parse_header(bytes).ok_or(WtdError::NotWtd)?;
+    if bytes.len() < 14 {
+        return Err(WtdError::Incomplete);
+    }
+    if header.resource_type != TEXTURE_TYPE {
+        return Err(WtdError::UnsupportedType(header.resource_type));
+    }
+    if header.codec != CODEC_DEFLATE {
+        return Err(WtdError::UnsupportedCodec(header.codec));
+    }
+    let system_size = header.system_size();
+    let graphics_size = header.graphics_size();
+    if system_size > MAX_SYSTEM
+        || graphics_size > MAX_GRAPHICS
+        || system_size
+            .checked_add(graphics_size)
+            .is_none_or(|total| total > MAX_GRAPHICS + MAX_SYSTEM)
+    {
+        return Err(WtdError::TooLarge);
+    }
+    let expected = system_size + graphics_size;
+    let mut decompressed = Vec::new();
+    let mut decoder = DeflateDecoder::new(&bytes[14..]).take(expected.saturating_add(1));
+    match decoder.read_to_end(&mut decompressed) {
+        Ok(_) if !decompressed.is_empty() => {}
+        Ok(_) => return Err(WtdError::Deflate("the stream was empty".into())),
+        Err(error) => return Err(WtdError::Deflate(error.to_string())),
+    }
+    if decompressed.len() < system_size as usize {
+        return Err(WtdError::Malformed(
+            "the decompressed data is shorter than the system section",
+        ));
+    }
+    let system = &decompressed[..system_size as usize];
+    let graphics = decompressed
+        .get(system_size as usize..)
+        .unwrap_or(&[])
+        .to_vec();
+    if graphics.len() < graphics_size as usize {
+        return Err(WtdError::Malformed(
+            "the decompressed data is shorter than the graphics section",
+        ));
+    }
+    let textures = parse_dictionary(system, &graphics)?;
+    Ok(WtdDictionary { graphics, textures })
+}
+
+fn parse_dictionary(system: &[u8], graphics: &[u8]) -> Result<Vec<WtdTexture>, WtdError> {
+    let mut cursor = 0usize;
+    let _vtable = u32_at(system, cursor);
+    cursor += 4;
+    system_offset(system, &mut cursor)?;
+    let _parent = u32_at(system, cursor);
+    cursor += 4;
+    let _usage = u32_at(system, cursor);
+    cursor += 4;
+    let hash_offset = system_offset(system, &mut cursor)?;
+    let count = u16_at(system, cursor) as usize;
+    cursor += 4;
+    let list_offset = system_offset(system, &mut cursor)?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let hashes = system_slice(system, hash_offset, count * 4)?;
+    let list = system_slice(system, list_offset, count * 4)?;
+    let mut textures = Vec::with_capacity(count);
+    for index in 0..count {
+        let _hash = u32_at(hashes, index * 4);
+        let info_offset = read_system_offset(list, index * 4)?;
+        let info = system_slice(system, info_offset, 0x64)?;
+        let name_offset = read_system_offset(info, 0x14)?;
+        let width = u16_at(info, 0x1C);
+        let height = u16_at(info, 0x1E);
+        let format = WtdFormat::from_u32(u32_at(info, 0x20));
+        let kind = info[0x26];
+        let levels = info[0x27].max(1);
+        let (data_offset, _) = texture_data_offset(info)?;
+        let data_size = format
+            .base_size(width, height)
+            .ok_or(WtdError::Malformed("a texture has an unknown format"))?;
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let end = data_offset
+            .checked_add(data_size)
+            .ok_or(WtdError::Malformed("a texture's pixel data is too large"))?;
+        if graphics.get(data_offset..end).is_none() {
+            return Err(WtdError::Malformed(
+                "a texture's pixel data is out of bounds",
+            ));
+        }
+        let name = string_at(system, name_offset).unwrap_or_default();
+        textures.push(WtdTexture {
+            name,
+            width,
+            height,
+            format,
+            levels,
+            kind,
+            data_offset,
+            data_size,
+        });
+    }
+    Ok(textures)
+}
+
+fn system_offset(system: &[u8], cursor: &mut usize) -> Result<usize, WtdError> {
+    let value = u32_at(system, *cursor);
+    *cursor += 4;
+    if value == 0 {
+        Ok(0)
+    } else if value & 0xF000_0000 == SYSTEM_BASE {
+        Ok((value & 0x0FFF_FFFF) as usize)
+    } else {
+        Err(WtdError::Malformed("expected a system offset"))
+    }
+}
+
+fn read_system_offset(data: &[u8], offset: usize) -> Result<usize, WtdError> {
+    let value = u32_at(data, offset);
+    if value == 0 {
+        Ok(0)
+    } else if value & 0xF000_0000 == SYSTEM_BASE {
+        Ok((value & 0x0FFF_FFFF) as usize)
+    } else {
+        Err(WtdError::Malformed("expected a system offset"))
+    }
+}
+
+fn texture_data_offset(info: &[u8]) -> Result<(usize, u32), WtdError> {
+    let w1 = u32_at(info, 0x44);
+    let w2 = u32_at(info, 0x48);
+    if w1 & 0xF000_0000 == GRAPHICS_BASE {
+        Ok(((w1 & 0x0FFF_FFFF) as usize, w2))
+    } else if w2 & 0xF000_0000 == GRAPHICS_BASE {
+        Ok(((w2 & 0x0FFF_FFFF) as usize, 0))
+    } else {
+        Err(WtdError::Malformed("expected a graphics data offset"))
+    }
+}
+
+fn system_slice(system: &[u8], offset: usize, len: usize) -> Result<&[u8], WtdError> {
+    system
+        .get(offset..offset.checked_add(len).ok_or(WtdError::Incomplete)?)
+        .ok_or(WtdError::Malformed("a dictionary offset is out of bounds"))
+}
+
+fn string_at(system: &[u8], offset: usize) -> Option<String> {
+    let tail = system.get(offset..)?;
+    let end = tail.iter().take(256).position(|byte| *byte == 0)?;
+    Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+}
+
+fn system_size(flags: u32) -> u64 {
+    (u64::from(flags & 0x7FF)) << (((flags >> 11) & 0xF) + 8)
+}
+
+fn graphics_size(flags: u32) -> u64 {
+    (u64::from((flags >> 15) & 0x7FF)) << (((flags >> 26) & 0xF) + 8)
+}
+
+fn u16_at(data: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
+}
+
+fn u32_at(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+fn write_dds(texture: &WtdTexture, pixels: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"DDS ");
+    out.extend_from_slice(&124u32.to_le_bytes());
+    out.extend_from_slice(&(0x1 | 0x2 | 0x4 | 0x1000u32).to_le_bytes());
+    out.extend_from_slice(&(texture.height as u32).to_le_bytes());
+    out.extend_from_slice(&(texture.width as u32).to_le_bytes());
+    out.extend_from_slice(&(texture.data_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 44]);
+    write_pixelformat(&mut out, texture.format);
+    out.extend_from_slice(&0x1000u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(pixels);
+    out
+}
+
+fn write_pixelformat(out: &mut Vec<u8>, format: WtdFormat) {
+    out.extend_from_slice(&32u32.to_le_bytes());
+    match format {
+        WtdFormat::Dxt1 | WtdFormat::Dxt3 | WtdFormat::Dxt5 => {
+            out.extend_from_slice(&0x4u32.to_le_bytes());
+            out.extend_from_slice(match format {
+                WtdFormat::Dxt1 => b"DXT1",
+                WtdFormat::Dxt3 => b"DXT3",
+                WtdFormat::Dxt5 => b"DXT5",
+                _ => unreachable!(),
+            });
+            out.extend_from_slice(&[0u8; 20]);
+        }
+        WtdFormat::A8R8G8B8 => write_masks(
+            out, 0x41, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000,
+        ),
+        WtdFormat::L8 => write_masks(out, 0x20000, 8, 0xFF, 0, 0, 0),
+        WtdFormat::Unknown(_) => out.extend_from_slice(&[0u8; 28]),
+    }
+}
+
+fn write_masks(out: &mut Vec<u8>, flags: u32, bits: u32, r: u32, g: u32, b: u32, a: u32) {
+    for value in [flags, 0, bits, r, g, b, a] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// The open GTA IV texture dictionary surface.
+pub struct WtdSurface {
+    pub id: u64,
+    pub path: PathBuf,
+    pub dictionary: Option<Arc<WtdDictionary>>,
+    pub error: Option<String>,
+    pub selected: Option<usize>,
+    pub image: Option<Arc<RenderImage>>,
+    pub image_error: Option<String>,
+    pub focus: FocusHandle,
+    pub scroll: UniformListScrollHandle,
+}
+
+pub fn decode_texture(
+    dictionary: &WtdDictionary,
+    index: usize,
+) -> Result<crate::texture::DecodedTexture, String> {
+    let dds = dictionary.to_dds(index)?;
+    crate::texture::decode_dds(&dds, 0)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+        data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    pub(crate) fn sample_wtd() -> Vec<u8> {
+        let mut system = vec![0u8; 0x200];
+        let mut graphics = vec![0u8; 0x200];
+        // pgDictionary header.
+        put_u32(&mut system, 0, 0x1234);
+        put_u32(&mut system, 8, 0);
+        put_u32(&mut system, 12, 1);
+        put_u32(&mut system, 16, SYSTEM_BASE + 0x40);
+        put_u16(&mut system, 20, 1);
+        put_u32(&mut system, 24, SYSTEM_BASE + 0x44);
+        put_u32(&mut system, 0x40, 0xABCD_EF01);
+        put_u32(&mut system, 0x44, SYSTEM_BASE + 0x80);
+        // grcTexturePC.
+        put_u32(&mut system, 0x94, SYSTEM_BASE + 0x100);
+        put_u16(&mut system, 0x9C, 4);
+        put_u16(&mut system, 0x9E, 4);
+        put_u32(&mut system, 0xA0, 0x3154_5844);
+        put_u16(&mut system, 0xA4, 8);
+        system[0xA7] = 1;
+        put_u32(&mut system, 0x80 + 0x44, GRAPHICS_BASE);
+        system[0x100..0x105].copy_from_slice(b"wall\0");
+        // One BC1 block: red.
+        graphics[..8].copy_from_slice(&[0x00, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let combined = [&system[..], &graphics[..]].concat();
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&combined).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut file = Vec::new();
+        file.extend_from_slice(&WTD_MAGIC.to_le_bytes());
+        file.extend_from_slice(&TEXTURE_TYPE.to_le_bytes());
+        file.extend_from_slice(&0x0001_0002u32.to_le_bytes());
+        file.extend_from_slice(&CODEC_DEFLATE.to_le_bytes());
+        file.extend_from_slice(&compressed);
+        file
+    }
+
+    #[test]
+    fn parses_and_decodes_a_dxt1_texture() {
+        let dictionary = parse(&sample_wtd()).unwrap();
+        assert_eq!(dictionary.textures.len(), 1);
+        let texture = &dictionary.textures[0];
+        assert_eq!(texture.name, "wall");
+        assert_eq!((texture.width, texture.height), (4, 4));
+        assert_eq!(texture.format, WtdFormat::Dxt1);
+        assert_eq!(texture.levels, 1);
+        let dds = dictionary.to_dds(0).unwrap();
+        let decoded = crate::texture::decode_dds(&dds, 0).unwrap();
+        assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn rejects_other_codecs() {
+        let mut file = sample_wtd();
+        file[12..14].copy_from_slice(&CODEC_LZX.to_le_bytes());
+        assert!(matches!(
+            parse(&file),
+            Err(WtdError::UnsupportedCodec(CODEC_LZX))
+        ));
+    }
+}

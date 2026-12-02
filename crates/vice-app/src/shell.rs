@@ -8,6 +8,7 @@ use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, pars
 use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
 use crate::search::{ProjectSearch, SearchIndex};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
+use crate::wtd::{self, WtdError, WtdHeader, WtdSurface};
 use crate::ytd::{self, YtdDictionary, YtdError, YtdSurface};
 pub(crate) use feedback::read_reason;
 use feedback::storage_write_error;
@@ -54,6 +55,7 @@ pub struct FileHeaders {
     pub resource: Option<ResourceHeader>,
     pub dds: Option<DdsHeader>,
     pub rpf: Option<RpfHeader>,
+    pub wtd: Option<WtdHeader>,
 }
 
 /// The selected file's headers, read when the selection changes. `result` is
@@ -81,16 +83,44 @@ enum RpfLoadError {
     Parse(RpfError),
 }
 
+enum WtdLoadError {
+    Read(std::io::Error),
+    TooLarge,
+    Parse(WtdError),
+}
+
+fn wtd_error_text(error: WtdLoadError) -> String {
+    match error {
+        WtdLoadError::Read(error) => read_reason(&error),
+        WtdLoadError::TooLarge => t("wtd.too_large"),
+        WtdLoadError::Parse(WtdError::NotWtd) => t("wtd.not_wtd"),
+        WtdLoadError::Parse(WtdError::Incomplete) => t("wtd.incomplete"),
+        WtdLoadError::Parse(WtdError::UnsupportedType(resource_type)) => tf(
+            "wtd.unsupported_type",
+            &[("type", &resource_type.to_string())],
+        ),
+        WtdLoadError::Parse(WtdError::UnsupportedCodec(codec)) => tf(
+            "wtd.unsupported_codec",
+            &[("codec", &format!("0x{codec:04X}"))],
+        ),
+        WtdLoadError::Parse(WtdError::TooLarge) => t("wtd.too_large"),
+        WtdLoadError::Parse(WtdError::Deflate(reason)) => {
+            tf("wtd.failed", &[("reason", reason.as_str())])
+        }
+        WtdLoadError::Parse(WtdError::Malformed(reason)) => tf("wtd.failed", &[("reason", reason)]),
+    }
+}
+
 fn rpf_error_text(error: RpfLoadError) -> String {
     match error {
         RpfLoadError::Read(error) => read_reason(&error),
         RpfLoadError::TooLarge => t("rpf.too_large"),
         RpfLoadError::Parse(RpfError::NotRpf7) => t("rpf.not_rpf"),
         RpfLoadError::Parse(RpfError::Incomplete) => t("rpf.incomplete"),
-        RpfLoadError::Parse(RpfError::Encrypted(encryption)) => tf(
-            "rpf.encrypted",
-            &[("encryption", rpf::encryption_name(encryption))],
-        ),
+        RpfLoadError::Parse(RpfError::Encrypted(encryption)) => {
+            let name = rpf::encryption_name(encryption);
+            tf("rpf.encrypted", &[("encryption", name.as_str())])
+        }
         RpfLoadError::Parse(RpfError::Unsupported(_)) => t("rpf.unsupported"),
         RpfLoadError::Parse(RpfError::Malformed(reason)) => tf("rpf.failed", &[("reason", reason)]),
     }
@@ -161,6 +191,8 @@ pub struct Shell {
     pub new_project: Option<NewProjectDialog>,
     pub rpf: Option<RpfSurface>,
     rpf_request: u64,
+    pub wtd: Option<WtdSurface>,
+    wtd_request: u64,
     pub sponsor_open: bool,
     pub sponsor_focus: FocusHandle,
     /// The game or multiplayer client that made VICE close itself.
@@ -278,6 +310,8 @@ impl Shell {
             new_project: None,
             rpf: None,
             rpf_request: 0,
+            wtd: None,
+            wtd_request: 0,
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
@@ -815,6 +849,7 @@ impl Shell {
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
+        self.wtd = None;
         self.text_request += 1;
         if self.browser.current != path {
             self.asset_filter = None;
@@ -846,6 +881,7 @@ impl Shell {
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
+        self.wtd = None;
         self.new_project = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
@@ -887,6 +923,7 @@ impl Shell {
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
+        self.wtd = None;
         self.compact_pane = CompactPane::Content;
         let search = self.search.get_or_insert_with(|| {
             let input =
@@ -1148,6 +1185,7 @@ impl Shell {
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
+        self.wtd = None;
         self.compact_pane = CompactPane::Content;
         self.hex_id += 1;
         let goto = cx.new(|cx| InputState::new(window, cx).placeholder(t("hex.goto_placeholder")));
@@ -1210,6 +1248,7 @@ impl Shell {
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
+        self.wtd = None;
         self.compact_pane = CompactPane::Content;
         self.start_report(project, root, window, cx);
     }
@@ -1769,6 +1808,12 @@ impl Shell {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("rpf"))
             {
                 self.open_archive(window, cx);
+            } else if entry
+                .relative
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("wtd"))
+            {
+                self.open_wtd(window, cx);
             } else {
                 self.open_text(entry.relative.clone(), window, cx);
             }
@@ -1842,6 +1887,7 @@ impl Shell {
                         resource: parse_resource_header(&range.bytes, range.len),
                         dds: texture::parse_dds_header(&range.bytes),
                         rpf: rpf::parse_header(&range.bytes),
+                        wtd: wtd::parse_header(&range.bytes),
                     }),
                     Err(error) => Err(read_reason(&error)),
                 };
@@ -1888,6 +1934,7 @@ impl Shell {
         self.report = None;
         self.ytd = None;
         self.rpf = None;
+        self.wtd = None;
         self.compact_pane = CompactPane::Content;
         self.start_texture_preview(project, path, info, window, cx);
     }
@@ -1998,6 +2045,7 @@ impl Shell {
         self.report = None;
         self.texture_preview = None;
         self.rpf = None;
+        self.wtd = None;
         self.compact_pane = CompactPane::Content;
         self.start_ytd(project, path, window, cx);
     }
@@ -2188,6 +2236,7 @@ impl Shell {
         self.report = None;
         self.texture_preview = None;
         self.ytd = None;
+        self.wtd = None;
         self.compact_pane = CompactPane::Content;
         self.start_archive(project, path, window, cx);
     }
@@ -2217,7 +2266,7 @@ impl Shell {
         cx.notify();
         let read = cx.background_executor().spawn(async move {
             let head = project
-                .read_asset_range(&path, 0, 16)
+                .read_asset_range(&path, 0, 64)
                 .map_err(RpfLoadError::Read)?;
             let header = rpf::parse_header(&head.bytes).ok_or(RpfLoadError::Parse(
                 if head.bytes.len() < 16 {
@@ -2226,10 +2275,8 @@ impl Shell {
                     RpfError::NotRpf7
                 },
             ))?;
-            let need = 16u64
-                .checked_add(header.entries as u64 * 16)
-                .and_then(|value| value.checked_add(header.names_length as u64))
-                .ok_or(RpfLoadError::TooLarge)?;
+            let need = rpf::toc_length(&header)
+                .ok_or(RpfLoadError::Parse(RpfError::Unsupported(header.version)))?;
             if need > rpf::MAX_TOC_BYTES {
                 return Err(RpfLoadError::TooLarge);
             }
@@ -2330,6 +2377,203 @@ impl Shell {
         cx.notify();
     }
 
+    /// Opens the selected `.wtd` as a GTA IV texture dictionary.
+    pub fn open_wtd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .browser
+            .selection()
+            .filter(|entry| entry.kind == EntryKind::File)
+        else {
+            return;
+        };
+        let path = entry.relative.clone();
+        if !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("wtd"))
+        {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.texture_preview = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_wtd(project, path, window, cx);
+    }
+
+    fn start_wtd(
+        &mut self,
+        project: Project,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.wtd_request += 1;
+        let id = self.wtd_request;
+        let focus = cx.focus_handle().tab_stop(true);
+        let too_large = self.browser.selection().is_some_and(|entry| {
+            entry.relative == path && entry.bytes.is_some_and(|bytes| bytes > wtd::MAX_WTD_BYTES)
+        });
+        self.wtd = Some(WtdSurface {
+            id,
+            path: path.clone(),
+            dictionary: None,
+            error: too_large.then(|| t("wtd.too_large")),
+            selected: None,
+            image: None,
+            image_error: None,
+            focus: focus.clone(),
+            scroll: UniformListScrollHandle::new(),
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+        if too_large {
+            return;
+        }
+        let read = cx.background_executor().spawn(async move {
+            let range = project
+                .read_asset_range(&path, 0, wtd::MAX_WTD_BYTES as usize)
+                .map_err(WtdLoadError::Read)?;
+            if range.len > wtd::MAX_WTD_BYTES {
+                return Err(WtdLoadError::TooLarge);
+            }
+            wtd::parse(&range.bytes)
+                .map(Arc::new)
+                .map_err(WtdLoadError::Parse)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(surface) = shell.wtd.as_mut().filter(|surface| surface.id == id) else {
+                    return;
+                };
+                match result {
+                    Ok(dictionary) => {
+                        let selected = (!dictionary.textures.is_empty()).then_some(0);
+                        surface.dictionary = Some(dictionary.clone());
+                        surface.selected = selected;
+                        surface.error = None;
+                        surface.image = None;
+                        surface.image_error = None;
+                        if let Some(index) = selected {
+                            shell.start_wtd_decode(id, dictionary, index, cx);
+                        }
+                    }
+                    Err(error) => surface.error = Some(wtd_error_text(error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_wtd_decode(
+        &mut self,
+        id: u64,
+        dictionary: Arc<wtd::WtdDictionary>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(surface) = self.wtd.as_mut().filter(|surface| surface.id == id) else {
+            return;
+        };
+        if surface.selected != Some(index) {
+            return;
+        }
+        surface.image = None;
+        surface.image_error = None;
+        cx.notify();
+        let decode = cx
+            .background_executor()
+            .spawn(async move { wtd::decode_texture(&dictionary, index) });
+        cx.spawn(async move |this, cx| {
+            let result = decode.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(surface) = shell
+                    .wtd
+                    .as_mut()
+                    .filter(|surface| surface.id == id && surface.selected == Some(index))
+                else {
+                    return;
+                };
+                match result {
+                    Ok(decoded) => match crate::texture::render_image(decoded) {
+                        Some(image) => surface.image = Some(image),
+                        None => surface.image_error = Some(t("wtd.image_failed")),
+                    },
+                    Err(reason) => {
+                        surface.image_error = Some(tf("wtd.decode_failed", &[("reason", &reason)]))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_wtd_texture(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(surface) = self.wtd.as_ref() else {
+            return;
+        };
+        let Some(dictionary) = surface.dictionary.clone() else {
+            return;
+        };
+        let id = surface.id;
+        if let Some(surface) = self.wtd.as_mut() {
+            surface.selected = Some(index);
+        }
+        self.start_wtd_decode(id, dictionary, index, cx);
+    }
+
+    pub fn step_wtd(&mut self, down: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let surface = self.wtd.as_ref()?;
+        let count = surface.dictionary.as_ref()?.textures.len();
+        if count == 0 {
+            return None;
+        }
+        let current = surface.selected.unwrap_or(0);
+        let next = if down {
+            (current + 1).min(count - 1)
+        } else {
+            current.saturating_sub(1)
+        };
+        if surface.selected == Some(next) {
+            return Some(next);
+        }
+        self.select_wtd_texture(next, cx);
+        Some(next)
+    }
+
+    pub fn retry_wtd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.wtd.as_ref().map(|surface| surface.path.clone()) else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.start_wtd(project, path, window, cx);
+    }
+
+    pub fn retry_wtd_texture(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.wtd.as_ref().and_then(|surface| surface.selected) else {
+            return;
+        };
+        self.select_wtd_texture(index, cx);
+    }
+
+    pub fn close_wtd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wtd = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
     pub fn calculate_sha256(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self
             .browser
@@ -2374,6 +2618,7 @@ impl Shell {
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
+        self.wtd = None;
         self.text_request += 1;
         let request = self.text_request;
         if let Some(editor) = &self.editor

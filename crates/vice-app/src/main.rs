@@ -19,6 +19,7 @@ mod views;
 mod workspace;
 #[cfg(test)]
 mod workspace_test;
+mod wtd;
 mod ytd;
 
 use gpui_kit::{component::TitleBar, *};
