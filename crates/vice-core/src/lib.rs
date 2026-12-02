@@ -1,6 +1,7 @@
 mod asset;
 mod problem;
 mod project;
+mod resource;
 mod settings;
 mod text;
 
@@ -8,6 +9,10 @@ pub use asset::AssetRange;
 pub use problem::Problem;
 pub use project::{
     Entry, EntryKind, Game, MANIFEST, Project, ProjectWalk, VicepfView, with_vicepf,
+};
+pub use resource::{
+    RSC7_HEADER_BYTES, RSC7_MAGIC, RSC8_MAGIC, Resource7, ResourceHeader, parse_resource_header,
+    resource_size_from_flags,
 };
 pub use settings::{Preferences, Recent, SettingsStore};
 pub use text::TextDocument;

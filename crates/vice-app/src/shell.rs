@@ -14,7 +14,10 @@ use gpui_kit::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use vice_core::{EntryKind, Game, Preferences, Project, Recent, SettingsStore};
+use vice_core::{
+    EntryKind, Game, Preferences, Project, RSC7_HEADER_BYTES, Recent, ResourceHeader,
+    SettingsStore, parse_resource_header,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -42,6 +45,13 @@ pub struct ReferenceInput {
     _events: Subscription,
 }
 
+/// The selected file's resource header, read when the selection changes.
+/// `info` is `None` while the first bytes are being read.
+pub struct ResourceState {
+    pub path: PathBuf,
+    pub info: Option<Result<ResourceHeader, String>>,
+}
+
 pub struct Shell {
     pub page: Page,
     pub focus: FocusHandle,
@@ -56,6 +66,7 @@ pub struct Shell {
     hex_id: u64,
     pub report: Option<ChecksumReport>,
     report_request: u64,
+    pub resource: Option<ResourceState>,
     pub sponsor_open: bool,
     pub sponsor_focus: FocusHandle,
     /// The game or multiplayer client that made VICE close itself.
@@ -165,6 +176,7 @@ impl Shell {
             hex_id: 0,
             report: None,
             report_request: 0,
+            resource: None,
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
@@ -454,6 +466,7 @@ impl Shell {
                     this.list_scroll
                         .scroll_to_item(index, ScrollStrategy::Nearest);
                 }
+                this.read_resource_header(cx);
                 cx.notify();
             });
         })
@@ -463,6 +476,7 @@ impl Shell {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.clear_asset_error();
         self.generation += 1;
+        self.resource = None;
         // The next search reads the project again; an open search starts now.
         self.search_index = None;
         if self.search.is_some() {
@@ -482,6 +496,7 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.report = None;
+        self.resource = None;
         self.text_request += 1;
         if self.browser.current != path {
             self.asset_filter = None;
@@ -509,6 +524,7 @@ impl Shell {
         self.search_index = None;
         self.hex = None;
         self.report = None;
+        self.resource = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
     }
@@ -684,6 +700,7 @@ impl Shell {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
+        self.read_resource_header(cx);
         cx.notify();
     }
 
@@ -1296,6 +1313,86 @@ impl Shell {
         if entry.kind == vice_core::EntryKind::File {
             self.open_text(entry.relative.clone(), window, cx);
         }
+    }
+
+    /// Selects one asset row and reads its resource header if it is a file.
+    pub fn select_asset(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
+        self.browser.select(index, path);
+        self.read_resource_header(cx);
+    }
+
+    /// Moves the asset selection and reads the new file's resource header.
+    pub fn step_asset(&mut self, down: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let index = self.browser.step(down)?;
+        self.read_resource_header(cx);
+        Some(index)
+    }
+
+    /// Reads the first bytes of the selected file and shows its RAGE resource
+    /// header in Properties. Reading a file that is not a resource clears it.
+    pub fn read_resource_header(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .browser
+            .selection()
+            .filter(|entry| entry.kind == EntryKind::File)
+        else {
+            if self.resource.is_some() {
+                self.resource = None;
+                cx.notify();
+            }
+            return;
+        };
+        let path = entry.relative.clone();
+        // A failed read retries when the file is selected again.
+        let already_read = self
+            .resource
+            .as_ref()
+            .is_some_and(|state| state.path == path && !matches!(&state.info, Some(Err(_))));
+        if already_read {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.resource = Some(ResourceState {
+            path: path.clone(),
+            info: None,
+        });
+        cx.notify();
+        let read_path = path.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { project.read_asset_range(&read_path, 0, RSC7_HEADER_BYTES) });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                let still_selected = shell
+                    .browser
+                    .selection()
+                    .is_some_and(|entry| entry.relative == path);
+                let still_current = shell
+                    .resource
+                    .as_ref()
+                    .is_some_and(|state| state.path == path);
+                if !still_selected || !still_current {
+                    return;
+                }
+                shell.resource = match result {
+                    Ok(range) => {
+                        parse_resource_header(&range.bytes, range.len).map(|info| ResourceState {
+                            path,
+                            info: Some(Ok(info)),
+                        })
+                    }
+                    Err(error) => Some(ResourceState {
+                        path,
+                        info: Some(Err(read_reason(&error))),
+                    }),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn calculate_sha256(&mut self, cx: &mut Context<Self>) {

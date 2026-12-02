@@ -22,7 +22,7 @@ use gpui_kit::{
     *,
 };
 use std::{path::Path, time::SystemTime};
-use vice_core::{Entry, EntryKind};
+use vice_core::{Entry, EntryKind, ResourceHeader};
 
 const TREE_BREAK: f32 = 760.;
 const INSPECTOR_BREAK: f32 = 960.;
@@ -57,7 +57,7 @@ fn entry_context_menu(
         if let Some(index) = select_row {
             let target = path.clone();
             owner.update(cx, |shell, cx| {
-                shell.browser.select(index, target);
+                shell.select_asset(index, target, cx);
                 cx.notify();
             });
         }
@@ -643,7 +643,7 @@ impl Shell {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |shell, _, window, cx| {
-                shell.browser.select(index, select.clone());
+                shell.select_asset(index, select.clone(), cx);
                 window.focus(&shell.list_focus, cx);
                 cx.notify();
             }),
@@ -652,7 +652,7 @@ impl Shell {
             if directory && event.click_count() == 2 {
                 shell.navigate(path.clone(), window, cx);
             } else {
-                shell.browser.select(index, path.clone());
+                shell.select_asset(index, path.clone(), cx);
                 if file && event.click_count() == 2 {
                     shell.open_selected_text(window, cx);
                 } else {
@@ -990,7 +990,8 @@ impl Shell {
                             shell.close_asset_filter(window, cx);
                         }
                         "up" | "down" => {
-                            if let Some(index) = shell.browser.step(event.keystroke.key == "down") {
+                            if let Some(index) = shell.step_asset(event.keystroke.key == "down", cx)
+                            {
                                 shell
                                     .list_scroll
                                     .scroll_to_item(index, ScrollStrategy::Nearest);
@@ -1902,6 +1903,126 @@ impl Shell {
             )
     }
 
+    /// The selected file's RAGE resource header, when it has one. The section
+    /// stays out of the way for ordinary files.
+    fn resource_section(&self, ink: Ink) -> Option<Div> {
+        let state = self.resource.as_ref()?;
+        let info = state.info.as_ref()?;
+        let field = |id: &'static str, label: String, value: String| {
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(size::META))
+                        .line_height(px(size::META_LINE))
+                        .text_color(ink.quiet)
+                        .child(label),
+                )
+                .child(
+                    meta(value.clone())
+                        .id(id)
+                        .aria_label(value)
+                        .test_support()
+                        .min_w_0()
+                        .text_right(),
+                )
+        };
+        let body = match info {
+            Ok(ResourceHeader::Rsc7(info)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(field(
+                    "resource-format",
+                    t("props.resource_format"),
+                    "RSC7".into(),
+                ))
+                .child(field(
+                    "resource-version",
+                    t("props.resource_version"),
+                    format!("{} (0x{:X})", info.version, info.version),
+                ))
+                .child(field(
+                    "resource-system",
+                    t("props.resource_system"),
+                    size_with_bytes(Some(info.system_size)),
+                ))
+                .child(field(
+                    "resource-graphics",
+                    t("props.resource_graphics"),
+                    size_with_bytes(Some(info.graphics_size)),
+                ))
+                .child(field(
+                    "resource-total",
+                    t("props.resource_total"),
+                    size_with_bytes(Some(info.system_size + info.graphics_size)),
+                ))
+                .child(field(
+                    "resource-stored",
+                    t("props.resource_stored"),
+                    size_with_bytes(Some(info.body_size)),
+                ))
+                .child(field(
+                    "resource-flags",
+                    t("props.resource_flags"),
+                    format!(
+                        "0x{:08X} · 0x{:08X}",
+                        info.system_flags, info.graphics_flags
+                    ),
+                ))
+                .into_any_element(),
+            Ok(ResourceHeader::Rsc8 { version }) => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(field(
+                    "resource-format",
+                    t("props.resource_format"),
+                    "RSC8 (Gen9)".into(),
+                ))
+                .child(field(
+                    "resource-version",
+                    t("props.resource_version"),
+                    format!("{} (0x{:X})", version, version),
+                ))
+                .child(
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .whitespace_normal()
+                        .child(t("props.resource_rsc8")),
+                )
+                .into_any_element(),
+            Ok(ResourceHeader::IncompleteRsc7) => div()
+                .text_color(ink.warning)
+                .whitespace_normal()
+                .child(t("props.resource_incomplete"))
+                .into_any_element(),
+            Err(reason) => div()
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .child(icon(IconName::CircleAlert, size::ICON_SMALL, ink.error).mt(px(3.)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(tf("props.resource_error", &[("reason", reason.as_str())])),
+                )
+                .into_any_element(),
+        };
+        Some(
+            section(ink)
+                .debug_selector(|| "resource-section".into())
+                .child(section_label(t("props.resource"), ink))
+                .child(body),
+        )
+    }
+
     fn checksum_field(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let state = &self.browser.checksum;
         let mut commands = div()
@@ -2245,6 +2366,7 @@ impl Shell {
                                         )
                                 })),
                         )
+                        .children(self.resource_section(ink))
                         .when(file, |body| {
                             body.child(self.checksum_field(ink, cx)).child(
                                 section(ink).child(

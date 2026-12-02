@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use std::{fs, path::Path};
 use tempfile::tempdir;
-use vice_core::{Game, MANIFEST, Project, Recent, SettingsStore};
+use vice_core::{Game, MANIFEST, Project, Recent, ResourceHeader, SettingsStore};
 
 fn open_shell(cx: &mut TestAppContext, directory: &Path) -> (AnyWindowHandle, Entity<Shell>) {
     cx.update(|cx| {
@@ -653,6 +653,55 @@ fn checksum_report_says_when_the_folder_has_no_files(cx: &mut TestAppContext) {
         assert!(report.running.is_none());
         assert!(report.error.is_none());
     });
+}
+
+#[gpui_kit::test]
+fn selecting_a_resource_shows_its_header_in_properties(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RSC7");
+    bytes.extend_from_slice(&165u32.to_le_bytes());
+    bytes.extend_from_slice(&0xA002_0000u32.to_le_bytes());
+    bytes.extend_from_slice(&0x5000_0000u32.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 100]);
+    fs::write(temp.path().join("demo/assets/crane.ydr"), bytes).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/crane.ydr").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("resource-section").is_some());
+    let version =
+        view.update(|window, _| window.find("resource-version").label().map(str::to_owned));
+    assert_eq!(version, Some("165 (0xA5)".into()));
+    cx.read(|cx| {
+        let Some(state) = &shell.read(cx).resource else {
+            panic!("the resource header was not read");
+        };
+        let Some(Ok(ResourceHeader::Rsc7(info))) = &state.info else {
+            panic!("expected an RSC7 header");
+        };
+        assert_eq!(
+            (info.system_size, info.graphics_size, info.body_size),
+            (8192, 0, 100)
+        );
+    });
+
+    // A plain file drops the section and the stored header.
+    view.update(|window, cx| {
+        window.click(ElementId::Path(Path::new("assets/shot-00.dat").into()), cx);
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("resource-section").is_none());
+    assert!(cx.read(|cx| shell.read(cx).resource.is_none()));
 }
 
 #[gpui_kit::test]
