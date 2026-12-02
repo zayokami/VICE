@@ -758,6 +758,117 @@ fn selecting_a_dds_texture_shows_its_header_and_previews_it(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn checksum_report_compares_a_pasted_manifest(cx: &mut TestAppContext) {
+    use crate::report::CompareStatus;
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 2);
+    cx.update_window(handle, |_, window, cx| window.click("checksum-report", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("report-compare", cx);
+    })
+    .unwrap();
+    let text = format!(
+        "d59386e0ae435e292fbe0ebcdb954b75ed5fb3922091277cb19f798fc5d50718  assets/shot-00.dat\n{}  assets/shot-01.dat\n{}  assets/missing.dat\n",
+        "0".repeat(64),
+        "1".repeat(64)
+    );
+    cx.update_window(handle, |_, window, cx| {
+        let input = shell
+            .read(cx)
+            .report
+            .as_ref()
+            .unwrap()
+            .manifest_input
+            .clone()
+            .unwrap();
+        input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        window.render_frame(cx);
+        window.click("manifest-compare", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("report-compare-summary").is_some());
+    assert!(view.debug_bounds("report-compare-panel").is_none());
+    cx.read(|cx| {
+        let report = shell.read(cx).report.as_ref().unwrap();
+        let comparison = report.comparison.as_ref().unwrap();
+        assert_eq!(
+            (
+                comparison.matched,
+                comparison.mismatched,
+                comparison.missing,
+                comparison.extra,
+                comparison.unreadable,
+            ),
+            (1, 1, 1, 0, 0)
+        );
+        let statuses: Vec<_> = comparison.rows.iter().map(|row| row.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                CompareStatus::Match,
+                CompareStatus::Mismatch,
+                CompareStatus::Missing,
+            ]
+        );
+    });
+
+    view.update(|window, cx| window.click("report-back", cx));
+    assert!(cx.read(|cx| { shell.read(cx).report.as_ref().unwrap().comparison.is_none() }));
+}
+
+#[gpui_kit::test]
+fn checksum_report_loads_a_manifest_file(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let manifest = temp.path().join("checksums.txt");
+    fs::write(
+        &manifest,
+        "d59386e0ae435e292fbe0ebcdb954b75ed5fb3922091277cb19f798fc5d50718  assets/shot-00.dat\n",
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("checksum-report", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("report-compare", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("manifest-browse", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![manifest.clone()]));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("manifest-compare", cx);
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let comparison = shell
+            .read(cx)
+            .report
+            .as_ref()
+            .unwrap()
+            .comparison
+            .as_ref()
+            .unwrap();
+        assert_eq!((comparison.matched, comparison.missing), (1, 0));
+    });
+}
+
+#[gpui_kit::test]
 fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 2);

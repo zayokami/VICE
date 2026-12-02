@@ -21,7 +21,7 @@ The game you pick is saved in the project manifest. For now every game gets the 
 ## Features
 
 - **Browse.** A three-pane workspace: folder tree, file list, and Properties. Sort by name, type, size, or modified time, and filter the current folder by filename.
-- **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand, or hash a whole folder and its subfolders into a copyable report.
+- **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand, hash a whole folder and its subfolders into a copyable report, and compare that report with a published checksum manifest.
 - **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Saving never overwrites a file that changed on disk.
 - **Preview textures.** Select a DDS file to see its dimensions, format, mip count, depth, layers, and cubemap flag, then open it in an explicit preview surface.
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
@@ -61,6 +61,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Selecting a RAGE resource file (`RSC7`) adds a **Resource** section to Properties with the resource type version, the uncompressed system and graphics section sizes, the stored body size, and the page flags. Newer Gen9 files (`RSC8`) show their version; VICE does not interpret their size fields. Other files show no Resource section.
 - Click **Compare with Reference** and paste the checksum the mod author published. VICE shows whether the calculated SHA-256 matches. Case, spaces, dashes, and a `sha256:` prefix are ignored. The reference stays while you check other files; press **Esc** or the clear button to remove it.
 - Click the checksum-report button in the file-list toolbar, or right-click a folder and choose **Checksum report**, to hash every file in that folder and its subfolders. Rows show each file's path, size, and SHA-256 as hashing proceeds; **Copy report** copies standard `hash  path` lines for every successful file. Folders that cannot be read and files that cannot be hashed are counted without stopping the run. **Esc** or **Close** stops a pending run and returns to the list; **Retry** starts again after a folder read error.
+- In a checksum report, **Compare manifest** accepts a pasted or loaded list of `hash  path` lines. Each entry is marked matching, mismatched, missing, or unreadable; files the manifest does not list are marked extra. Paths match without case and with either slash, project-relative first and then relative to the report folder. Comments, malformed lines, and duplicates are skipped. Mismatches show the expected and actual digests; **Back to report** returns to the hash list. Manifests are limited to 8 MiB.
 
 ### Preview textures
 

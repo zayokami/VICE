@@ -3,6 +3,7 @@ use crate::{
     checksum::{Comparison, compare},
     hex::{self, ROW_BYTES, Signature},
     i18n::{t, tf},
+    report::CompareStatus,
     search::SearchIndex,
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, row_height, size, ui_font},
@@ -15,7 +16,7 @@ use gpui_kit::{
     component::{
         Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
-        input::{Escape, Input},
+        input::{Escape, Input, Textarea},
         menu::{ContextMenuExt, PopupMenuItem},
         resizable::{h_resizable, resizable_panel},
     },
@@ -1855,11 +1856,122 @@ impl Shell {
             )
     }
 
+    fn report_compare_row(&self, index: usize, ink: Ink) -> AnyElement {
+        let Some(report) = &self.report else {
+            return div().into_any_element();
+        };
+        let Some(comparison) = &report.comparison else {
+            return div().into_any_element();
+        };
+        let row = &comparison.rows[index];
+        let (glyph, color, label) = match row.status {
+            CompareStatus::Match => (IconName::CircleCheck, ink.success, "report.status_match"),
+            CompareStatus::Mismatch => (IconName::CircleAlert, ink.error, "report.status_mismatch"),
+            CompareStatus::Missing => (
+                IconName::TriangleAlert,
+                ink.warning,
+                "report.status_missing",
+            ),
+            CompareStatus::Extra => (IconName::CirclePlus, ink.quiet, "report.status_extra"),
+            CompareStatus::Unreadable => (
+                IconName::CircleAlert,
+                ink.warning,
+                "report.status_unreadable",
+            ),
+        };
+        let detail = match row.status {
+            CompareStatus::Match => meta(
+                row.actual
+                    .as_ref()
+                    .and_then(|value| value.as_ref().ok())
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+            .text_color(ink.quiet)
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .into_any_element(),
+            CompareStatus::Mismatch => {
+                let expected = row.expected.as_deref().unwrap_or("");
+                let actual = row
+                    .actual
+                    .as_ref()
+                    .and_then(|value| value.as_ref().ok())
+                    .map(String::as_str)
+                    .unwrap_or("");
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(meta(tf("report.expected", &[("hash", expected)])).truncate())
+                    .child(meta(tf("report.actual", &[("hash", actual)])).truncate())
+                    .into_any_element()
+            }
+            CompareStatus::Missing => div()
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(t("report.missing_detail"))
+                .into_any_element(),
+            CompareStatus::Extra => div()
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(t("report.extra_detail"))
+                .into_any_element(),
+            CompareStatus::Unreadable => {
+                let reason = match &row.actual {
+                    Some(Err(reason)) => reason.as_str(),
+                    _ => "",
+                };
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.warning)
+                    .child(tf("report.unreadable_detail", &[("reason", reason)]))
+                    .into_any_element()
+            }
+        };
+        div()
+            .id(("report-compare-row", index))
+            .test_support()
+            .w_full()
+            .h(px(row_height(self.prefs.compact) + 36.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .px(px(size::PANE_X))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(glyph, size::ICON, color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_color(ink.text)
+                            .child(row.path.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(size::META))
+                            .text_color(color)
+                            .child(t(label)),
+                    ),
+            )
+            .child(div().pl(px(size::ICON + 8.)).min_w_0().child(detail))
+            .into_any_element()
+    }
+
     fn report_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let Some(report) = &self.report else {
             return div();
         };
         let running = report.running.is_some();
+        let comparing = report.comparison.is_some();
         let total = report.rows.len();
         let size = bytes(Some(report.total_bytes()));
         let mut summary = div()
@@ -1898,6 +2010,39 @@ impl Shell {
                     cx,
                     |shell, window, cx| shell.retry_report(window, cx),
                 ));
+        } else if let Some(comparison) = &report.comparison {
+            summary = summary
+                .child(
+                    div()
+                        .id("report-compare-summary")
+                        .debug_selector(|| "report-compare-summary".into())
+                        .role(Role::Status)
+                        .child(tf(
+                            "report.compare_summary",
+                            &[
+                                ("matched", &comparison.matched.to_string()),
+                                ("mismatched", &comparison.mismatched.to_string()),
+                                ("missing", &comparison.missing.to_string()),
+                                ("extra", &comparison.extra.to_string()),
+                            ],
+                        )),
+                )
+                .when(
+                    comparison.mismatched + comparison.missing + comparison.unreadable > 0,
+                    |row| row.child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning)),
+                );
+            if comparison.unreadable > 0 {
+                summary = summary.child(div().text_color(ink.warning).child(tf(
+                    "report.compare_unreadable",
+                    &[("count", &comparison.unreadable.to_string())],
+                )));
+            }
+            if comparison.skipped > 0 {
+                summary = summary.child(div().child(tf(
+                    "report.compare_skipped",
+                    &[("count", &comparison.skipped.to_string())],
+                )));
+            }
         } else if report.rows.is_empty() {
             summary = summary.child(t(if running {
                 "report.reading"
@@ -1963,19 +2108,102 @@ impl Shell {
                 );
             }
         }
-        let rows = (!report.rows.is_empty()).then(|| {
-            uniform_list(
-                "report-rows",
-                report.rows.len(),
-                cx.processor(move |shell, range: std::ops::Range<usize>, _, _| {
-                    range.map(|index| shell.report_row(index, ink)).collect()
-                }),
+        let compare_panel = report.compare_open.then(|| {
+            let mut panel = div()
+                .id("report-compare-panel")
+                .debug_selector(|| "report-compare-panel".into())
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(size::PANE_X))
+                .py(px(size::PANE_X))
+                .border_b_1()
+                .border_color(ink.line)
+                .child(
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .whitespace_normal()
+                        .child(t("report.compare_hint")),
+                );
+            if let Some(input) = report.manifest_input.as_ref() {
+                panel = panel.child(Textarea::new(input).h(px(120.)).w_full());
+            }
+            if let Some(error) = &report.manifest_error {
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .text_color(ink.error)
+                        .child(icon(IconName::CircleAlert, size::ICON_SMALL, ink.error).mt(px(3.)))
+                        .child(div().min_w_0().child(error.clone())),
+                );
+            }
+            panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .mx(px(-6.))
+                    .child(command(
+                        "manifest-browse",
+                        IconName::FolderOpen,
+                        t("report.manifest_browse"),
+                        cx,
+                        |shell, window, cx| shell.browse_manifest(window, cx),
+                    ))
+                    .child(
+                        command(
+                            "manifest-compare",
+                            IconName::ListChecks,
+                            t("report.manifest_compare"),
+                            cx,
+                            |shell, window, cx| shell.compare_manifest(window, cx),
+                        )
+                        .primary(),
+                    )
+                    .child(command(
+                        "manifest-cancel",
+                        IconName::Close,
+                        t("report.manifest_cancel"),
+                        cx,
+                        |shell, window, cx| shell.cancel_manifest(window, cx),
+                    )),
             )
-            .track_scroll(&report.scroll)
-            .w_full()
-            .flex_1()
-            .min_h_0()
         });
+        let rows = if let Some(comparison) = &report.comparison {
+            (!comparison.rows.is_empty()).then(|| {
+                uniform_list(
+                    "report-compare-rows",
+                    comparison.rows.len(),
+                    cx.processor(move |shell, range: std::ops::Range<usize>, _, _| {
+                        range
+                            .map(|index| shell.report_compare_row(index, ink))
+                            .collect()
+                    }),
+                )
+                .track_scroll(&report.scroll)
+                .w_full()
+                .flex_1()
+                .min_h_0()
+            })
+        } else {
+            (!report.rows.is_empty()).then(|| {
+                uniform_list(
+                    "report-rows",
+                    report.rows.len(),
+                    cx.processor(move |shell, range: std::ops::Range<usize>, _, _| {
+                        range.map(|index| shell.report_row(index, ink)).collect()
+                    }),
+                )
+                .track_scroll(&report.scroll)
+                .w_full()
+                .flex_1()
+                .min_h_0()
+            })
+        };
         panel(ink)
             .bg(ink.canvas)
             .debug_selector(|| "report-view".into())
@@ -1998,6 +2226,25 @@ impl Shell {
                             .min_w_0()
                             .truncate(),
                     )
+                    .when(comparing, |bar| {
+                        bar.child(utility(
+                            "report-back",
+                            IconName::ArrowLeft,
+                            t("report.back_to_report"),
+                            cx,
+                            |shell, window, cx| shell.clear_comparison(window, cx),
+                        ))
+                    })
+                    .child(
+                        utility(
+                            "report-compare",
+                            IconName::FileCheck,
+                            t("report.compare"),
+                            cx,
+                            |shell, window, cx| shell.open_manifest_compare(window, cx),
+                        )
+                        .disabled(running || !report.copyable()),
+                    )
                     .child(
                         utility(
                             "report-copy",
@@ -2017,6 +2264,7 @@ impl Shell {
                     )),
             )
             .child(summary)
+            .children(compare_panel)
             .child(
                 div()
                     .id("report-focus")

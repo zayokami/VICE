@@ -3,14 +3,14 @@ use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
-use crate::report::{ChecksumReport, ReportRow};
+use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, parse_manifest};
 use crate::search::{ProjectSearch, SearchIndex};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
 pub(crate) use feedback::read_reason;
 use feedback::storage_write_error;
 pub(crate) use feedback::{Feedback, Recovery};
 use gpui_kit::{
-    component::input::{InputEvent, InputState},
+    component::input::{InputEvent, InputState, TextareaState},
     *,
 };
 use std::path::{Path, PathBuf};
@@ -57,6 +57,12 @@ pub struct FileHeaders {
 pub struct HeaderState {
     pub path: PathBuf,
     pub result: Option<Result<FileHeaders, String>>,
+}
+
+enum ManifestLoad {
+    TooLarge,
+    NotUtf8,
+    Read(std::io::Error),
 }
 
 pub struct Shell {
@@ -922,6 +928,10 @@ impl Shell {
             running: Some(request),
             focus: focus.clone(),
             scroll: UniformListScrollHandle::new(),
+            comparison: None,
+            compare_open: false,
+            manifest_input: None,
+            manifest_error: None,
         });
         window.focus(&focus, cx);
         cx.notify();
@@ -1039,6 +1049,123 @@ impl Shell {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.feedback = Feedback::Status("status.report_copied");
         cx.notify();
+    }
+
+    pub fn open_manifest_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = self.report.as_mut() else {
+            return;
+        };
+        if report.running.is_some() {
+            return;
+        }
+        if report.manifest_input.is_none() {
+            report.manifest_input = Some(cx.new(|cx| TextareaState::new(window, cx)));
+        }
+        report.compare_open = true;
+        report.manifest_error = None;
+        let input = report.manifest_input.as_ref().unwrap().clone();
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = self.report.as_mut() else {
+            return;
+        };
+        report.compare_open = false;
+        report.manifest_error = None;
+        window.focus(&report.focus, cx);
+        cx.notify();
+    }
+
+    pub fn compare_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = self.report.as_mut() else {
+            return;
+        };
+        let Some(input) = report.manifest_input.as_ref() else {
+            return;
+        };
+        let manifest = parse_manifest(input.read(cx).value().as_ref());
+        if manifest.entries.is_empty() {
+            report.manifest_error = Some(t("report.manifest_empty"));
+            cx.notify();
+            return;
+        }
+        report.comparison = Some(compare(&report.rows, &report.root, &manifest));
+        report.compare_open = false;
+        report.manifest_error = None;
+        window.focus(&report.focus, cx);
+        cx.notify();
+    }
+
+    pub fn clear_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = self.report.as_mut() else {
+            return;
+        };
+        report.comparison = None;
+        window.focus(&report.focus, cx);
+        cx.notify();
+    }
+
+    pub fn browse_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = self.report.as_ref() else {
+            return;
+        };
+        let id = report.id;
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("report.choose_manifest").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let metadata = std::fs::metadata(&path).map_err(ManifestLoad::Read)?;
+                    if metadata.len() > MAX_MANIFEST_BYTES {
+                        return Err(ManifestLoad::TooLarge);
+                    }
+                    let bytes = std::fs::read(&path).map_err(ManifestLoad::Read)?;
+                    String::from_utf8(bytes).map_err(|_| ManifestLoad::NotUtf8)
+                })
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                let Some(report) = shell.report.as_mut().filter(|report| report.id == id) else {
+                    return;
+                };
+                match loaded {
+                    Ok(text) => {
+                        if let Some(input) = report.manifest_input.clone() {
+                            input.update(cx, |state, cx| state.set_value(text, window, cx));
+                        }
+                        report.manifest_error = None;
+                        report.compare_open = true;
+                    }
+                    Err(ManifestLoad::TooLarge) => {
+                        report.manifest_error = Some(t("report.manifest_too_large"))
+                    }
+                    Err(ManifestLoad::NotUtf8) => {
+                        report.manifest_error = Some(t("report.manifest_not_utf8"))
+                    }
+                    Err(ManifestLoad::Read(error)) => {
+                        report.manifest_error = Some(tf(
+                            "report.manifest_unreadable",
+                            &[("reason", &read_reason(&error))],
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn close_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
