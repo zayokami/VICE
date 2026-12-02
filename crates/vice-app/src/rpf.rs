@@ -2,8 +2,10 @@
 //! Redemption (RPF6) archives whose table of contents is not encrypted. Entry
 //! data is not read here; the browser only needs names, sizes, and offsets.
 
+use flate2::read::DeflateDecoder;
 use gpui_kit::{FocusHandle, UniformListScrollHandle};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use vice_core::resource_size_from_flags;
 
@@ -18,6 +20,8 @@ pub const RPF8_MAGIC: u32 = 0x5250_4638;
 /// table separately from the TOC prefix.
 pub const MAX_RPF6_NAMES: u64 = 8 * 1024 * 1024;
 const DIRECTORY_TAG: u32 = 0x7FFF_FF00;
+const RSC7_MAGIC: u32 = 0x3743_5352;
+pub const MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
 const ENCRYPTION_NONE: u32 = 0;
 const ENCRYPTION_OPEN: u32 = 0x4E45_504F;
 pub const ENCRYPTION_AES: u32 = 0x0FFF_FFF9;
@@ -218,6 +222,123 @@ impl RpfEntry {
             RpfEntryKind::Resource { size, .. } => Some(size),
         }
     }
+
+    pub fn extract_spec(&self) -> Option<RpfExtractSpec> {
+        match self.kind {
+            RpfEntryKind::Directory { .. } => None,
+            RpfEntryKind::Binary {
+                packed_size,
+                unpacked_size,
+                offset,
+                encrypted,
+            } => Some(RpfExtractSpec {
+                offset,
+                stored_size: if packed_size == 0 {
+                    unpacked_size
+                } else {
+                    packed_size
+                },
+                output_size: unpacked_size,
+                compressed: packed_size > 0,
+                encrypted,
+                resource: false,
+                system_flags: 0,
+                graphics_flags: 0,
+            }),
+            RpfEntryKind::Resource {
+                packed_size,
+                size,
+                offset,
+                system_flags,
+                graphics_flags,
+            } => Some(RpfExtractSpec {
+                offset,
+                stored_size: if packed_size == 0 { size } else { packed_size },
+                output_size: size,
+                compressed: false,
+                encrypted: false,
+                resource: true,
+                system_flags,
+                graphics_flags,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RpfExtractSpec {
+    /// Byte offset from the start of the archive.
+    pub offset: u64,
+    /// Bytes stored in the archive.
+    pub stored_size: u32,
+    /// Bytes after decompression.
+    pub output_size: u32,
+    pub compressed: bool,
+    pub encrypted: bool,
+    pub resource: bool,
+    pub system_flags: u32,
+    pub graphics_flags: u32,
+}
+
+/// Turns stored entry bytes into a standalone file. GTA V resources drop the
+/// archive's 16-byte prefix and gain the RSC7 header the game expects.
+pub fn prepare_extracted(
+    spec: &RpfExtractSpec,
+    raw: &[u8],
+    version: u32,
+) -> Result<Vec<u8>, String> {
+    let raw = raw
+        .get(..spec.stored_size as usize)
+        .ok_or_else(|| "the entry data is incomplete".to_owned())?;
+    if spec.encrypted {
+        return Err("encrypted file data is not supported".into());
+    }
+    if spec.resource {
+        if version != RPF7_MAGIC {
+            return Ok(raw.to_vec());
+        }
+        let body = raw
+            .get(16..)
+            .ok_or_else(|| "the resource data is too short".to_owned())?;
+        let expected = resource_size_from_flags(spec.system_flags)
+            .saturating_add(resource_size_from_flags(spec.graphics_flags));
+        if expected > MAX_EXTRACT_BYTES {
+            return Err("the resource is too large".into());
+        }
+        let body = if body.len() as u64 == expected {
+            body.to_vec()
+        } else {
+            inflate_exact(body, expected as usize)?
+        };
+        let resource_version =
+            (((spec.system_flags >> 28) & 0xF) << 4) | ((spec.graphics_flags >> 28) & 0xF);
+        let mut out = Vec::with_capacity(16 + body.len());
+        out.extend_from_slice(&RSC7_MAGIC.to_le_bytes());
+        out.extend_from_slice(&resource_version.to_le_bytes());
+        out.extend_from_slice(&spec.system_flags.to_le_bytes());
+        out.extend_from_slice(&spec.graphics_flags.to_le_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    } else if spec.compressed {
+        inflate_exact(raw, spec.output_size as usize)
+    } else {
+        Ok(raw.to_vec())
+    }
+}
+
+fn inflate_exact(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    if expected == 0 || expected as u64 > MAX_EXTRACT_BYTES {
+        return Err("the entry is too large".into());
+    }
+    let mut out = Vec::with_capacity(expected);
+    let mut decoder = DeflateDecoder::new(raw).take(expected as u64 + 1);
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|error| error.to_string())?;
+    if out.len() != expected {
+        return Err("the compressed data has an unexpected size".into());
+    }
+    Ok(out)
 }
 
 /// Parses the header, entries, and names blob. `toc` may contain trailing
@@ -300,7 +421,7 @@ fn parse_rpf7(toc: &[u8], header: RpfHeader, decrypted: bool) -> Result<RpfArchi
             RpfEntryKind::Binary {
                 packed_size,
                 unpacked_size,
-                offset: u64::from(offset),
+                offset: u64::from(offset) * 512,
                 encrypted: encryption == 1,
             }
         } else {
@@ -315,7 +436,7 @@ fn parse_rpf7(toc: &[u8], header: RpfHeader, decrypted: bool) -> Result<RpfArchi
             RpfEntryKind::Resource {
                 packed_size,
                 size,
-                offset: u64::from(offset),
+                offset: u64::from(offset) * 512,
                 system_flags,
                 graphics_flags,
             }
@@ -1009,6 +1130,51 @@ pub(crate) mod tests {
         let mut encrypted = sample_rpf6();
         encrypted[12..16].copy_from_slice(&1u32.to_be_bytes());
         assert!(matches!(parse(&encrypted), Err(RpfError::Encrypted(1))));
+    }
+
+    #[test]
+    fn prepares_compressed_files_and_gta_v_resources_for_extraction() {
+        let data = b"compressed entry";
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let binary = RpfExtractSpec {
+            offset: 0,
+            stored_size: compressed.len() as u32,
+            output_size: data.len() as u32,
+            compressed: true,
+            encrypted: false,
+            resource: false,
+            system_flags: 0,
+            graphics_flags: 0,
+        };
+        assert_eq!(
+            prepare_extracted(&binary, &compressed, RPF7_MAGIC).unwrap(),
+            data
+        );
+
+        let system_flags = 0x1800_0000u32;
+        let graphics_flags = 0x2800_0000u32;
+        let body = vec![0xAB; 1024];
+        let mut raw = vec![0u8; 16];
+        raw.extend_from_slice(&body);
+        let resource = RpfExtractSpec {
+            offset: 0,
+            stored_size: raw.len() as u32,
+            output_size: 1024,
+            compressed: false,
+            encrypted: false,
+            resource: true,
+            system_flags,
+            graphics_flags,
+        };
+        let file = prepare_extracted(&resource, &raw, RPF7_MAGIC).unwrap();
+        assert_eq!(&file[..4], b"RSC7");
+        assert_eq!(u32_at(&file, 4), 0x12);
+        assert_eq!(u32_at(&file, 8), system_flags);
+        assert_eq!(u32_at(&file, 12), graphics_flags);
+        assert_eq!(&file[16..], &body);
     }
 
     #[test]

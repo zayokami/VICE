@@ -18,6 +18,7 @@ use gpui_kit::{
     component::input::{InputEvent, InputState, TextareaState},
     *,
 };
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vice_core::{
@@ -83,6 +84,23 @@ enum RpfLoadError {
     TooLarge,
     NoKey,
     Parse(RpfError),
+}
+
+enum ExtractError {
+    Read(std::io::Error),
+    Write(std::io::Error),
+    Exists,
+    Failed(String),
+}
+
+fn extract_error_text(error: ExtractError) -> String {
+    match error {
+        ExtractError::Read(error) | ExtractError::Write(error) => {
+            tf("rpf.extract_failed", &[("reason", &read_reason(&error))])
+        }
+        ExtractError::Exists => t("rpf.extract_exists"),
+        ExtractError::Failed(reason) => tf("rpf.extract_failed", &[("reason", &reason)]),
+    }
 }
 
 enum WtdLoadError {
@@ -172,6 +190,39 @@ fn archive_key_from_local_game(
         }
     }
     Err(RpfLoadError::NoKey)
+}
+
+fn archive_entry_path(archive: &rpf::RpfArchive, index: usize) -> Option<PathBuf> {
+    let mut parts = Vec::new();
+    let mut current = Some(index);
+    while let Some(entry_index) = current {
+        let entry = archive.entries.get(entry_index)?;
+        if !entry.name.is_empty() {
+            if entry.name == "."
+                || entry.name == ".."
+                || entry.name.chars().any(|ch| {
+                    ch == '/'
+                        || ch == '\\'
+                        || ch == ':'
+                        || ch.is_control()
+                        || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
+                })
+            {
+                return None;
+            }
+            parts.push(entry.name.clone());
+        }
+        current = entry.parent;
+    }
+    parts.reverse();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for part in parts {
+        path.push(part);
+    }
+    Some(path)
 }
 
 fn game_executable_candidates(
@@ -2548,6 +2599,114 @@ impl Shell {
         self.rpf = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
+    }
+
+    /// Extracts the selected archive file into the project at its inner path.
+    pub fn extract_archive_entry(&mut self, cx: &mut Context<Self>) {
+        let prepared = {
+            let Some(surface) = &self.rpf else {
+                return;
+            };
+            let Some(archive) = &surface.archive else {
+                return;
+            };
+            let Some(entry_index) = surface
+                .selected
+                .and_then(|index| surface.visible.get(index).copied())
+            else {
+                return;
+            };
+            let Some(entry) = archive.entries.get(entry_index) else {
+                return;
+            };
+            let Some(spec) = entry.extract_spec() else {
+                return;
+            };
+            let Some(relative) = archive_entry_path(archive, entry_index) else {
+                self.feedback = Feedback::error(t("rpf.extract_unsupported"));
+                cx.notify();
+                return;
+            };
+            Some((
+                spec,
+                relative,
+                surface.path.clone(),
+                archive.header.version,
+                entry.name.clone(),
+                archive.header.encryption,
+            ))
+        };
+        let Some((spec, relative, source, version, name, encryption)) = prepared else {
+            return;
+        };
+        if spec.encrypted
+            || (version == rpf::RPF7_MAGIC
+                && spec.resource
+                && encryption == rpf::ENCRYPTION_AES
+                && name.to_ascii_lowercase().ends_with(".ysc"))
+        {
+            self.feedback = Feedback::error(t("rpf.extract_encrypted"));
+            cx.notify();
+            return;
+        }
+        if u64::from(spec.stored_size) > rpf::MAX_EXTRACT_BYTES
+            || u64::from(spec.output_size) > rpf::MAX_EXTRACT_BYTES
+        {
+            self.feedback = Feedback::error(t("rpf.extract_too_large"));
+            cx.notify();
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let target = project.root.join(relative);
+        if target.symlink_metadata().is_ok() {
+            self.feedback = Feedback::error(t("rpf.extract_exists"));
+            cx.notify();
+            return;
+        }
+        self.feedback = Feedback::Idle;
+        cx.notify();
+        let extract = cx.background_executor().spawn(async move {
+            let range = project
+                .read_asset_range(&source, spec.offset, spec.stored_size as usize)
+                .map_err(ExtractError::Read)?;
+            if range.bytes.len() < spec.stored_size as usize {
+                return Err(ExtractError::Failed("the entry data is incomplete".into()));
+            }
+            let data = rpf::prepare_extracted(&spec, &range.bytes, version)
+                .map_err(ExtractError::Failed)?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(ExtractError::Write)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        ExtractError::Exists
+                    } else {
+                        ExtractError::Write(error)
+                    }
+                })?;
+            file.write_all(&data).map_err(ExtractError::Write)?;
+            Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = extract.await;
+            let _ = this.update(cx, |shell, cx| match result {
+                Ok(()) => {
+                    shell.feedback = Feedback::Status("status.extracted");
+                    shell.refresh(cx);
+                }
+                Err(error) => {
+                    shell.feedback = Feedback::error(extract_error_text(error));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens the selected `.wtd` as a GTA IV texture dictionary.

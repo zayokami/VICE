@@ -1034,6 +1034,49 @@ fn selecting_an_rpf_opens_its_archive(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn archive_extracts_a_selected_file_into_the_project(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    view.update(|window, cx| window.click(("rpf-row", 1usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-extract", cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        fs::read(temp.path().join("demo/hello.txt")).unwrap(),
+        b"hello"
+    );
+    assert!(cx.read(|cx| shell.read(cx).rpf.is_some()));
+
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-extract", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(temp.path().join("demo/hello.txt")).unwrap(),
+        b"hello"
+    );
+}
+
+#[gpui_kit::test]
 fn selecting_a_gta_iv_rpf_opens_its_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

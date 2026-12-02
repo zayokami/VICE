@@ -1904,6 +1904,24 @@ impl Shell {
                         .text_color(ink.quiet),
                 );
             }
+            if !entry.is_dir() {
+                let encrypted = matches!(
+                    entry.kind,
+                    rpf::RpfEntryKind::Binary {
+                        encrypted: true,
+                        ..
+                    }
+                );
+                panel = panel.child(
+                    action("rpf-extract", t("rpf.extract"), cx, |shell, _, cx| {
+                        shell.extract_archive_entry(cx)
+                    })
+                    .small()
+                    .h(px(size::BUTTON))
+                    .px(px(8.))
+                    .disabled(encrypted),
+                );
+            }
             panel
         });
         let body = if archive.is_none() {
