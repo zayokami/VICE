@@ -3,9 +3,11 @@ use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
+use crate::new_project::{self, NewProjectDialog, NewProjectRow};
 use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, parse_manifest};
 use crate::search::{ProjectSearch, SearchIndex};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
+use crate::ytd::{self, YtdDictionary, YtdError, YtdSurface};
 pub(crate) use feedback::read_reason;
 use feedback::storage_write_error;
 pub(crate) use feedback::{Feedback, Recovery};
@@ -65,6 +67,55 @@ enum ManifestLoad {
     Read(std::io::Error),
 }
 
+enum YtdLoadError {
+    TooLarge,
+    Read(std::io::Error),
+    Parse(YtdError),
+}
+
+/// Whether the selected folder contains the executable of the chosen game.
+/// GTA VI is unreleased and Other Game has no expected files, so both pass.
+fn game_dir_looks_like(dir: &Path, game: Game) -> bool {
+    let markers: &[&str] = match game {
+        Game::GtaIv => &["gtaiv.exe", "eflc.exe"],
+        Game::Rdr => &["rdr.exe", "playrdr.exe"],
+        Game::MaxPayne3 => &["maxpayne3.exe"],
+        Game::GtaVLegacy => &["gta5.exe", "playgtav.exe", "gtavlauncher.exe"],
+        Game::GtaVEnhanced => &["gta5_enhanced.exe", "playgtav_enhanced.exe"],
+        Game::Rdr2 => &["rdr2.exe", "playrdr2.exe"],
+        Game::GtaVi | Game::Generic => return true,
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_type().is_ok_and(|kind| kind.is_file())
+            && entry.file_name().to_str().is_some_and(|name| {
+                markers
+                    .iter()
+                    .any(|marker| name.eq_ignore_ascii_case(marker))
+            })
+    })
+}
+
+fn ytd_error_text(error: YtdLoadError) -> String {
+    match error {
+        YtdLoadError::TooLarge => t("ytd.too_large"),
+        YtdLoadError::Read(error) => read_reason(&error),
+        YtdLoadError::Parse(YtdError::NotResource) => t("ytd.not_resource"),
+        YtdLoadError::Parse(YtdError::Incomplete) => t("ytd.incomplete"),
+        YtdLoadError::Parse(YtdError::UnsupportedVersion(version)) => tf(
+            "ytd.unsupported_version",
+            &[("version", &version.to_string())],
+        ),
+        YtdLoadError::Parse(YtdError::TooLarge) => t("ytd.too_large"),
+        YtdLoadError::Parse(YtdError::Deflate(reason)) => {
+            tf("ytd.failed", &[("reason", reason.as_str())])
+        }
+        YtdLoadError::Parse(YtdError::Malformed(reason)) => tf("ytd.failed", &[("reason", reason)]),
+    }
+}
+
 pub struct Shell {
     pub page: Page,
     pub focus: FocusHandle,
@@ -82,6 +133,9 @@ pub struct Shell {
     pub headers: Option<HeaderState>,
     pub texture_preview: Option<TexturePreview>,
     texture_request: u64,
+    pub ytd: Option<YtdSurface>,
+    ytd_request: u64,
+    pub new_project: Option<NewProjectDialog>,
     pub sponsor_open: bool,
     pub sponsor_focus: FocusHandle,
     /// The game or multiplayer client that made VICE close itself.
@@ -194,6 +248,9 @@ impl Shell {
             headers: None,
             texture_preview: None,
             texture_request: 0,
+            ytd: None,
+            ytd_request: 0,
+            new_project: None,
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
@@ -304,54 +361,268 @@ impl Shell {
         cx.notify();
     }
 
-    pub fn pick(&mut self, create: bool, cx: &mut Context<Self>) {
+    pub fn pick(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.keep_unsaved_project(cx) {
             return;
         }
-        if create {
-            let Some(game) = self.selected_game else {
-                self.page = Page::Home;
-                self.navigation_epoch += 1;
-                self.feedback = Feedback::Status("status.select_game_first");
-                cx.notify();
-                return;
-            };
-            self.open_request += 1;
-            let request = self.open_request;
-            let parent = self
-                .prefs
-                .default_directory
-                .clone()
-                .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-                .unwrap_or_default();
-            let dialog = cx.prompt_for_new_path(&parent, Some(&t("project.untitled")));
-            cx.spawn(async move |this, cx| {
-                let result = dialog.await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.open_request != request {
-                        return;
-                    }
-                    match result {
-                        Ok(Ok(Some(path))) => this.load(path, Some(game), cx),
-                        Ok(Ok(None)) => (),
-                        Ok(Err(err)) => {
-                            this.feedback = Feedback::error(tf(
-                                "error.pick_location",
-                                &[("reason", &err.to_string())],
-                            ));
-                            cx.notify();
-                        }
-                        Err(_) => {
-                            this.feedback = Feedback::error(t("error.picker_closed_new"));
-                            cx.notify();
-                        }
-                    }
-                });
-            })
-            .detach();
-        } else {
+        if !create {
             self.pick_existing(false, cx);
+            return;
         }
+        let Some(game) = self.selected_game else {
+            self.page = Page::Home;
+            self.navigation_epoch += 1;
+            self.feedback = Feedback::Status("status.select_game_first");
+            cx.notify();
+            return;
+        };
+        self.open_new_project(game, window, cx);
+    }
+
+    fn open_new_project(&mut self, game: Game, window: &mut Window, cx: &mut Context<Self>) {
+        let path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("newproject.path_placeholder")));
+        let name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("newproject.name_placeholder")));
+        name_input.update(cx, |input, cx| {
+            input.set_value(t("project.default_name"), window, cx)
+        });
+        let path_events = cx.subscribe_in(&path_input, window, |shell, _, event, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                shell.new_project_go(window, cx);
+            }
+        });
+        let name_events =
+            cx.subscribe_in(
+                &name_input,
+                window,
+                |shell, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => shell.create_new_project(window, cx),
+                    InputEvent::Change => {
+                        if let Some(dialog) = &mut shell.new_project {
+                            dialog.name_error = None;
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
+        let start = match game {
+            Game::Generic => self.prefs.default_directory.clone(),
+            _ => self.prefs.last_game_directory.clone(),
+        }
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_dir())
+        });
+        let focus = cx.focus_handle().tab_stop(true);
+        self.new_project = Some(NewProjectDialog {
+            game,
+            folder: None,
+            rows: Vec::new(),
+            loading: false,
+            error: None,
+            missing_game: false,
+            path_input: path_input.clone(),
+            name_input,
+            name_error: None,
+            focus,
+            scroll: UniformListScrollHandle::new(),
+            request: 0,
+            _path_events: path_events,
+            _name_events: name_events,
+        });
+        let handle = path_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.new_project_load(start, window, cx);
+    }
+
+    fn new_project_load(
+        &mut self,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.new_project.as_mut() else {
+            return;
+        };
+        dialog.request += 1;
+        let request = dialog.request;
+        dialog.folder = folder.clone();
+        dialog.rows.clear();
+        dialog.error = None;
+        dialog.name_error = None;
+        dialog.missing_game = false;
+        match folder {
+            Some(folder) => {
+                dialog.loading = true;
+                dialog.path_input.update(cx, |input, cx| {
+                    input.set_value(folder.display().to_string(), window, cx)
+                });
+                if !matches!(dialog.game, Game::Generic | Game::GtaVi) {
+                    dialog.missing_game = !game_dir_looks_like(&folder, dialog.game);
+                }
+                let read_folder = folder.clone();
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { new_project::read_folders(&read_folder) });
+                cx.spawn(async move |this, cx| {
+                    let result = read.await;
+                    let _ = this.update(cx, |shell, cx| {
+                        let Some(dialog) = shell
+                            .new_project
+                            .as_mut()
+                            .filter(|dialog| dialog.request == request)
+                        else {
+                            return;
+                        };
+                        dialog.loading = false;
+                        match result {
+                            Ok(folders) => {
+                                let mut rows = Vec::with_capacity(folders.len() + 1);
+                                rows.push(NewProjectRow::Up);
+                                rows.extend(folders.into_iter().map(NewProjectRow::Folder));
+                                dialog.rows = rows;
+                            }
+                            Err(error) => {
+                                dialog.error = Some(tf(
+                                    "newproject.read_failed",
+                                    &[("reason", &read_reason(&error))],
+                                ));
+                                dialog.rows = vec![NewProjectRow::Up];
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            None => {
+                dialog.loading = false;
+                dialog.path_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+                dialog.rows = new_project::drives()
+                    .into_iter()
+                    .map(NewProjectRow::Drive)
+                    .collect();
+            }
+        }
+        cx.notify();
+    }
+
+    fn new_project_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.new_project else {
+            return;
+        };
+        let value = dialog.path_input.read(cx).value().trim().to_owned();
+        if value.is_empty() {
+            self.new_project_load(None, window, cx);
+            return;
+        }
+        let path = PathBuf::from(value);
+        if path.is_dir() {
+            self.new_project_load(Some(path), window, cx);
+        } else {
+            if let Some(dialog) = &mut self.new_project {
+                dialog.error = Some(t("newproject.invalid_path"));
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn new_project_select_row(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = &self.new_project else {
+            return;
+        };
+        let Some(row) = dialog.rows.get(index) else {
+            return;
+        };
+        let target = match row {
+            NewProjectRow::Up => dialog
+                .folder
+                .as_ref()
+                .and_then(|folder| new_project::parent(folder)),
+            NewProjectRow::Folder(path) | NewProjectRow::Drive(path) => Some(path.clone()),
+        };
+        self.new_project_load(target, window, cx);
+    }
+
+    pub fn new_project_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.new_project.as_ref().and_then(|dialog| {
+            dialog
+                .folder
+                .as_ref()
+                .and_then(|folder| new_project::parent(folder))
+        });
+        self.new_project_load(target, window, cx);
+    }
+
+    pub fn new_project_drives(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_project_load(None, window, cx);
+    }
+
+    pub fn create_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.new_project else {
+            return;
+        };
+        if dialog.loading || dialog.error.is_some() {
+            return;
+        }
+        let Some(folder) = dialog.folder.clone() else {
+            return;
+        };
+        let name = dialog.name_input.read(cx).value().trim().to_owned();
+        let invalid = name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.chars().any(|character| {
+                matches!(
+                    character,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+            })
+            || name.ends_with('.')
+            || name.ends_with(' ');
+        if invalid {
+            if let Some(dialog) = &mut self.new_project {
+                dialog.name_error = Some(t("newproject.invalid_name"));
+            }
+            cx.notify();
+            return;
+        }
+        let path = folder.join(&name);
+        if path.exists() {
+            if let Some(dialog) = &mut self.new_project {
+                dialog.name_error = Some(t("newproject.exists"));
+            }
+            cx.notify();
+            return;
+        }
+        let game = dialog.game;
+        self.new_project = None;
+        if game == Game::Generic {
+            self.prefs.default_directory = Some(folder);
+        } else {
+            self.prefs.last_game_directory = Some(folder);
+        }
+        self.save_prefs(cx);
+        self.load(path, Some(game), cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_project = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     pub fn pick_existing(&mut self, directory: bool, cx: &mut Context<Self>) {
@@ -515,6 +786,7 @@ impl Shell {
         self.report = None;
         self.headers = None;
         self.texture_preview = None;
+        self.ytd = None;
         self.text_request += 1;
         if self.browser.current != path {
             self.asset_filter = None;
@@ -544,6 +816,8 @@ impl Shell {
         self.report = None;
         self.headers = None;
         self.texture_preview = None;
+        self.ytd = None;
+        self.new_project = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
     }
@@ -582,6 +856,7 @@ impl Shell {
         self.hex = None;
         self.report = None;
         self.texture_preview = None;
+        self.ytd = None;
         self.compact_pane = CompactPane::Content;
         let search = self.search.get_or_insert_with(|| {
             let input =
@@ -841,6 +1116,7 @@ impl Shell {
         self.search = None;
         self.report = None;
         self.texture_preview = None;
+        self.ytd = None;
         self.compact_pane = CompactPane::Content;
         self.hex_id += 1;
         let goto = cx.new(|cx| InputState::new(window, cx).placeholder(t("hex.goto_placeholder")));
@@ -901,6 +1177,7 @@ impl Shell {
         self.hex = None;
         self.search = None;
         self.texture_preview = None;
+        self.ytd = None;
         self.compact_pane = CompactPane::Content;
         self.start_report(project, root, window, cx);
     }
@@ -1568,6 +1845,7 @@ impl Shell {
         self.hex = None;
         self.search = None;
         self.report = None;
+        self.ytd = None;
         self.compact_pane = CompactPane::Content;
         self.start_texture_preview(project, path, info, window, cx);
     }
@@ -1652,6 +1930,201 @@ impl Shell {
         self.start_texture_preview(project, path, info, window, cx);
     }
 
+    /// Opens the selected `.ytd` as a texture dictionary.
+    pub fn open_ytd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .browser
+            .selection()
+            .filter(|entry| entry.kind == EntryKind::File)
+        else {
+            return;
+        };
+        let path = entry.relative.clone();
+        if !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ytd"))
+        {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.texture_preview = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_ytd(project, path, window, cx);
+    }
+
+    fn start_ytd(
+        &mut self,
+        project: Project,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ytd_request += 1;
+        let id = self.ytd_request;
+        let focus = cx.focus_handle().tab_stop(true);
+        let too_large = self.browser.selection().is_some_and(|entry| {
+            entry.relative == path && entry.bytes.is_some_and(|bytes| bytes > ytd::MAX_YTD_BYTES)
+        });
+        self.ytd = Some(YtdSurface {
+            id,
+            path: path.clone(),
+            dictionary: None,
+            error: too_large.then(|| t("ytd.too_large")),
+            selected: None,
+            image: None,
+            image_error: None,
+            focus: focus.clone(),
+            list_scroll: UniformListScrollHandle::new(),
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+        if too_large {
+            return;
+        }
+        let read = cx.background_executor().spawn(async move {
+            let range = project
+                .read_asset_range(&path, 0, ytd::MAX_YTD_BYTES as usize)
+                .map_err(YtdLoadError::Read)?;
+            if range.len > ytd::MAX_YTD_BYTES {
+                return Err(YtdLoadError::TooLarge);
+            }
+            ytd::parse(&range.bytes)
+                .map(Arc::new)
+                .map_err(YtdLoadError::Parse)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(surface) = shell.ytd.as_mut().filter(|surface| surface.id == id) else {
+                    return;
+                };
+                match result {
+                    Ok(dictionary) => {
+                        let selected = (!dictionary.textures.is_empty()).then_some(0);
+                        surface.dictionary = Some(dictionary.clone());
+                        surface.selected = selected;
+                        surface.error = None;
+                        surface.image = None;
+                        surface.image_error = None;
+                        if let Some(index) = selected {
+                            shell.start_ytd_decode(id, dictionary, index, cx);
+                        }
+                    }
+                    Err(error) => surface.error = Some(ytd_error_text(error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_ytd_decode(
+        &mut self,
+        id: u64,
+        dictionary: Arc<YtdDictionary>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(surface) = self.ytd.as_mut().filter(|surface| surface.id == id) else {
+            return;
+        };
+        if surface.selected != Some(index) {
+            return;
+        }
+        surface.image = None;
+        surface.image_error = None;
+        cx.notify();
+        let decode = cx
+            .background_executor()
+            .spawn(async move { ytd::decode_texture(&dictionary, index) });
+        cx.spawn(async move |this, cx| {
+            let result = decode.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(surface) = shell
+                    .ytd
+                    .as_mut()
+                    .filter(|surface| surface.id == id && surface.selected == Some(index))
+                else {
+                    return;
+                };
+                match result {
+                    Ok(decoded) => match crate::texture::render_image(decoded) {
+                        Some(image) => surface.image = Some(image),
+                        None => surface.image_error = Some(t("ytd.image_failed")),
+                    },
+                    Err(reason) => {
+                        surface.image_error = Some(tf("ytd.decode_failed", &[("reason", &reason)]))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_ytd_texture(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(surface) = self.ytd.as_ref() else {
+            return;
+        };
+        let Some(dictionary) = surface.dictionary.clone() else {
+            return;
+        };
+        let id = surface.id;
+        if let Some(surface) = self.ytd.as_mut() {
+            surface.selected = Some(index);
+        }
+        self.start_ytd_decode(id, dictionary, index, cx);
+    }
+
+    pub fn step_ytd(&mut self, down: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let surface = self.ytd.as_ref()?;
+        let count = surface.dictionary.as_ref()?.textures.len();
+        if count == 0 {
+            return None;
+        }
+        let current = surface.selected.unwrap_or(0);
+        let next = if down {
+            (current + 1).min(count - 1)
+        } else {
+            current.saturating_sub(1)
+        };
+        if surface.selected == Some(next) {
+            return Some(next);
+        }
+        self.select_ytd_texture(next, cx);
+        Some(next)
+    }
+
+    pub fn retry_ytd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.ytd.as_ref().map(|surface| surface.path.clone()) else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.start_ytd(project, path, window, cx);
+    }
+
+    pub fn retry_ytd_texture(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.ytd.as_ref().and_then(|surface| surface.selected) else {
+            return;
+        };
+        self.select_ytd_texture(index, cx);
+    }
+
+    pub fn close_ytd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ytd = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
     pub fn calculate_sha256(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self
             .browser
@@ -1694,6 +2167,7 @@ impl Shell {
         };
         self.report = None;
         self.texture_preview = None;
+        self.ytd = None;
         self.text_request += 1;
         let request = self.text_request;
         if let Some(editor) = &self.editor

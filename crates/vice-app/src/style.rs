@@ -75,6 +75,15 @@ impl Ink {
     }
 }
 
+/// The warm gold of the project star glow, kept vivid in both themes.
+pub(crate) fn star_gold(dark: bool) -> Hsla {
+    if dark {
+        rgb(0xffd25e).into()
+    } else {
+        rgb(0xd89a00).into()
+    }
+}
+
 /// Workbench measurements in logical pixels. Spacing follows one 2/4/6/8/12/16/24 scale.
 pub(crate) mod size {
     pub const TEXT: f32 = 13.;

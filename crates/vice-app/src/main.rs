@@ -7,6 +7,7 @@ mod game_watch;
 mod hex;
 mod i18n;
 mod motion;
+mod new_project;
 mod report;
 mod search;
 mod shell;
@@ -17,6 +18,7 @@ mod views;
 mod workspace;
 #[cfg(test)]
 mod workspace_test;
+mod ytd;
 
 use gpui_kit::{component::TitleBar, *};
 use shell::Shell;

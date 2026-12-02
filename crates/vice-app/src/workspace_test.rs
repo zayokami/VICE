@@ -70,6 +70,54 @@ fn open_assets(
     (handle, shell)
 }
 
+fn navigate_new_project(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    shell: &Entity<Shell>,
+    folder: &Path,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let input = shell
+            .read(cx)
+            .new_project
+            .as_ref()
+            .expect("the new project dialog")
+            .path_input
+            .clone();
+        input.update(cx, |state, cx| {
+            state.set_value(folder.display().to_string(), window, cx)
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn set_new_project_name(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    shell: &Entity<Shell>,
+    name: &str,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let input = shell
+            .read(cx)
+            .new_project
+            .as_ref()
+            .expect("the new project dialog")
+            .name_input
+            .clone();
+        input.update(cx, |state, cx| state.set_value(name, window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn new_project_shortcut_on_home_requests_a_game_without_creating_files(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
@@ -100,7 +148,9 @@ fn new_project_shortcut_on_home_requests_a_game_without_creating_files(cx: &mut 
 #[gpui_kit::test]
 fn created_project_persists_the_selected_game_and_restores_it_from_home(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
-    let root = temp.path().join("harbor");
+    let game_dir = temp.path().join("game");
+    fs::create_dir(&game_dir).unwrap();
+    let root = game_dir.join("harbor");
     let (handle, shell) = open_shell(cx, temp.path());
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -128,10 +178,17 @@ fn created_project_persists_the_selected_game_and_restores_it_from_home(cx: &mut
         assert!(window.try_find("game-gta-vi").is_none());
         assert!(window.find("open").visible());
         window.press("ctrl-shift-n", cx);
+        window.render_frame(cx);
+        assert!(shell.read(cx).new_project.is_some());
     })
     .unwrap();
-    assert!(cx.did_prompt_for_new_path());
-    cx.simulate_new_path_selection(|_| Some(root.clone()));
+    navigate_new_project(cx, handle, &shell, &game_dir);
+    set_new_project_name(cx, handle, &shell, "harbor");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-project-create", cx);
+    })
+    .unwrap();
     cx.run_until_parked();
 
     let manifest = root.join(MANIFEST);
@@ -375,7 +432,7 @@ fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) 
     cx.update_window(handle, |_, window, cx| {
         window.click("Settings", cx);
         window.render_frame(cx);
-        window.click("about-open", cx);
+        shell.update(cx, |shell, cx| shell.open_about(window, cx));
     })
     .unwrap();
     let mut view = VisualTestContext::from_window(handle, cx);
@@ -462,6 +519,22 @@ fn settings_shows_the_sponsor_codes(cx: &mut TestAppContext) {
         window.render_frame(cx);
     });
     assert!(view.debug_bounds("sponsor-window").is_none());
+}
+
+#[gpui_kit::test]
+fn settings_star_opens_the_repository(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, _shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Settings", cx);
+        window.render_frame(cx);
+        window.click("star-project", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/zayokami/VICE")
+    );
 }
 
 #[gpui_kit::test]
@@ -869,6 +942,49 @@ fn checksum_report_loads_a_manifest_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn selecting_a_ytd_opens_its_texture_dictionary(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/textures.ytd"),
+        crate::ytd::tests::sample_ytd(false),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/textures.ytd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("ytd-section").is_some());
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_ytd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("ytd-view").is_some());
+    assert!(view.debug_bounds("ytd-count").is_some());
+    cx.read(|cx| {
+        let surface = shell.read(cx).ytd.as_ref().expect("the dictionary view");
+        let dictionary = surface.dictionary.as_ref().expect("the parsed dictionary");
+        assert_eq!(dictionary.textures.len(), 1);
+        assert_eq!(dictionary.textures[0].name, "wall");
+        assert_eq!(surface.selected, Some(0));
+        assert!(surface.image.is_some());
+        assert!(surface.error.is_none());
+    });
+
+    view.update(|window, cx| window.click("ytd-close", cx));
+    assert!(cx.read(|cx| shell.read(cx).ytd.is_none()));
+}
+
+#[gpui_kit::test]
 fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 2);
@@ -1258,28 +1374,82 @@ fn opening_a_deleted_asset_offers_refresh_and_drops_the_stale_row(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn failed_creation_reopens_the_location_picker_without_changing_existing_files(
-    cx: &mut TestAppContext,
-) {
+fn creating_a_game_project_warns_when_the_game_is_missing(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let game_dir = temp.path().join("game");
+    fs::create_dir(&game_dir).unwrap();
+    let project_dir = game_dir.join("VICE Project");
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.selected_game = Some(Game::GtaVLegacy);
+            shell.pick(true, window, cx);
+        });
+    })
+    .unwrap();
+    navigate_new_project(cx, handle, &shell, &game_dir);
+    assert!(cx.read(|cx| {
+        shell
+            .read(cx)
+            .new_project
+            .as_ref()
+            .is_some_and(|dialog| dialog.missing_game)
+    }));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-project-create", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(project_dir.join(MANIFEST).exists());
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.project.as_ref().unwrap().root, project_dir);
+        assert_eq!(shell.selected_game, Some(Game::GtaVLegacy));
+    });
+}
+
+#[gpui_kit::test]
+fn failed_creation_keeps_the_dialog_and_preserves_existing_files(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let existing = temp.path().join("existing");
     fs::create_dir(&existing).unwrap();
     fs::write(existing.join("keep.txt"), "original").unwrap();
     let (handle, shell) = open_shell(cx, temp.path());
     cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         window.click("game-generic", cx);
         window.click("new", cx);
     })
     .unwrap();
-    cx.simulate_new_path_selection(|_| Some(existing.clone()));
-    cx.run_until_parked();
+    navigate_new_project(cx, handle, &shell, temp.path());
+    set_new_project_name(cx, handle, &shell, "existing");
     cx.update_window(handle, |_, window, cx| {
-        assert!(error_message(shell.read(cx)).contains("already exists"));
-        window.click("choose-project-location", cx);
+        window.render_frame(cx);
+        window.click("new-project-create", cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        let dialog = shell.new_project.as_ref().expect("the dialog stays open");
+        assert!(
+            dialog
+                .name_error
+                .as_deref()
+                .is_some_and(|error| error.contains("already exists"))
+        );
+    });
+    assert!(!existing.join(MANIFEST).exists());
+
     let fresh = temp.path().join("fresh");
-    cx.simulate_new_path_selection(|_| Some(fresh.clone()));
+    set_new_project_name(cx, handle, &shell, "fresh");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-project-create", cx);
+    })
+    .unwrap();
     cx.run_until_parked();
     assert_eq!(
         shell.read_with(cx, |shell, _| shell.project.as_ref().unwrap().root.clone()),

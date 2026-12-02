@@ -10,6 +10,7 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
+        input::Input,
         menu::{DropdownMenu as _, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
@@ -430,8 +431,8 @@ impl Shell {
                 .opacity(0.75)
                 .child(keys)
         };
-        let open = action("open", t("project.open"), cx, |shell, _, cx| {
-            shell.pick(false, cx)
+        let open = action("open", t("project.open"), cx, |shell, window, cx| {
+            shell.pick(false, window, cx)
         })
         .icon(icon(OPEN, size::ICON))
         .h(px(32.))
@@ -440,8 +441,8 @@ impl Shell {
         .child(shortcut("Ctrl+O"))
         // Opening is the first step on Home until a project is active.
         .when(home && self.project.is_none(), |b| b.primary());
-        let new = action("new", t("project.new"), cx, |shell, _, cx| {
-            shell.pick(true, cx)
+        let new = action("new", t("project.new"), cx, |shell, window, cx| {
+            shell.pick(true, window, cx)
         })
         .icon(icon("icons/plus.svg", size::ICON))
         .h(px(32.))
@@ -1053,6 +1054,66 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
+                                .child(t("settings.star"))
+                                .child(
+                                    div()
+                                        .text_size(px(size::META))
+                                        .text_color(ink.quiet)
+                                        .child(t("settings.star_note")),
+                                ),
+                        )
+                        .child({
+                            let gold = crate::style::star_gold(self.prefs.dark);
+                            div()
+                                .flex_none()
+                                .rounded(px(4.))
+                                .with_animation(
+                                    "star-glow",
+                                    Animation::new(std::time::Duration::from_millis(1800))
+                                        .repeat()
+                                        .with_easing(|time| {
+                                            (time * std::f32::consts::PI).sin().max(0.0)
+                                        })
+                                        .with_max_fps(30.),
+                                    move |container, pulse| {
+                                        container.shadow(vec![gpui_kit::base::box_shadow(
+                                            0.,
+                                            0.,
+                                            4. + 8. * pulse,
+                                            1. + 2. * pulse,
+                                            gold.opacity(0.2 + 0.55 * pulse),
+                                        )])
+                                    },
+                                )
+                                .child(
+                                    action(
+                                        "star-project",
+                                        t("settings.star_action"),
+                                        cx,
+                                        |_, _, cx| cx.open_url("https://github.com/zayokami/VICE"),
+                                    )
+                                    .icon(Icon::new(IconName::Star).with_size(px(size::ICON_SMALL)))
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .px(px(8.)),
+                                )
+                        }),
+                )
+                .child(
+                    div()
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(ink.line)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
                                 .child(t("settings.about"))
                                 .child(
                                     div()
@@ -1090,7 +1151,7 @@ impl Shell {
                         "choose-project-file",
                         t("error.choose_project_file"),
                         cx,
-                        |shell, _, cx| shell.pick(false, cx),
+                        |shell, window, cx| shell.pick(false, window, cx),
                     )
                     .small(),
                 );
@@ -1121,7 +1182,7 @@ impl Shell {
                         "choose-project-location",
                         t("error.choose_location"),
                         cx,
-                        |shell, _, cx| shell.pick(true, cx),
+                        |shell, window, cx| shell.pick(true, window, cx),
                     )
                     .small(),
                 )
@@ -1325,6 +1386,322 @@ impl Shell {
 }
 
 impl Shell {
+    /// The in-app New Project picker: a folder browser and a project name.
+    fn new_project_window(&self, ink: Ink, cx: &Context<Self>) -> Option<AnyElement> {
+        let dialog = self.new_project.as_ref()?;
+        let can_create = dialog.folder.is_some() && !dialog.loading && dialog.error.is_none();
+        let mut body = div().flex().flex_col().gap(px(10.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    action(
+                        "new-project-up",
+                        t("newproject.up"),
+                        cx,
+                        |shell, window, cx| shell.new_project_up(window, cx),
+                    )
+                    .icon(Icon::new(IconName::ArrowUp).with_size(px(size::ICON_SMALL)))
+                    .small()
+                    .h(px(size::BUTTON))
+                    .px(px(8.)),
+                )
+                .child(
+                    action(
+                        "new-project-drives",
+                        t("newproject.drives"),
+                        cx,
+                        |shell, window, cx| shell.new_project_drives(window, cx),
+                    )
+                    .icon(Icon::new(IconName::HardDrive).with_size(px(size::ICON_SMALL)))
+                    .small()
+                    .h(px(size::BUTTON))
+                    .px(px(8.)),
+                )
+                .child(
+                    Input::new(&dialog.path_input)
+                        .id("new-project-path")
+                        .small()
+                        .flex_1()
+                        .min_w_0(),
+                ),
+        );
+        if dialog.missing_game {
+            body = body.child(
+                div()
+                    .id("new-project-warning")
+                    .debug_selector(|| "new-project-warning".into())
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .text_color(ink.warning)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(px(size::ICON_SMALL))
+                            .text_color(ink.warning)
+                            .mt(px(3.)),
+                    )
+                    .child(div().min_w_0().whitespace_normal().child(tf(
+                        "newproject.missing_game",
+                        &[("game", dialog.game.label())],
+                    ))),
+            );
+        }
+        let list = if dialog.loading {
+            div()
+                .h(px(240.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(ink.quiet)
+                .child(t("newproject.reading"))
+                .into_any_element()
+        } else if let Some(error) = &dialog.error {
+            div()
+                .id("new-project-error")
+                .role(Role::Alert)
+                .h(px(240.))
+                .p(px(size::PANE_X))
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .text_color(ink.error)
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .with_size(px(size::ICON_SMALL))
+                        .text_color(ink.error)
+                        .mt(px(3.)),
+                )
+                .child(div().min_w_0().child(error.clone()))
+                .into_any_element()
+        } else if dialog.rows.is_empty() {
+            div()
+                .h(px(240.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(ink.quiet)
+                .child(t("newproject.empty"))
+                .into_any_element()
+        } else {
+            uniform_list(
+                "new-project-rows",
+                dialog.rows.len(),
+                cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|index| shell.new_project_row(index, ink, cx))
+                        .collect()
+                }),
+            )
+            .track_scroll(&dialog.scroll)
+            .h(px(240.))
+            .w_full()
+            .into_any_element()
+        };
+        body = body
+            .child(
+                div()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(ink.line)
+                    .overflow_hidden()
+                    .child(list),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(size::META))
+                            .text_color(ink.quiet)
+                            .child(t("newproject.name")),
+                    )
+                    .child(
+                        Input::new(&dialog.name_input)
+                            .id("new-project-name")
+                            .small()
+                            .w_full(),
+                    )
+                    .when_some(
+                        dialog
+                            .folder
+                            .as_ref()
+                            .map(|folder| folder.join(dialog.name_input.read(cx).value().as_ref())),
+                        |column, path| {
+                            column.child(
+                                div()
+                                    .font(meta_font())
+                                    .text_size(px(size::META))
+                                    .line_height(px(size::META_LINE))
+                                    .text_color(ink.quiet)
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(path.display().to_string()),
+                            )
+                        },
+                    ),
+            );
+        if let Some(error) = &dialog.name_error {
+            body = body.child(
+                div()
+                    .id("new-project-name-error")
+                    .role(Role::Alert)
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .text_color(ink.error)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(px(size::ICON_SMALL))
+                            .text_color(ink.error)
+                            .mt(px(3.)),
+                    )
+                    .child(div().min_w_0().child(error.clone())),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .child(action(
+                    "new-project-cancel",
+                    t("newproject.cancel"),
+                    cx,
+                    |shell, window, cx| shell.close_new_project(window, cx),
+                ))
+                .child(
+                    action(
+                        "new-project-create",
+                        t("newproject.create"),
+                        cx,
+                        |shell, window, cx| shell.create_new_project(window, cx),
+                    )
+                    .primary()
+                    .disabled(!can_create),
+                ),
+        );
+        Some(
+            div()
+                .id("new-project-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.close_new_project(window, cx)),
+                )
+                .child(
+                    div()
+                        .id("new-project")
+                        .debug_selector(|| "new-project".into())
+                        .role(Role::Alert)
+                        .track_focus(&dialog.focus)
+                        .w(px(640.))
+                        .max_h(px(600.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.close_new_project(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(size::TITLE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(tf(
+                                            "newproject.title",
+                                            &[("game", dialog.game.label())],
+                                        )),
+                                )
+                                .child(
+                                    Button::new("new-project-close")
+                                        .icon(Icon::new(IconName::Close).with_size(px(size::ICON)))
+                                        .accessibility_label(t("newproject.cancel"))
+                                        .tooltip(t("newproject.cancel"))
+                                        .tab_stop(true)
+                                        .ghost()
+                                        .size(px(size::ICON_BUTTON))
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.close_new_project(window, cx)
+                                        })),
+                                ),
+                        )
+                        .child(body),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn new_project_row(&self, index: usize, ink: Ink, cx: &Context<Self>) -> AnyElement {
+        let Some(dialog) = &self.new_project else {
+            return div().into_any_element();
+        };
+        let Some(row) = dialog.rows.get(index) else {
+            return div().into_any_element();
+        };
+        let glyph = match row {
+            crate::new_project::NewProjectRow::Up => IconName::ArrowUp,
+            crate::new_project::NewProjectRow::Folder(_) => IconName::Folder,
+            crate::new_project::NewProjectRow::Drive(_) => IconName::HardDrive,
+        };
+        div()
+            .id(("new-project-row", index))
+            .test_support()
+            .w_full()
+            .h(px(size::ROW))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(size::PANE_X))
+            .cursor_pointer()
+            .hover(move |row| row.bg(ink.hover))
+            .child(
+                Icon::new(glyph)
+                    .with_size(px(size::ICON))
+                    .text_color(ink.quiet),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(ink.text)
+                    .child(row.label()),
+            )
+            .on_click(cx.listener(move |shell, _, window, cx| {
+                shell.new_project_select_row(index, window, cx);
+            }))
+            .into_any_element()
+    }
+
     fn about_window(
         &self,
         ink: Ink,
@@ -1338,7 +1715,7 @@ impl Shell {
         let groups: [(&'static str, usize); 4] = [
             ("about.group.ui", 2),
             ("about.group.icons", 1),
-            ("about.group.crates", 12),
+            ("about.group.crates", 13),
             ("about.group.grammars", 1),
         ];
         let dependencies: [&[(&str, &str)]; 4] = [
@@ -1353,6 +1730,7 @@ impl Shell {
             &[
                 ("anyhow", "MIT OR Apache-2.0"),
                 ("chrono", "MIT OR Apache-2.0"),
+                ("flate2", "MIT OR Apache-2.0"),
                 ("image_dds", "MIT"),
                 ("lsp-types", "MIT"),
                 ("unicode-ident", "(MIT OR Apache-2.0) AND Unicode-3.0"),
@@ -1933,8 +2311,12 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|shell, _: &SearchProject, window, cx| shell.open_search(window, cx)),
             )
-            .on_action(cx.listener(|shell, _: &NewProject, _, cx| shell.pick(true, cx)))
-            .on_action(cx.listener(|shell, _: &OpenProject, _, cx| shell.pick(false, cx)))
+            .on_action(
+                cx.listener(|shell, _: &NewProject, window, cx| shell.pick(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|shell, _: &OpenProject, window, cx| shell.pick(false, window, cx)),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -1959,5 +2341,6 @@ impl Render for Shell {
             .children(self.game_block_window(ink, window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
+            .children(self.new_project_window(ink, cx))
     }
 }

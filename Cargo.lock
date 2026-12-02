@@ -7679,6 +7679,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "flate2",
  "gpui-kit",
  "image_dds",
  "lsp-types",

@@ -554,6 +554,7 @@ fn preferences_and_history_survive_a_fresh_session() {
         explorer_width: 310.,
         inspector_width: 350.,
         default_directory: Some(home.path().join("projects")),
+        last_game_directory: Some(home.path().join("games")),
         collapsed_sections: vec!["Red Dead Redemption".into()],
         language: Some("ru".into()),
         edit_locked: false,

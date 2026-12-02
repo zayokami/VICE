@@ -23,7 +23,7 @@ The game you pick is saved in the project manifest. For now every game gets the 
 - **Browse.** A three-pane workspace: folder tree, file list, and Properties. Sort by name, type, size, or modified time, and filter the current folder by filename.
 - **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand, hash a whole folder and its subfolders into a copyable report, and compare that report with a published checksum manifest.
 - **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Saving never overwrites a file that changed on disk.
-- **Preview textures.** Select a DDS file to see its dimensions, format, mip count, depth, layers, and cubemap flag, then open it in an explicit preview surface.
+- **Preview textures.** Select a DDS file to see its dimensions, format, mip count, depth, layers, and cubemap flag, then open it in an explicit preview surface. GTA V Legacy texture dictionaries (`.ytd`) open as a browsable list with a preview of each texture.
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
 - **Multilingual.** The interface comes in English, Simplified Chinese, Traditional Chinese, and Russian.
 
@@ -36,7 +36,7 @@ cargo run --locked -p vice-app
 ```
 
 1. **Pick a game.** On Home, choose a game, or **Other Game** for any other folder. Click a series title to collapse or expand it; VICE remembers which series you collapsed. On wide windows, recent projects sit to the right of the game list.
-2. **Create a project.** Press **Ctrl+Shift+N**, choose a parent folder, and enter a new folder name. VICE creates the folder and a binary `project.VICEPF` manifest that records the project ID, name, and game.
+2. **Create a project.** Press **Ctrl+Shift+N** to open the in-app project picker. Browse or type the game's installation folder, then name a new project folder inside it. VICE creates that folder and a binary `project.VICEPF` manifest that records the project ID, name, and game. If the chosen folder does not contain the game's executable, VICE warns but lets you continue. For **Other Game**, choose a parent folder for the new project instead. The picker stays inside VICE; no File Explorer window opens.
 3. **Add files.** Copy your mod files in with File Explorer, then click **Refresh** in VICE.
 4. **Reopen later.** Pick the project under **Recent Projects** on Home, or press **Ctrl+O** and choose its `.VICEPF` file. VICE restores the game recorded in the file.
 
@@ -68,7 +68,8 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Selecting a DDS file adds a **Texture** section to Properties with its dimensions, format, mip count, and, when present, depth, array layers, and cubemap flag.
 - **Preview Texture** opens the base mip in an explicit centre surface. The image fits the pane without being enlarged past its native size; cubemap faces and array layers are stacked vertically. **Esc** or **Close** returns to the list.
 - BC1–BC7 and the uncompressed formats `image_dds` supports are decoded. A texture that cannot be decoded shows the reason and offers **Retry**. Files larger than 128 MiB are not previewed.
-- Standalone `.dds` files are supported. Textures packed inside `.ytd` or other RSC7 resources are not decoded yet.
+- Standalone `.dds` files are supported. Textures packed inside other RSC7 resources are not decoded yet.
+- Selecting a GTA V Legacy `.ytd` adds a **Texture dictionary** section; **Open Texture Dictionary** lists every texture with its dimensions and format and previews the selected one. Use **Up**/**Down** or click a row; **Esc** or **Close** returns to the list. Only RSC7 version 13 (GTA V Legacy) is supported; RSC8 and other versions show a note. Dictionaries over 256 MiB, or with more than 512 MiB of decompressed data, are refused.
 
 ### Inspect bytes
 
@@ -98,7 +99,7 @@ VICE starts with **Edit Mode off**: the text editor is read-only and the lock ic
 
 ### Settings
 
-Open Settings with the gear in the title bar to choose the interface language, Dark or Light, Standard or Compact row spacing, and the default location for new projects. Changes apply immediately and are remembered.
+Open Settings with the gear in the title bar to choose the interface language, Dark or Light, Standard or Compact row spacing, and the default location for Other Game projects. Changes apply immediately and are remembered. The same page links to the sponsor window, opens the GitHub repository so you can star the project, and opens About.
 
 On first launch VICE follows the Windows display language: Simplified Chinese, Traditional Chinese (Taiwan, Hong Kong, and Macau), Russian, or English for anything else. File and folder names always keep their original language, and game titles stay as published. Use **Close Project** in the title bar to close the current project.
 

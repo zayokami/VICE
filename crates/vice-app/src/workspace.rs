@@ -1719,6 +1719,329 @@ impl Shell {
             .into_any_element()
     }
 
+    fn ytd_texture_row(&self, index: usize, ink: Ink, cx: &Context<Self>) -> AnyElement {
+        let Some(surface) = &self.ytd else {
+            return div().into_any_element();
+        };
+        let Some(dictionary) = surface.dictionary.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(texture) = dictionary.textures.get(index) else {
+            return div().into_any_element();
+        };
+        let selected = surface.selected == Some(index);
+        let name = if texture.name.is_empty() {
+            t("ytd.unnamed")
+        } else {
+            texture.name.clone()
+        };
+        let details = format!(
+            "{} × {} · {}",
+            texture.width,
+            texture.height,
+            texture.format.name()
+        );
+        div()
+            .id(("ytd-texture", index))
+            .test_support()
+            .w_full()
+            .h(px(row_height(self.prefs.compact) + 18.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .px(px(size::PANE_X))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(ink.selected))
+            .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
+            .child(div().min_w_0().truncate().text_color(ink.text).child(name))
+            .child(
+                div()
+                    .text_size(px(size::META))
+                    .line_height(px(size::META_LINE))
+                    .text_color(ink.quiet)
+                    .truncate()
+                    .child(details),
+            )
+            .on_click(cx.listener(move |shell, _, window, cx| {
+                shell.select_ytd_texture(index, cx);
+                if let Some(surface) = &shell.ytd {
+                    window.focus(&surface.focus, cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn ytd_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(surface) = &self.ytd else {
+            return div();
+        };
+        let dictionary = surface.dictionary.as_ref();
+        let count = dictionary
+            .map(|dictionary| dictionary.textures.len())
+            .unwrap_or(0);
+        let summary = dictionary.map(|_| {
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .min_h(px(28.))
+                .px(px(size::PANE_X))
+                .border_b_1()
+                .border_color(ink.line)
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(
+                    div()
+                        .id("ytd-count")
+                        .debug_selector(|| "ytd-count".into())
+                        .child(tf(
+                            if count == 1 {
+                                "ytd.count_one"
+                            } else {
+                                "ytd.count_many"
+                            },
+                            &[("count", &count.to_string())],
+                        )),
+                )
+        });
+        let body = if let Some(dictionary) = dictionary {
+            if dictionary.textures.is_empty() {
+                notice(ink)
+                    .text_color(ink.quiet)
+                    .child(t("ytd.empty"))
+                    .into_any_element()
+            } else {
+                let selected = surface
+                    .selected
+                    .and_then(|index| dictionary.textures.get(index));
+                let (max_width, max_height) = selected
+                    .map(|texture| (texture.width.max(1) as f32, texture.height.max(1) as f32))
+                    .unwrap_or((1., 1.));
+                let details = selected.map(|texture| {
+                    let name = if texture.name.is_empty() {
+                        t("ytd.unnamed")
+                    } else {
+                        texture.name.clone()
+                    };
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .px(px(size::PANE_X))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(ink.line)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink.text)
+                                .child(name),
+                        )
+                        .child(
+                            meta(tf(
+                                if texture.levels == 1 {
+                                    "texture.summary_one"
+                                } else {
+                                    "texture.summary_many"
+                                },
+                                &[
+                                    ("width", &texture.width.to_string()),
+                                    ("height", &texture.height.to_string()),
+                                    ("format", &texture.format.name()),
+                                    ("count", &texture.levels.to_string()),
+                                ],
+                            ))
+                            .text_color(ink.quiet)
+                            .truncate(),
+                        )
+                });
+                let preview = if let Some(image) = &surface.image {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(16.))
+                        .child(
+                            img(image.clone())
+                                .object_fit(ObjectFit::Contain)
+                                .w_full()
+                                .h_full()
+                                .max_w(px(max_width))
+                                .max_h(px(max_height)),
+                        )
+                        .into_any_element()
+                } else if let Some(error) = &surface.image_error {
+                    notice(ink)
+                        .child(
+                            div()
+                                .id("ytd-decode-error")
+                                .role(Role::Alert)
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .text_color(ink.error)
+                                .child(
+                                    icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)),
+                                )
+                                .child(div().min_w_0().child(error.clone())),
+                        )
+                        .child(command(
+                            "ytd-decode-retry",
+                            IconName::RefreshCw,
+                            t("assets.retry"),
+                            cx,
+                            |shell, _, cx| shell.retry_ytd_texture(cx),
+                        ))
+                        .into_any_element()
+                } else {
+                    notice(ink)
+                        .text_color(ink.quiet)
+                        .child(t("texture.reading"))
+                        .into_any_element()
+                };
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w(px(260.))
+                            .flex_none()
+                            .border_r_1()
+                            .border_color(ink.line)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                uniform_list(
+                                    "ytd-textures",
+                                    dictionary.textures.len(),
+                                    cx.processor(
+                                        move |shell, range: std::ops::Range<usize>, _, cx| {
+                                            range
+                                                .map(|index| shell.ytd_texture_row(index, ink, cx))
+                                                .collect()
+                                        },
+                                    ),
+                                )
+                                .track_scroll(&surface.list_scroll)
+                                .w_full()
+                                .flex_1()
+                                .min_h_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .children(details)
+                            .child(preview),
+                    )
+                    .into_any_element()
+            }
+        } else if let Some(error) = &surface.error {
+            notice(ink)
+                .child(
+                    div()
+                        .id("ytd-error")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_color(ink.error)
+                        .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                        .child(div().min_w_0().child(error.clone())),
+                )
+                .child(command(
+                    "ytd-retry",
+                    IconName::RefreshCw,
+                    t("assets.retry"),
+                    cx,
+                    |shell, window, cx| shell.retry_ytd(window, cx),
+                ))
+                .into_any_element()
+        } else {
+            notice(ink)
+                .text_color(ink.quiet)
+                .child(t("ytd.reading"))
+                .into_any_element()
+        };
+        panel(ink)
+            .bg(ink.canvas)
+            .debug_selector(|| "ytd-view".into())
+            .child(
+                bar(ink)
+                    .on_action(
+                        cx.listener(|shell, _: &Escape, window, cx| shell.close_ytd(window, cx)),
+                    )
+                    .child(icon(IconName::Images, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(t("ytd.title")),
+                    )
+                    .child(
+                        meta(relative_path(&surface.path))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(utility(
+                        "ytd-close",
+                        IconName::Close,
+                        t("ytd.close"),
+                        cx,
+                        |shell, window, cx| shell.close_ytd(window, cx),
+                    )),
+            )
+            .children(summary)
+            .child(
+                div()
+                    .id("ytd-focus")
+                    .test_support()
+                    .role(Role::ListBox)
+                    .aria_label(t("ytd.title"))
+                    .track_focus(&surface.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "up" | "down" => {
+                                if let Some(index) =
+                                    shell.step_ytd(event.keystroke.key == "down", cx)
+                                    && let Some(surface) = &shell.ytd
+                                {
+                                    surface
+                                        .list_scroll
+                                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                                }
+                            }
+                            "escape" => shell.close_ytd(window, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(body),
+            )
+    }
+
     fn texture_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let Some(view) = &self.texture_preview else {
             return div();
@@ -2416,6 +2739,65 @@ impl Shell {
         )
     }
 
+    /// The selected GTA V `.ytd` can open as a texture dictionary.
+    fn ytd_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
+        let state = self.headers.as_ref()?;
+        if !state
+            .path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ytd"))
+        {
+            return None;
+        }
+        let result = state.result.as_ref()?;
+        let body = match result {
+            Ok(headers) => match &headers.resource {
+                Some(ResourceHeader::Rsc7(info)) if info.version == crate::ytd::YTD_VERSION => {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(size::META))
+                                .text_color(ink.quiet)
+                                .whitespace_normal()
+                                .child(t("props.ytd_hint")),
+                        )
+                        .child(command(
+                            "open-ytd",
+                            IconName::Images,
+                            t("props.ytd_open"),
+                            cx,
+                            |shell, window, cx| shell.open_ytd(window, cx),
+                        ))
+                        .into_any_element()
+                }
+                Some(ResourceHeader::Rsc7(info)) => div()
+                    .text_color(ink.warning)
+                    .whitespace_normal()
+                    .child(tf(
+                        "ytd.unsupported_version",
+                        &[("version", &info.version.to_string())],
+                    ))
+                    .into_any_element(),
+                Some(ResourceHeader::Rsc8 { .. }) => div()
+                    .text_color(ink.warning)
+                    .whitespace_normal()
+                    .child(t("ytd.rsc8"))
+                    .into_any_element(),
+                _ => return None,
+            },
+            Err(_) => return None,
+        };
+        Some(
+            section(ink)
+                .debug_selector(|| "ytd-section".into())
+                .child(section_label(t("props.ytd"), ink))
+                .child(body),
+        )
+    }
+
     /// The selected file's DDS texture header, when it has one.
     fn texture_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
         let state = self.headers.as_ref()?;
@@ -2872,6 +3254,7 @@ impl Shell {
                                         )
                                 })),
                         )
+                        .children(self.ytd_section(ink, cx))
                         .children(self.resource_section(ink))
                         .children(self.texture_section(ink, cx))
                         .when(file, |body| {
@@ -3065,6 +3448,7 @@ impl Shell {
             (Some(editor), true) if editor.read(cx).has_tabs() => {
                 ("centre-editor", editor.clone().into_any_element())
             }
+            _ if self.ytd.is_some() => ("centre-ytd", self.ytd_view(ink, cx).into_any_element()),
             _ if self.texture_preview.is_some() => (
                 "centre-texture",
                 self.texture_view(ink, cx).into_any_element(),
