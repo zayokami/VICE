@@ -6,6 +6,7 @@ use crate::{
     search::SearchIndex,
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, row_height, size, ui_font},
+    texture::DdsHeader,
     views::{action, game_label},
 };
 use chrono::{DateTime, Local};
@@ -1717,6 +1718,143 @@ impl Shell {
             .into_any_element()
     }
 
+    fn texture_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(view) = &self.texture_preview else {
+            return div();
+        };
+        let info = &view.info;
+        let summary = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(28.))
+            .px(px(size::PANE_X))
+            .border_b_1()
+            .border_color(ink.line)
+            .text_size(px(size::META))
+            .text_color(ink.quiet)
+            .child(div().id("texture-summary").role(Role::Status).child(tf(
+                if info.mipmaps == 1 {
+                    "texture.summary_one"
+                } else {
+                    "texture.summary_many"
+                },
+                &[
+                    ("width", &info.width.to_string()),
+                    ("height", &info.height.to_string()),
+                    ("format", &info.format),
+                    ("count", &info.mipmaps.to_string()),
+                ],
+            )))
+            .when(info.cubemap, |row| row.child(t("texture.cubemap")))
+            .when(info.array_layers > 1, |row| {
+                row.child(tf(
+                    "texture.layers",
+                    &[("count", &info.array_layers.to_string())],
+                ))
+            });
+        let body = if let Some(image) = &view.image {
+            div()
+                .id("texture-image")
+                .flex_1()
+                .min_h_0()
+                .p(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(image.clone())
+                        .object_fit(ObjectFit::Contain)
+                        .w_full()
+                        .h_full()
+                        .max_w(px(info.width.max(1) as f32))
+                        .max_h(px(info.height.max(1) as f32)),
+                )
+                .into_any_element()
+        } else if let Some(error) = &view.error {
+            notice(ink)
+                .child(
+                    div()
+                        .id("texture-error")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_color(ink.error)
+                        .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                        .child(div().min_w_0().child(error.clone())),
+                )
+                .child(command(
+                    "texture-retry",
+                    IconName::RefreshCw,
+                    t("assets.retry"),
+                    cx,
+                    |shell, window, cx| shell.retry_texture(window, cx),
+                ))
+                .into_any_element()
+        } else {
+            notice(ink)
+                .text_color(ink.quiet)
+                .child(t("texture.reading"))
+                .into_any_element()
+        };
+        panel(ink)
+            .bg(ink.canvas)
+            .debug_selector(|| "texture-view".into())
+            .child(
+                bar(ink)
+                    .on_action(cx.listener(|shell, _: &Escape, window, cx| {
+                        shell.close_texture_preview(window, cx)
+                    }))
+                    .child(icon(IconName::Image, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(t("texture.title")),
+                    )
+                    .child(
+                        meta(relative_path(&view.path))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(utility(
+                        "texture-close",
+                        IconName::Close,
+                        t("texture.close"),
+                        cx,
+                        |shell, window, cx| shell.close_texture_preview(window, cx),
+                    )),
+            )
+            .child(summary)
+            .child(
+                div()
+                    .id("texture-focus")
+                    .test_support()
+                    .role(Role::Image)
+                    .aria_label(t("texture.title"))
+                    .track_focus(&view.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            shell.close_texture_preview(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(body),
+            )
+    }
+
     fn report_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let Some(report) = &self.report else {
             return div();
@@ -1906,8 +2044,12 @@ impl Shell {
     /// The selected file's RAGE resource header, when it has one. The section
     /// stays out of the way for ordinary files.
     fn resource_section(&self, ink: Ink) -> Option<Div> {
-        let state = self.resource.as_ref()?;
-        let info = state.info.as_ref()?;
+        let state = self.headers.as_ref()?;
+        let result = state.result.as_ref()?;
+        let dds_name = state
+            .path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dds"));
         let field = |id: &'static str, label: String, value: String| {
             div()
                 .w_full()
@@ -1932,77 +2074,80 @@ impl Shell {
                         .text_right(),
                 )
         };
-        let body = match info {
-            Ok(ResourceHeader::Rsc7(info)) => div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(field(
-                    "resource-format",
-                    t("props.resource_format"),
-                    "RSC7".into(),
-                ))
-                .child(field(
-                    "resource-version",
-                    t("props.resource_version"),
-                    format!("{} (0x{:X})", info.version, info.version),
-                ))
-                .child(field(
-                    "resource-system",
-                    t("props.resource_system"),
-                    size_with_bytes(Some(info.system_size)),
-                ))
-                .child(field(
-                    "resource-graphics",
-                    t("props.resource_graphics"),
-                    size_with_bytes(Some(info.graphics_size)),
-                ))
-                .child(field(
-                    "resource-total",
-                    t("props.resource_total"),
-                    size_with_bytes(Some(info.system_size + info.graphics_size)),
-                ))
-                .child(field(
-                    "resource-stored",
-                    t("props.resource_stored"),
-                    size_with_bytes(Some(info.body_size)),
-                ))
-                .child(field(
-                    "resource-flags",
-                    t("props.resource_flags"),
-                    format!(
-                        "0x{:08X} · 0x{:08X}",
-                        info.system_flags, info.graphics_flags
-                    ),
-                ))
-                .into_any_element(),
-            Ok(ResourceHeader::Rsc8 { version }) => div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(field(
-                    "resource-format",
-                    t("props.resource_format"),
-                    "RSC8 (Gen9)".into(),
-                ))
-                .child(field(
-                    "resource-version",
-                    t("props.resource_version"),
-                    format!("{} (0x{:X})", version, version),
-                ))
-                .child(
-                    div()
-                        .text_size(px(size::META))
-                        .text_color(ink.quiet)
-                        .whitespace_normal()
-                        .child(t("props.resource_rsc8")),
-                )
-                .into_any_element(),
-            Ok(ResourceHeader::IncompleteRsc7) => div()
-                .text_color(ink.warning)
-                .whitespace_normal()
-                .child(t("props.resource_incomplete"))
-                .into_any_element(),
+        let body = match result {
+            Ok(headers) => match headers.resource.as_ref()? {
+                ResourceHeader::Rsc7(info) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field(
+                        "resource-format",
+                        t("props.resource_format"),
+                        "RSC7".into(),
+                    ))
+                    .child(field(
+                        "resource-version",
+                        t("props.resource_version"),
+                        format!("{} (0x{:X})", info.version, info.version),
+                    ))
+                    .child(field(
+                        "resource-system",
+                        t("props.resource_system"),
+                        size_with_bytes(Some(info.system_size)),
+                    ))
+                    .child(field(
+                        "resource-graphics",
+                        t("props.resource_graphics"),
+                        size_with_bytes(Some(info.graphics_size)),
+                    ))
+                    .child(field(
+                        "resource-total",
+                        t("props.resource_total"),
+                        size_with_bytes(Some(info.system_size + info.graphics_size)),
+                    ))
+                    .child(field(
+                        "resource-stored",
+                        t("props.resource_stored"),
+                        size_with_bytes(Some(info.body_size)),
+                    ))
+                    .child(field(
+                        "resource-flags",
+                        t("props.resource_flags"),
+                        format!(
+                            "0x{:08X} · 0x{:08X}",
+                            info.system_flags, info.graphics_flags
+                        ),
+                    ))
+                    .into_any_element(),
+                ResourceHeader::Rsc8 { version } => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field(
+                        "resource-format",
+                        t("props.resource_format"),
+                        "RSC8 (Gen9)".into(),
+                    ))
+                    .child(field(
+                        "resource-version",
+                        t("props.resource_version"),
+                        format!("{} (0x{:X})", version, version),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(size::META))
+                            .text_color(ink.quiet)
+                            .whitespace_normal()
+                            .child(t("props.resource_rsc8")),
+                    )
+                    .into_any_element(),
+                ResourceHeader::IncompleteRsc7 => div()
+                    .text_color(ink.warning)
+                    .whitespace_normal()
+                    .child(t("props.resource_incomplete"))
+                    .into_any_element(),
+            },
+            Err(_) if dds_name => return None,
             Err(reason) => div()
                 .flex()
                 .items_start()
@@ -2019,6 +2164,119 @@ impl Shell {
             section(ink)
                 .debug_selector(|| "resource-section".into())
                 .child(section_label(t("props.resource"), ink))
+                .child(body),
+        )
+    }
+
+    /// The selected file's DDS texture header, when it has one.
+    fn texture_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
+        let state = self.headers.as_ref()?;
+        let result = state.result.as_ref()?;
+        let dds_name = state
+            .path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dds"));
+        let field = |id: &'static str, label: String, value: String| {
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(size::META))
+                        .line_height(px(size::META_LINE))
+                        .text_color(ink.quiet)
+                        .child(label),
+                )
+                .child(
+                    meta(value.clone())
+                        .id(id)
+                        .aria_label(value)
+                        .test_support()
+                        .min_w_0()
+                        .text_right(),
+                )
+        };
+        let body = match result {
+            Ok(headers) => match headers.dds.as_ref()? {
+                DdsHeader::Info(info) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field(
+                        "texture-dimensions",
+                        t("props.texture_dimensions"),
+                        format!("{} × {}", info.width, info.height),
+                    ))
+                    .child(field(
+                        "texture-format",
+                        t("props.texture_format"),
+                        info.format.clone(),
+                    ))
+                    .child(field(
+                        "texture-mipmaps",
+                        t("props.texture_mipmaps"),
+                        info.mipmaps.to_string(),
+                    ))
+                    .when(info.depth > 1, |rows| {
+                        rows.child(field(
+                            "texture-depth",
+                            t("props.texture_depth"),
+                            info.depth.to_string(),
+                        ))
+                    })
+                    .when(info.array_layers > 1, |rows| {
+                        rows.child(field(
+                            "texture-layers",
+                            t("props.texture_layers"),
+                            info.array_layers.to_string(),
+                        ))
+                    })
+                    .when(info.cubemap, |rows| {
+                        rows.child(field(
+                            "texture-cubemap",
+                            t("props.texture_cubemap"),
+                            t("props.yes"),
+                        ))
+                    })
+                    .child(div().flex().mx(px(-6.)).child(command(
+                        "preview-texture",
+                        IconName::Image,
+                        t("props.texture_preview"),
+                        cx,
+                        |shell, window, cx| shell.open_texture_preview(window, cx),
+                    )))
+                    .into_any_element(),
+                DdsHeader::Incomplete => div()
+                    .text_color(ink.warning)
+                    .whitespace_normal()
+                    .child(t("props.texture_incomplete"))
+                    .into_any_element(),
+                DdsHeader::Invalid => div()
+                    .text_color(ink.warning)
+                    .whitespace_normal()
+                    .child(t("props.texture_invalid"))
+                    .into_any_element(),
+            },
+            Err(reason) if dds_name => div()
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .child(icon(IconName::CircleAlert, size::ICON_SMALL, ink.error).mt(px(3.)))
+                .child(div().min_w_0().child(tf(
+                    "props.texture_read_error",
+                    &[("reason", reason.as_str())],
+                )))
+                .into_any_element(),
+            Err(_) => return None,
+        };
+        Some(
+            section(ink)
+                .debug_selector(|| "texture-section".into())
+                .child(section_label(t("props.texture"), ink))
                 .child(body),
         )
     }
@@ -2367,6 +2625,7 @@ impl Shell {
                                 })),
                         )
                         .children(self.resource_section(ink))
+                        .children(self.texture_section(ink, cx))
                         .when(file, |body| {
                             body.child(self.checksum_field(ink, cx)).child(
                                 section(ink).child(
@@ -2558,6 +2817,10 @@ impl Shell {
             (Some(editor), true) if editor.read(cx).has_tabs() => {
                 ("centre-editor", editor.clone().into_any_element())
             }
+            _ if self.texture_preview.is_some() => (
+                "centre-texture",
+                self.texture_view(ink, cx).into_any_element(),
+            ),
             _ if self.hex.is_some() => ("centre-hex", self.hex_view(ink, cx).into_any_element()),
             _ if self.search.is_some() => (
                 "centre-search",

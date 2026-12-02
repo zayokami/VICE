@@ -23,6 +23,7 @@ The game you pick is saved in the project manifest. For now every game gets the 
 - **Browse.** A three-pane workspace: folder tree, file list, and Properties. Sort by name, type, size, or modified time, and filter the current folder by filename.
 - **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand, or hash a whole folder and its subfolders into a copyable report.
 - **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Saving never overwrites a file that changed on disk.
+- **Preview textures.** Select a DDS file to see its dimensions, format, mip count, depth, layers, and cubemap flag, then open it in an explicit preview surface.
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
 - **Multilingual.** The interface comes in English, Simplified Chinese, Traditional Chinese, and Russian.
 
@@ -60,6 +61,13 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Selecting a RAGE resource file (`RSC7`) adds a **Resource** section to Properties with the resource type version, the uncompressed system and graphics section sizes, the stored body size, and the page flags. Newer Gen9 files (`RSC8`) show their version; VICE does not interpret their size fields. Other files show no Resource section.
 - Click **Compare with Reference** and paste the checksum the mod author published. VICE shows whether the calculated SHA-256 matches. Case, spaces, dashes, and a `sha256:` prefix are ignored. The reference stays while you check other files; press **Esc** or the clear button to remove it.
 - Click the checksum-report button in the file-list toolbar, or right-click a folder and choose **Checksum report**, to hash every file in that folder and its subfolders. Rows show each file's path, size, and SHA-256 as hashing proceeds; **Copy report** copies standard `hash  path` lines for every successful file. Folders that cannot be read and files that cannot be hashed are counted without stopping the run. **Esc** or **Close** stops a pending run and returns to the list; **Retry** starts again after a folder read error.
+
+### Preview textures
+
+- Selecting a DDS file adds a **Texture** section to Properties with its dimensions, format, mip count, and, when present, depth, array layers, and cubemap flag.
+- **Preview Texture** opens the base mip in an explicit centre surface. The image fits the pane without being enlarged past its native size; cubemap faces and array layers are stacked vertically. **Esc** or **Close** returns to the list.
+- BC1–BC7 and the uncompressed formats `image_dds` supports are decoded. A texture that cannot be decoded shows the reason and offers **Retry**. Files larger than 128 MiB are not previewed.
+- Standalone `.dds` files are supported. Textures packed inside `.ytd` or other RSC7 resources are not decoded yet.
 
 ### Inspect bytes
 

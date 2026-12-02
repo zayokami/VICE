@@ -682,10 +682,13 @@ fn selecting_a_resource_shows_its_header_in_properties(cx: &mut TestAppContext) 
         view.update(|window, _| window.find("resource-version").label().map(str::to_owned));
     assert_eq!(version, Some("165 (0xA5)".into()));
     cx.read(|cx| {
-        let Some(state) = &shell.read(cx).resource else {
-            panic!("the resource header was not read");
+        let Some(state) = &shell.read(cx).headers else {
+            panic!("the file headers were not read");
         };
-        let Some(Ok(ResourceHeader::Rsc7(info))) = &state.info else {
+        let Some(Ok(headers)) = &state.result else {
+            panic!("the file headers could not be read");
+        };
+        let Some(ResourceHeader::Rsc7(info)) = &headers.resource else {
             panic!("expected an RSC7 header");
         };
         assert_eq!(
@@ -701,7 +704,57 @@ fn selecting_a_resource_shows_its_header_in_properties(cx: &mut TestAppContext) 
     cx.run_until_parked();
     view.update(|window, cx| window.render_frame(cx));
     assert!(view.debug_bounds("resource-section").is_none());
-    assert!(cx.read(|cx| shell.read(cx).resource.is_none()));
+    assert!(cx.read(|cx| {
+        let shell = shell.read(cx);
+        shell.headers.as_ref().is_some_and(
+            |state| matches!(&state.result, Some(Ok(headers)) if headers.resource.is_none()),
+        )
+    }));
+}
+
+#[gpui_kit::test]
+fn selecting_a_dds_texture_shows_its_header_and_previews_it(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/wall.dds"),
+        crate::texture::sample_dxt1(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.dds").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("texture-section").is_some());
+    let dimensions =
+        view.update(|window, _| window.find("texture-dimensions").label().map(str::to_owned));
+    assert_eq!(dimensions, Some("4 × 4".into()));
+    let format = view.update(|window, _| window.find("texture-format").label().map(str::to_owned));
+    assert_eq!(format, Some("BC1 (DXT1)".into()));
+
+    view.update(|window, cx| window.click("preview-texture", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("texture-view").is_some());
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .texture_preview
+            .as_ref()
+            .expect("the preview should be open");
+        assert!(preview.error.is_none());
+        assert!(preview.image.is_some());
+    });
+
+    view.update(|window, cx| window.click("texture-close", cx));
+    assert!(cx.read(|cx| shell.read(cx).texture_preview.is_none()));
 }
 
 #[gpui_kit::test]

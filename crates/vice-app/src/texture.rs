@@ -1,0 +1,215 @@
+//! DDS texture headers and decoding for the explicit texture preview.
+
+use gpui_kit::{FocusHandle, RenderImage};
+use image_dds::{
+    ImageFormat,
+    ddsfile::{Caps2, Dds},
+    image::{Frame, RgbaImage},
+};
+use std::{
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use vice_core::Project;
+
+/// Bytes needed to read a DDS header: the magic, the 124-byte header, and the
+/// optional 20-byte DX10 header.
+pub const DDS_HEADER_BYTES: usize = 148;
+/// A texture larger than this stays out of the preview.
+pub const MAX_TEXTURE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DdsInfo {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mipmaps: u32,
+    pub array_layers: u32,
+    pub cubemap: bool,
+    pub format: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DdsHeader {
+    Info(DdsInfo),
+    /// The magic is DDS but the header is shorter than 128 bytes.
+    Incomplete,
+    /// The header is present but ddsfile could not read it.
+    Invalid,
+}
+
+/// Reads a DDS header from the first bytes of a file. `None` means the bytes
+/// are not a DDS file.
+pub fn parse_dds_header(head: &[u8]) -> Option<DdsHeader> {
+    if !head.starts_with(b"DDS ") {
+        return None;
+    }
+    if head.len() < 128 {
+        return Some(DdsHeader::Incomplete);
+    }
+    match Dds::read(Cursor::new(head)) {
+        Ok(dds) => Some(DdsHeader::Info(info_from_dds(&dds))),
+        Err(_) => Some(DdsHeader::Invalid),
+    }
+}
+
+fn info_from_dds(dds: &Dds) -> DdsInfo {
+    DdsInfo {
+        width: dds.get_width(),
+        height: dds.get_height(),
+        depth: dds.get_depth(),
+        mipmaps: dds.get_num_mipmap_levels().max(1),
+        array_layers: dds.get_num_array_layers().max(1),
+        cubemap: dds.header.caps2.contains(Caps2::CUBEMAP),
+        format: format_name(dds),
+    }
+}
+
+fn format_name(dds: &Dds) -> String {
+    match image_dds::dds_image_format(dds) {
+        Ok(format) => match format {
+            ImageFormat::BC1RgbaUnorm => "BC1 (DXT1)".into(),
+            ImageFormat::BC1RgbaUnormSrgb => "BC1 (DXT1, sRGB)".into(),
+            ImageFormat::BC2RgbaUnorm => "BC2 (DXT3)".into(),
+            ImageFormat::BC2RgbaUnormSrgb => "BC2 (DXT3, sRGB)".into(),
+            ImageFormat::BC3RgbaUnorm => "BC3 (DXT5)".into(),
+            ImageFormat::BC3RgbaUnormSrgb => "BC3 (DXT5, sRGB)".into(),
+            ImageFormat::BC4RUnorm => "BC4".into(),
+            ImageFormat::BC4RSnorm => "BC4 SNORM".into(),
+            ImageFormat::BC5RgUnorm => "BC5".into(),
+            ImageFormat::BC5RgSnorm => "BC5 SNORM".into(),
+            ImageFormat::BC6hRgbUfloat => "BC6H UF16".into(),
+            ImageFormat::BC6hRgbSfloat => "BC6H SF16".into(),
+            ImageFormat::BC7RgbaUnorm => "BC7".into(),
+            ImageFormat::BC7RgbaUnormSrgb => "BC7 sRGB".into(),
+            other => format!("{other:?}"),
+        },
+        Err(_) => {
+            if let Some(dxgi) = dds.get_dxgi_format() {
+                format!("DXGI {dxgi:?}")
+            } else if let Some(d3d) = dds.get_d3d_format() {
+                format!("D3D {d3d:?}")
+            } else {
+                "Unknown".into()
+            }
+        }
+    }
+}
+
+/// A decoded texture in BGRA byte order, ready for GPUI's `RenderImage`.
+pub struct DecodedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Decodes one mip level. `Err` is the decoder's reason and stays in English:
+/// it describes a format detail, not interface text.
+pub fn decode_dds(bytes: &[u8], mipmap: u32) -> Result<DecodedTexture, String> {
+    let dds = Dds::read(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let image = image_dds::image_from_dds(&dds, mipmap).map_err(|error| error.to_string())?;
+    let (width, height) = image.dimensions();
+    let mut pixels = image.into_raw();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(DecodedTexture {
+        width,
+        height,
+        pixels,
+    })
+}
+
+pub fn render_image(decoded: DecodedTexture) -> Option<Arc<RenderImage>> {
+    let image = RgbaImage::from_raw(decoded.width, decoded.height, decoded.pixels)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
+}
+
+/// Why a preview could not be decoded.
+pub enum PreviewFailure {
+    TooLarge,
+    Read(std::io::Error),
+    Decode(String),
+}
+
+/// Reads a whole DDS file on the background executor and decodes its base mip.
+pub fn decode_file(project: &Project, path: &Path) -> Result<DecodedTexture, PreviewFailure> {
+    let range = project
+        .read_asset_range(path, 0, MAX_TEXTURE_BYTES as usize)
+        .map_err(PreviewFailure::Read)?;
+    if range.len > MAX_TEXTURE_BYTES {
+        return Err(PreviewFailure::TooLarge);
+    }
+    decode_dds(&range.bytes, 0).map_err(PreviewFailure::Decode)
+}
+
+/// The open texture preview. `image` and `error` are both empty while decoding.
+pub struct TexturePreview {
+    pub id: u64,
+    pub path: PathBuf,
+    pub info: DdsInfo,
+    pub image: Option<Arc<RenderImage>>,
+    pub error: Option<String>,
+    pub focus: FocusHandle,
+}
+
+/// A 4 × 4 DXT1 texture used by the header and preview tests.
+#[cfg(test)]
+pub(crate) fn sample_dxt1() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"DDS ");
+    bytes.extend_from_slice(&124u32.to_le_bytes());
+    bytes.extend_from_slice(&0x0008_1007u32.to_le_bytes());
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 44]);
+    bytes.extend_from_slice(&32u32.to_le_bytes());
+    bytes.extend_from_slice(&0x4u32.to_le_bytes());
+    bytes.extend_from_slice(b"DXT1");
+    bytes.extend_from_slice(&[0u8; 20]);
+    bytes.extend_from_slice(&0x1000u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    // One BC1 block: red, then black, with every index pointing at red.
+    bytes.extend_from_slice(&0xF800u16.to_le_bytes());
+    bytes.extend_from_slice(&0x0000u16.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_header_of_a_dxt1_texture() {
+        let Some(DdsHeader::Info(info)) = parse_dds_header(&sample_dxt1()) else {
+            panic!("expected a DDS header");
+        };
+        assert_eq!((info.width, info.height), (4, 4));
+        assert_eq!((info.depth, info.mipmaps, info.array_layers), (1, 1, 1));
+        assert!(!info.cubemap);
+        assert_eq!(info.format, "BC1 (DXT1)");
+    }
+
+    #[test]
+    fn decodes_the_base_mip_to_bgra() {
+        let decoded = decode_dds(&sample_dxt1(), 0).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+        assert_eq!(decoded.pixels.len(), 4 * 4 * 4);
+        // BC1 red decodes to RGBA (255, 0, 0), then swaps to BGRA for GPUI.
+        assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn short_and_foreign_headers_stay_honest() {
+        assert_eq!(parse_dds_header(b"DDS "), Some(DdsHeader::Incomplete));
+        assert_eq!(parse_dds_header(b"RSC7"), None);
+    }
+}

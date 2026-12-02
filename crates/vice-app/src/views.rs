@@ -1338,7 +1338,7 @@ impl Shell {
         let groups: [(&'static str, usize); 4] = [
             ("about.group.ui", 2),
             ("about.group.icons", 1),
-            ("about.group.crates", 11),
+            ("about.group.crates", 12),
             ("about.group.grammars", 1),
         ];
         let dependencies: [&[(&str, &str)]; 4] = [
@@ -1353,6 +1353,7 @@ impl Shell {
             &[
                 ("anyhow", "MIT OR Apache-2.0"),
                 ("chrono", "MIT OR Apache-2.0"),
+                ("image_dds", "MIT"),
                 ("lsp-types", "MIT"),
                 ("unicode-ident", "(MIT OR Apache-2.0) AND Unicode-3.0"),
                 ("serde, serde_json", "MIT OR Apache-2.0"),

@@ -12,6 +12,7 @@ mod search;
 mod shell;
 mod sponsor;
 mod style;
+mod texture;
 mod views;
 mod workspace;
 #[cfg(test)]

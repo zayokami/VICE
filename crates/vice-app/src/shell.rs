@@ -5,6 +5,7 @@ use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
 use crate::report::{ChecksumReport, ReportRow};
 use crate::search::{ProjectSearch, SearchIndex};
+use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
 pub(crate) use feedback::read_reason;
 use feedback::storage_write_error;
 pub(crate) use feedback::{Feedback, Recovery};
@@ -15,8 +16,8 @@ use gpui_kit::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vice_core::{
-    EntryKind, Game, Preferences, Project, RSC7_HEADER_BYTES, Recent, ResourceHeader,
-    SettingsStore, parse_resource_header,
+    EntryKind, Game, Preferences, Project, Recent, ResourceHeader, SettingsStore,
+    parse_resource_header,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -45,11 +46,17 @@ pub struct ReferenceInput {
     _events: Subscription,
 }
 
-/// The selected file's resource header, read when the selection changes.
-/// `info` is `None` while the first bytes are being read.
-pub struct ResourceState {
+/// Headers parsed from the selected file's first bytes.
+pub struct FileHeaders {
+    pub resource: Option<ResourceHeader>,
+    pub dds: Option<DdsHeader>,
+}
+
+/// The selected file's headers, read when the selection changes. `result` is
+/// `None` while the first bytes are being read.
+pub struct HeaderState {
     pub path: PathBuf,
-    pub info: Option<Result<ResourceHeader, String>>,
+    pub result: Option<Result<FileHeaders, String>>,
 }
 
 pub struct Shell {
@@ -66,7 +73,9 @@ pub struct Shell {
     hex_id: u64,
     pub report: Option<ChecksumReport>,
     report_request: u64,
-    pub resource: Option<ResourceState>,
+    pub headers: Option<HeaderState>,
+    pub texture_preview: Option<TexturePreview>,
+    texture_request: u64,
     pub sponsor_open: bool,
     pub sponsor_focus: FocusHandle,
     /// The game or multiplayer client that made VICE close itself.
@@ -176,7 +185,9 @@ impl Shell {
             hex_id: 0,
             report: None,
             report_request: 0,
-            resource: None,
+            headers: None,
+            texture_preview: None,
+            texture_request: 0,
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
@@ -466,7 +477,7 @@ impl Shell {
                     this.list_scroll
                         .scroll_to_item(index, ScrollStrategy::Nearest);
                 }
-                this.read_resource_header(cx);
+                this.read_file_headers(cx);
                 cx.notify();
             });
         })
@@ -476,7 +487,7 @@ impl Shell {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.clear_asset_error();
         self.generation += 1;
-        self.resource = None;
+        self.headers = None;
         // The next search reads the project again; an open search starts now.
         self.search_index = None;
         if self.search.is_some() {
@@ -496,7 +507,8 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.report = None;
-        self.resource = None;
+        self.headers = None;
+        self.texture_preview = None;
         self.text_request += 1;
         if self.browser.current != path {
             self.asset_filter = None;
@@ -524,7 +536,8 @@ impl Shell {
         self.search_index = None;
         self.hex = None;
         self.report = None;
-        self.resource = None;
+        self.headers = None;
+        self.texture_preview = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
     }
@@ -562,6 +575,7 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.report = None;
+        self.texture_preview = None;
         self.compact_pane = CompactPane::Content;
         let search = self.search.get_or_insert_with(|| {
             let input =
@@ -700,7 +714,7 @@ impl Shell {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
-        self.read_resource_header(cx);
+        self.read_file_headers(cx);
         cx.notify();
     }
 
@@ -820,6 +834,7 @@ impl Shell {
         self.show_editor = false;
         self.search = None;
         self.report = None;
+        self.texture_preview = None;
         self.compact_pane = CompactPane::Content;
         self.hex_id += 1;
         let goto = cx.new(|cx| InputState::new(window, cx).placeholder(t("hex.goto_placeholder")));
@@ -879,6 +894,7 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.search = None;
+        self.texture_preview = None;
         self.compact_pane = CompactPane::Content;
         self.start_report(project, root, window, cx);
     }
@@ -1315,29 +1331,29 @@ impl Shell {
         }
     }
 
-    /// Selects one asset row and reads its resource header if it is a file.
+    /// Selects one asset row and reads its file headers if it is a file.
     pub fn select_asset(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
         self.browser.select(index, path);
-        self.read_resource_header(cx);
+        self.read_file_headers(cx);
     }
 
-    /// Moves the asset selection and reads the new file's resource header.
+    /// Moves the asset selection and reads the new file's headers.
     pub fn step_asset(&mut self, down: bool, cx: &mut Context<Self>) -> Option<usize> {
         let index = self.browser.step(down)?;
-        self.read_resource_header(cx);
+        self.read_file_headers(cx);
         Some(index)
     }
 
-    /// Reads the first bytes of the selected file and shows its RAGE resource
-    /// header in Properties. Reading a file that is not a resource clears it.
-    pub fn read_resource_header(&mut self, cx: &mut Context<Self>) {
+    /// Reads the selected file's first bytes and shows its RAGE resource or DDS
+    /// texture header in Properties. A non-file selection clears the headers.
+    pub fn read_file_headers(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self
             .browser
             .selection()
             .filter(|entry| entry.kind == EntryKind::File)
         else {
-            if self.resource.is_some() {
-                self.resource = None;
+            if self.headers.is_some() {
+                self.headers = None;
                 cx.notify();
             }
             return;
@@ -1345,24 +1361,24 @@ impl Shell {
         let path = entry.relative.clone();
         // A failed read retries when the file is selected again.
         let already_read = self
-            .resource
+            .headers
             .as_ref()
-            .is_some_and(|state| state.path == path && !matches!(&state.info, Some(Err(_))));
+            .is_some_and(|state| state.path == path && !matches!(&state.result, Some(Err(_))));
         if already_read {
             return;
         }
         let Some(project) = self.project.clone() else {
             return;
         };
-        self.resource = Some(ResourceState {
+        self.headers = Some(HeaderState {
             path: path.clone(),
-            info: None,
+            result: None,
         });
         cx.notify();
         let read_path = path.clone();
-        let read = cx
-            .background_executor()
-            .spawn(async move { project.read_asset_range(&read_path, 0, RSC7_HEADER_BYTES) });
+        let read = cx.background_executor().spawn(async move {
+            project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)
+        });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |shell, cx| {
@@ -1371,28 +1387,142 @@ impl Shell {
                     .selection()
                     .is_some_and(|entry| entry.relative == path);
                 let still_current = shell
-                    .resource
+                    .headers
                     .as_ref()
                     .is_some_and(|state| state.path == path);
                 if !still_selected || !still_current {
                     return;
                 }
-                shell.resource = match result {
-                    Ok(range) => {
-                        parse_resource_header(&range.bytes, range.len).map(|info| ResourceState {
-                            path,
-                            info: Some(Ok(info)),
-                        })
-                    }
-                    Err(error) => Some(ResourceState {
-                        path,
-                        info: Some(Err(read_reason(&error))),
+                let result = match result {
+                    Ok(range) => Ok(FileHeaders {
+                        resource: parse_resource_header(&range.bytes, range.len),
+                        dds: texture::parse_dds_header(&range.bytes),
                     }),
+                    Err(error) => Err(read_reason(&error)),
                 };
+                shell.headers = Some(HeaderState {
+                    path,
+                    result: Some(result),
+                });
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Opens the explicit texture preview for the selected DDS file.
+    pub fn open_texture_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .browser
+            .selection()
+            .filter(|entry| entry.kind == EntryKind::File)
+        else {
+            return;
+        };
+        let path = entry.relative.clone();
+        let Some(info) = self
+            .headers
+            .as_ref()
+            .and_then(|state| state.result.as_ref())
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|headers| headers.dds.as_ref())
+            .and_then(|dds| match dds {
+                DdsHeader::Info(info) => Some(info.clone()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_texture_preview(project, path, info, window, cx);
+    }
+
+    fn start_texture_preview(
+        &mut self,
+        project: Project,
+        path: PathBuf,
+        info: texture::DdsInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.texture_request += 1;
+        let id = self.texture_request;
+        let focus = cx.focus_handle().tab_stop(true);
+        let too_large = self.browser.selection().is_some_and(|entry| {
+            entry.relative == path
+                && entry
+                    .bytes
+                    .is_some_and(|bytes| bytes > texture::MAX_TEXTURE_BYTES)
+        });
+        self.texture_preview = Some(TexturePreview {
+            id,
+            path: path.clone(),
+            info,
+            image: None,
+            error: too_large.then(|| t("texture.too_large")),
+            focus: focus.clone(),
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+        if too_large {
+            return;
+        }
+        let read = cx
+            .background_executor()
+            .spawn(async move { texture::decode_file(&project, &path) });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(preview) = shell
+                    .texture_preview
+                    .as_mut()
+                    .filter(|preview| preview.id == id)
+                else {
+                    return;
+                };
+                match result {
+                    Ok(decoded) => match texture::render_image(decoded) {
+                        Some(image) => preview.image = Some(image),
+                        None => preview.error = Some(t("texture.image_failed")),
+                    },
+                    Err(PreviewFailure::TooLarge) => preview.error = Some(t("texture.too_large")),
+                    Err(PreviewFailure::Read(error)) => preview.error = Some(read_reason(&error)),
+                    Err(PreviewFailure::Decode(reason)) => {
+                        preview.error = Some(tf("texture.failed", &[("reason", &reason)]))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_texture_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.texture_preview = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    pub fn retry_texture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, info)) = self
+            .texture_preview
+            .as_ref()
+            .map(|preview| (preview.path.clone(), preview.info.clone()))
+        else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.start_texture_preview(project, path, info, window, cx);
     }
 
     pub fn calculate_sha256(&mut self, cx: &mut Context<Self>) {
@@ -1436,6 +1566,7 @@ impl Shell {
             return;
         };
         self.report = None;
+        self.texture_preview = None;
         self.text_request += 1;
         let request = self.text_request;
         if let Some(editor) = &self.editor
