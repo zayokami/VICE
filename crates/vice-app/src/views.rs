@@ -12,6 +12,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         input::Input,
         menu::{DropdownMenu as _, PopupMenuItem},
+        switch::Switch,
     },
     prelude::FluentBuilder as _,
     *,
@@ -947,6 +948,53 @@ impl Shell {
             ],
             cx,
         );
+        let background_jobs = dropdown(
+            "background-jobs",
+            self.prefs
+                .background_jobs
+                .map(|jobs| jobs.to_string())
+                .unwrap_or_else(|| {
+                    tf(
+                        "settings.background_auto_current",
+                        &[("count", &self.scheduler.max_running().to_string())],
+                    )
+                }),
+            vec![
+                (
+                    t("settings.background_auto"),
+                    Rc::new(
+                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
+                            shell.set_background_jobs(None, cx)
+                        },
+                    ) as MenuAction,
+                ),
+                (
+                    "2".into(),
+                    Rc::new(
+                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
+                            shell.set_background_jobs(Some(2), cx)
+                        },
+                    ) as MenuAction,
+                ),
+                (
+                    "3".into(),
+                    Rc::new(
+                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
+                            shell.set_background_jobs(Some(3), cx)
+                        },
+                    ) as MenuAction,
+                ),
+                (
+                    "4".into(),
+                    Rc::new(
+                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
+                            shell.set_background_jobs(Some(4), cx)
+                        },
+                    ) as MenuAction,
+                ),
+            ],
+            cx,
+        );
         let directory = self
             .prefs
             .default_directory
@@ -961,6 +1009,11 @@ impl Shell {
         div().child(page_title(&t("settings.title"), ink)).child(
             div()
                 .mt(px(8.))
+                .child(
+                    div()
+                        .mt(px(20.))
+                        .child(section_title(&t("settings.section_general"))),
+                )
                 .child(
                     preference_row(
                         div()
@@ -995,6 +1048,43 @@ impl Shell {
                     density,
                     ink,
                 ))
+                .child(
+                    div()
+                        .mt(px(28.))
+                        .child(section_title(&t("settings.section_editor"))),
+                )
+                .child(toggle_row(
+                    "setting-soft-wrap",
+                    t("settings.soft_wrap"),
+                    t("settings.soft_wrap_note"),
+                    self.prefs.editor_soft_wrap,
+                    ink,
+                    cx,
+                    |shell, checked, window, cx| shell.set_editor_soft_wrap(checked, window, cx),
+                ))
+                .child(toggle_row(
+                    "setting-whitespace",
+                    t("settings.whitespace"),
+                    t("settings.whitespace_note"),
+                    self.prefs.editor_whitespace,
+                    ink,
+                    cx,
+                    |shell, checked, window, cx| shell.set_editor_whitespace(checked, window, cx),
+                ))
+                .child(toggle_row(
+                    "setting-edit-prompt",
+                    t("settings.edit_prompt"),
+                    t("settings.edit_prompt_note"),
+                    self.prefs.edit_lock_prompt,
+                    ink,
+                    cx,
+                    |shell, checked, _, cx| shell.set_edit_lock_prompt(checked, cx),
+                ))
+                .child(
+                    div()
+                        .mt(px(28.))
+                        .child(section_title(&t("settings.section_workspace"))),
+                )
                 .child(preference_row(
                     div()
                         .flex()
@@ -1005,6 +1095,54 @@ impl Shell {
                     action("folder", t("settings.choose_folder"), cx, |shell, _, cx| {
                         shell.pick_existing(true, cx)
                     }),
+                    ink,
+                ))
+                .child(toggle_row(
+                    "setting-reopen-last",
+                    t("settings.reopen"),
+                    t("settings.reopen_note"),
+                    self.prefs.reopen_last_project,
+                    ink,
+                    cx,
+                    |shell, checked, _, cx| shell.set_reopen_last_project(checked, cx),
+                ))
+                .child(toggle_row(
+                    "setting-local-keys",
+                    t("settings.local_keys"),
+                    t("settings.local_keys_note"),
+                    self.prefs.use_local_archive_keys,
+                    ink,
+                    cx,
+                    |shell, checked, _, cx| shell.set_use_local_archive_keys(checked, cx),
+                ))
+                .child(
+                    div()
+                        .mt(px(28.))
+                        .child(section_title(&t("settings.section_background"))),
+                )
+                .child(toggle_row(
+                    "setting-background-activity",
+                    t("settings.background_activity"),
+                    t("settings.background_activity_note"),
+                    self.prefs.show_background_activity,
+                    ink,
+                    cx,
+                    |shell, checked, _, cx| shell.set_show_background_activity(checked, cx),
+                ))
+                .child(preference_row(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(t("settings.background_jobs"))
+                        .child(
+                            div()
+                                .text_size(px(size::META))
+                                .text_color(ink.quiet)
+                                .whitespace_normal()
+                                .child(t("settings.background_jobs_note")),
+                        ),
+                    background_jobs,
                     ink,
                 ))
                 .child(
@@ -1090,7 +1228,7 @@ impl Shell {
                                         "star-project",
                                         t("settings.star_action"),
                                         cx,
-                                        |_, _, cx| cx.open_url("https://github.com/zayokami/VICE"),
+                                        |shell, _, cx| shell.open_repository(cx),
                                     )
                                     .icon(Icon::new(IconName::Star).with_size(px(size::ICON_SMALL)))
                                     .small()
@@ -1131,6 +1269,88 @@ impl Shell {
                             .px(px(8.)),
                         ),
                 ),
+        )
+    }
+
+    fn battle_eye_banner(&self, ink: Ink, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.page != Page::Workspace
+            || self.battle_eye != crate::battle_eye::BattlEyeState::Enabled
+            || self.battle_eye_dismissed
+            || !self
+                .project
+                .as_ref()
+                .is_some_and(|project| project.game == Game::GtaVEnhanced)
+        {
+            return None;
+        }
+        Some(
+            div()
+                .id("battle-eye-banner")
+                .debug_selector(|| "battle-eye-banner".into())
+                .role(Role::Alert)
+                .flex_none()
+                .bg(ink.panel)
+                .border_b_1()
+                .border_color(ink.line)
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .with_size(px(size::ICON))
+                        .text_color(ink.warning)
+                        .mt(px(2.)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink.text)
+                                .child(t("battleye.title")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(size::META))
+                                .text_color(ink.quiet)
+                                .whitespace_normal()
+                                .child(t("battleye.body")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    action(
+                                        "battle-eye-check",
+                                        t("battleye.check"),
+                                        cx,
+                                        |shell, _, cx| shell.check_battle_eye(cx),
+                                    )
+                                    .small(),
+                                )
+                                .child(
+                                    action(
+                                        "battle-eye-dismiss",
+                                        t("battleye.dismiss"),
+                                        cx,
+                                        |shell, _, cx| shell.dismiss_battle_eye(cx),
+                                    )
+                                    .small()
+                                    .ghost(),
+                                ),
+                        ),
+                )
+                .into_any_element(),
         )
     }
 
@@ -1265,15 +1485,16 @@ impl Shell {
             (None, t("status.local"))
         };
         let stats = self.scheduler.stats();
-        let activity = (stats.active + stats.queued > 0).then(|| {
-            tf(
-                "status.background",
-                &[
-                    ("running", &stats.active.to_string()),
-                    ("queued", &stats.queued.to_string()),
-                ],
-            )
-        });
+        let activity = (self.prefs.show_background_activity && stats.active + stats.queued > 0)
+            .then(|| {
+                tf(
+                    "status.background",
+                    &[
+                        ("running", &stats.active.to_string()),
+                        ("queued", &stats.queued.to_string()),
+                    ],
+                )
+            });
         let feedback = match &self.feedback {
             Feedback::Status(key) => t(key),
             _ if self.project.is_none() => t("status.no_project"),
@@ -2257,6 +2478,38 @@ impl Shell {
     }
 }
 
+fn toggle_row(
+    id: &'static str,
+    title: String,
+    note: String,
+    checked: bool,
+    ink: Ink,
+    cx: &Context<Shell>,
+    on_change: impl Fn(&mut Shell, bool, &mut Window, &mut Context<Shell>) + 'static,
+) -> Div {
+    let callback = Rc::new(on_change);
+    preference_row(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(title.clone())
+            .child(
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(note),
+            ),
+        Switch::new(id)
+            .checked(checked)
+            .accessibility_label(title)
+            .on_change(cx.listener(move |shell, checked, window, cx| {
+                callback(shell, *checked, window, cx);
+            })),
+        ink,
+    )
+}
+
 fn preference_row(label: impl IntoElement, control: impl IntoElement, ink: Ink) -> Div {
     div()
         .flex()
@@ -2337,6 +2590,7 @@ impl Render for Shell {
             .bg(ink.canvas)
             .text_color(ink.text)
             .child(self.navigation(width, ink, cx))
+            .children(self.battle_eye_banner(ink, cx))
             .child(
                 div()
                     .id("content")

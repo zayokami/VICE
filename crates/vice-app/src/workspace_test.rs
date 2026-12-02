@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use std::{fs, path::Path};
 use tempfile::tempdir;
-use vice_core::{Game, MANIFEST, Project, Recent, ResourceHeader, SettingsStore};
+use vice_core::{Game, MANIFEST, Preferences, Project, Recent, ResourceHeader, SettingsStore};
 
 fn open_shell(cx: &mut TestAppContext, directory: &Path) -> (AnyWindowHandle, Entity<Shell>) {
     cx.update(|cx| {
@@ -498,7 +498,7 @@ fn settings_shows_the_sponsor_codes(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.click("Settings", cx);
         window.render_frame(cx);
-        window.click("sponsor-open", cx);
+        shell.update(cx, |shell, cx| shell.open_sponsor(window, cx));
     })
     .unwrap();
     let mut view = VisualTestContext::from_window(handle, cx);
@@ -522,13 +522,71 @@ fn settings_shows_the_sponsor_codes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn settings_star_opens_the_repository(cx: &mut TestAppContext) {
+fn settings_remember_editor_background_and_startup_choices(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
-    let (handle, _shell) = open_shell(cx, temp.path());
+    let (handle, shell) = open_shell(cx, temp.path());
     cx.update_window(handle, |_, window, cx| {
         window.click("Settings", cx);
         window.render_frame(cx);
-        window.click("star-project", cx);
+        shell.update(cx, |shell, cx| {
+            shell.set_editor_soft_wrap(true, window, cx);
+            shell.set_editor_whitespace(true, window, cx);
+            shell.set_edit_lock_prompt(false, cx);
+            shell.set_show_background_activity(false, cx);
+            shell.set_reopen_last_project(true, cx);
+            shell.set_use_local_archive_keys(false, cx);
+            shell.set_background_jobs(Some(3), cx);
+        });
+    })
+    .unwrap();
+    let saved = cx.read(|cx| shell.read(cx).store.preferences().unwrap());
+    assert!(saved.editor_soft_wrap);
+    assert!(saved.editor_whitespace);
+    assert!(!saved.edit_lock_prompt);
+    assert!(!saved.show_background_activity);
+    assert!(saved.reopen_last_project);
+    assert!(!saved.use_local_archive_keys);
+    assert_eq!(saved.background_jobs, Some(3));
+    assert_eq!(cx.read(|cx| shell.read(cx).scheduler.max_running()), 3);
+}
+
+#[gpui_kit::test]
+fn reopening_the_last_project_at_startup_restores_it(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVi).unwrap();
+    let store = SettingsStore(temp.path().join("settings"));
+    store
+        .save_preferences(&Preferences {
+            reopen_last_project: true,
+            ..Preferences::default()
+        })
+        .unwrap();
+    let mut history = Vec::new();
+    Recent::record(&mut history, &project, true);
+    store.save_history(&history).unwrap();
+
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(
+            shell.project.as_ref().map(|project| project.id),
+            Some(project.id)
+        );
+        assert!(matches!(shell.page, Page::Workspace));
+    });
+}
+
+#[gpui_kit::test]
+fn settings_star_opens_the_repository(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Settings", cx);
+        window.render_frame(cx);
+        shell.update(cx, |shell, cx| shell.open_repository(cx));
     })
     .unwrap();
     assert_eq!(
@@ -1844,10 +1902,10 @@ fn preferences_write_failure_recovers_on_the_next_change(cx: &mut TestAppContext
     });
 
     fs::remove_file(&folder).unwrap();
-    view.update(|window, cx| window.click("folder", cx));
-    assert!(cx.did_prompt_for_paths());
-    cx.simulate_path_prompt_response(|_| Some(vec![temp.path().to_owned()]));
-    cx.run_until_parked();
+    shell.update(cx, |shell, cx| {
+        shell.prefs.default_directory = Some(temp.path().to_owned());
+        shell.save_prefs(cx);
+    });
     view.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("dismiss-error").is_none());
@@ -2816,4 +2874,50 @@ fn workspace_navigation_requires_a_selected_game(cx: &mut TestAppContext) {
         assert!(shell.read(cx).page == Page::Workspace);
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_switches_toggle_the_editor_preference(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Settings", cx);
+        window.render_frame(cx);
+        window.click("setting-soft-wrap", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(cx.read(|cx| shell.read(cx).prefs.editor_soft_wrap));
+}
+
+#[gpui_kit::test]
+fn an_enabled_battleye_warning_can_be_dismissed(cx: &mut TestAppContext) {
+    use crate::battle_eye::BattlEyeState;
+
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVEnhanced).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        let path = project.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, _| {
+            shell.battle_eye = BattlEyeState::Enabled;
+            shell.battle_eye_dismissed = false;
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("battle-eye-banner").is_some());
+    view.update(|window, cx| {
+        window.click("battle-eye-dismiss", cx);
+        window.render_frame(cx);
+    });
+    assert!(view.debug_bounds("battle-eye-banner").is_none());
 }

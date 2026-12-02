@@ -207,6 +207,16 @@ impl Editor {
         }
     }
 
+    /// Applies display options chosen in Settings to every open tab.
+    pub fn apply_options(
+        &mut self,
+        options: ViewOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_options(options, window, cx);
+    }
+
     fn set_options(&mut self, options: ViewOptions, window: &mut Window, cx: &mut Context<Self>) {
         self.options = options;
         for tab in &self.tabs {

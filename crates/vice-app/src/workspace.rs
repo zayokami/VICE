@@ -3452,7 +3452,8 @@ impl Shell {
         let headers = state.result.as_ref()?.as_ref().ok()?;
         let header = headers.rpf.as_ref()?;
         let encryption = rpf::encryption_name(header.encryption);
-        let decryptable = rpf::is_decryptable(header);
+        let keys_available = rpf::is_decryptable(header);
+        let decryptable = self.prefs.use_local_archive_keys && keys_available;
         let body = if rpf::is_readable(header) {
             div()
                 .flex()
@@ -3501,6 +3502,12 @@ impl Shell {
                     cx,
                     |shell, window, cx| shell.open_archive(window, cx),
                 ))
+                .into_any_element()
+        } else if keys_available {
+            div()
+                .text_color(ink.warning)
+                .whitespace_normal()
+                .child(t("props.archive_keys_disabled"))
                 .into_any_element()
         } else if matches!(
             header.version,

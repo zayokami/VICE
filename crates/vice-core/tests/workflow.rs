@@ -561,6 +561,10 @@ fn preferences_and_history_survive_a_fresh_session() {
         edit_lock_prompt: false,
         editor_soft_wrap: true,
         editor_whitespace: true,
+        show_background_activity: false,
+        reopen_last_project: true,
+        use_local_archive_keys: false,
+        background_jobs: Some(3),
     };
     store.save_preferences(&Preferences::default()).unwrap();
     store.save_preferences(&settings).unwrap();
@@ -580,6 +584,15 @@ fn preferences_and_history_survive_a_fresh_session() {
         (true, true)
     );
     assert_eq!((prefs.edit_locked, prefs.edit_lock_prompt), (false, false));
+    assert_eq!(
+        (
+            prefs.show_background_activity,
+            prefs.reopen_last_project,
+            prefs.use_local_archive_keys,
+            prefs.background_jobs,
+        ),
+        (false, true, false, Some(3))
+    );
     assert_eq!(
         (prefs.dark, prefs.compact),
         (settings.dark, settings.compact)

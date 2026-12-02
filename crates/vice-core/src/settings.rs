@@ -37,6 +37,18 @@ pub struct Preferences {
     /// Draw spaces and tabs in the text editor.
     #[serde(default)]
     pub editor_whitespace: bool,
+    /// Show the running and queued background job counts in the status line.
+    #[serde(default = "default_true")]
+    pub show_background_activity: bool,
+    /// Open the most recent project when VICE starts.
+    #[serde(default)]
+    pub reopen_last_project: bool,
+    /// Read archive keys from the user's local game executables.
+    #[serde(default = "default_true")]
+    pub use_local_archive_keys: bool,
+    /// Maximum concurrent background jobs. `None` picks 2–4 from the CPU count.
+    #[serde(default)]
+    pub background_jobs: Option<usize>,
 }
 
 impl Default for Preferences {
@@ -54,6 +66,10 @@ impl Default for Preferences {
             language: None,
             editor_soft_wrap: false,
             editor_whitespace: false,
+            show_background_activity: true,
+            reopen_last_project: false,
+            use_local_archive_keys: true,
+            background_jobs: None,
         }
     }
 }
@@ -153,6 +169,7 @@ impl SettingsStore {
         let mut prefs: Preferences = self.read("settings.json")?;
         prefs.explorer_width = prefs.explorer_width.clamp(180., 480.);
         prefs.inspector_width = prefs.inspector_width.clamp(220., 420.);
+        prefs.background_jobs = prefs.background_jobs.map(|jobs| jobs.clamp(2, 4));
         Ok(prefs)
     }
     pub fn save_preferences(&self, value: &Preferences) -> io::Result<()> {

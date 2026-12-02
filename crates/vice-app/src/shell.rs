@@ -1,4 +1,5 @@
 mod feedback;
+use crate::battle_eye::{self, BattlEyeState};
 use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
 use crate::game_keys;
@@ -7,7 +8,7 @@ use crate::i18n::{self, Language, t, tf};
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
 use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, parse_manifest};
 use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
-use crate::scheduler::{CancelToken, Priority, Scheduler, SchedulerConfig};
+use crate::scheduler::{CancelToken, Priority, Scheduler, SchedulerConfig, auto_max_running};
 use crate::search::{ProjectSearch, SearchIndex};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
 use crate::wtd::{self, WtdError, WtdHeader, WtdSurface};
@@ -223,6 +224,40 @@ fn read_game_executable(path: &Path, cancel: &CancelToken) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn game_root_with_marker(
+    project: &Project,
+    last_game: Option<&Path>,
+    markers: &[&str],
+) -> Option<PathBuf> {
+    let mut current = Some(project.root.as_path());
+    for _ in 0..4 {
+        let Some(dir) = current else {
+            break;
+        };
+        if dir_has_marker(dir, markers) {
+            return Some(dir.to_owned());
+        }
+        current = dir.parent();
+    }
+    last_game
+        .filter(|dir| dir_has_marker(dir, markers))
+        .map(Path::to_path_buf)
+}
+
+fn dir_has_marker(dir: &Path, markers: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_type().is_ok_and(|kind| kind.is_file())
+            && entry.file_name().to_str().is_some_and(|name| {
+                markers
+                    .iter()
+                    .any(|marker| name.eq_ignore_ascii_case(marker))
+            })
+    })
+}
+
 fn archive_entry_path(archive: &rpf::RpfArchive, index: usize) -> Option<PathBuf> {
     let mut parts = Vec::new();
     let mut current = Some(index);
@@ -395,6 +430,10 @@ pub struct Shell {
     pub history: Vec<Recent>,
     pub feedback: Feedback,
     pub scheduler: Scheduler,
+    /// Whether GTA V Enhanced was last launched with BattlEye.
+    pub battle_eye: BattlEyeState,
+    pub battle_eye_dismissed: bool,
+    battle_eye_request: u64,
     pub store: SettingsStore,
     pub prefs_writable: bool,
     history_writable: bool,
@@ -473,14 +512,19 @@ impl Shell {
         })
         .chain(locale_error)
         .collect::<Vec<_>>();
+        let background_jobs = prefs.as_ref().ok().and_then(|prefs| prefs.background_jobs);
+        let mut scheduler_config = SchedulerConfig::default();
+        if let Some(jobs) = background_jobs {
+            scheduler_config.max_running = jobs;
+        }
         let executor = cx.background_executor().clone();
         let scheduler = Scheduler::new(
             move |job| {
                 executor.spawn(async move { job() }).detach();
             },
-            SchedulerConfig::default(),
+            scheduler_config,
         );
-        Self {
+        let mut shell = Self {
             page: Page::Home,
             focus: cx.focus_handle(),
             selected_game: None,
@@ -534,10 +578,21 @@ impl Shell {
                 Feedback::error(errors.join("\n"))
             },
             scheduler,
+            battle_eye: BattlEyeState::Unknown,
+            battle_eye_dismissed: false,
+            battle_eye_request: 0,
             generation: 0,
             open_request: 0,
             navigation_epoch: 0,
+        };
+        if shell.prefs.reopen_last_project
+            && let Some(recent) = shell.history.first()
+            && recent.path.is_file()
+        {
+            let path = recent.path.clone();
+            shell.load(path, None, cx);
         }
+        shell
     }
 
     pub fn save_prefs(&mut self, cx: &mut Context<Self>) {
@@ -556,6 +611,70 @@ impl Shell {
             ))
         };
         cx.notify();
+    }
+
+    fn apply_editor_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor {
+            let options = crate::editor::ViewOptions {
+                soft_wrap: self.prefs.editor_soft_wrap,
+                whitespace: self.prefs.editor_whitespace,
+            };
+            editor.update(cx, |editor, cx| editor.apply_options(options, window, cx));
+        }
+    }
+
+    pub fn set_editor_soft_wrap(
+        &mut self,
+        soft_wrap: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefs.editor_soft_wrap = soft_wrap;
+        self.apply_editor_options(window, cx);
+        self.save_prefs(cx);
+    }
+
+    pub fn set_editor_whitespace(
+        &mut self,
+        whitespace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefs.editor_whitespace = whitespace;
+        self.apply_editor_options(window, cx);
+        self.save_prefs(cx);
+    }
+
+    pub fn set_edit_lock_prompt(&mut self, prompt: bool, cx: &mut Context<Self>) {
+        self.prefs.edit_lock_prompt = prompt;
+        self.save_prefs(cx);
+    }
+
+    pub fn set_show_background_activity(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.prefs.show_background_activity = show;
+        self.save_prefs(cx);
+    }
+
+    pub fn set_reopen_last_project(&mut self, reopen: bool, cx: &mut Context<Self>) {
+        self.prefs.reopen_last_project = reopen;
+        self.save_prefs(cx);
+    }
+
+    pub fn set_use_local_archive_keys(&mut self, use_keys: bool, cx: &mut Context<Self>) {
+        self.prefs.use_local_archive_keys = use_keys;
+        self.save_prefs(cx);
+    }
+
+    pub fn open_repository(&mut self, cx: &mut Context<Self>) {
+        cx.open_url("https://github.com/zayokami/VICE");
+    }
+
+    pub fn set_background_jobs(&mut self, jobs: Option<usize>, cx: &mut Context<Self>) {
+        let jobs = jobs.map(|jobs| jobs.clamp(2, 4));
+        self.prefs.background_jobs = jobs;
+        self.scheduler
+            .set_max_running(jobs.unwrap_or_else(auto_max_running));
+        self.save_prefs(cx);
     }
 
     /// Switches the interface language, saves the choice, and reports a missing translation.
@@ -996,6 +1115,7 @@ impl Shell {
                             this.page = Page::Workspace;
                         }
                         this.expand(PathBuf::new(), cx);
+                        this.check_battle_eye(cx);
                     }
                     Err((path, err)) => {
                         this.feedback = Feedback::project(&path, new_game.is_some(), &err)
@@ -1117,8 +1237,75 @@ impl Shell {
         cx.notify();
     }
 
+    fn reset_battle_eye(&mut self) {
+        self.battle_eye_request += 1;
+        self.battle_eye = BattlEyeState::Unknown;
+        self.battle_eye_dismissed = false;
+        self.scheduler.cancel_key("battle-eye");
+    }
+
+    /// Reads the Rockstar Games Launcher log for the current Enhanced project.
+    pub fn check_battle_eye(&mut self, cx: &mut Context<Self>) {
+        self.battle_eye_request += 1;
+        let request = self.battle_eye_request;
+        self.battle_eye_dismissed = false;
+        let Some(project) = self.project.clone() else {
+            self.battle_eye = BattlEyeState::Unknown;
+            cx.notify();
+            return;
+        };
+        if project.game != Game::GtaVEnhanced {
+            self.battle_eye = BattlEyeState::Unknown;
+            cx.notify();
+            return;
+        }
+        let Some(root) = game_root_with_marker(
+            &project,
+            self.prefs.last_game_directory.as_deref(),
+            &["gta5_enhanced.exe", "playgtav_enhanced.exe"],
+        ) else {
+            self.battle_eye = BattlEyeState::Unknown;
+            cx.notify();
+            return;
+        };
+        let scheduler = self.scheduler.clone();
+        let check = scheduler.submit(
+            Priority::Normal,
+            Some("battle-eye".into()),
+            move |_cancel| battle_eye::check(&root),
+        );
+        cx.spawn(async move |this, cx| {
+            let state = match check.await {
+                Ok(state) => state,
+                Err(_) => return,
+            };
+            let _ = this.update(cx, |shell, cx| {
+                if shell.battle_eye_request != request
+                    || !shell
+                        .project
+                        .as_ref()
+                        .is_some_and(|project| project.game == Game::GtaVEnhanced)
+                {
+                    return;
+                }
+                shell.battle_eye = state;
+                if state == BattlEyeState::Enabled {
+                    shell.battle_eye_dismissed = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_battle_eye(&mut self, cx: &mut Context<Self>) {
+        self.battle_eye_dismissed = true;
+        cx.notify();
+    }
+
     fn reset_browser(&mut self) {
         self.cancel_surface_jobs();
+        self.reset_battle_eye();
         self.text_request += 1;
         self.editor = None;
         self.show_editor = false;

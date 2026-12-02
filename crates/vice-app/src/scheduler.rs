@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -35,14 +35,19 @@ pub struct SchedulerConfig {
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
-        let cpus = std::thread::available_parallelism()
-            .map(|value| value.get())
-            .unwrap_or(2);
         Self {
-            max_running: cpus.saturating_sub(1).clamp(2, 4),
+            max_running: auto_max_running(),
             aging: Duration::from_secs(2),
         }
     }
+}
+
+/// The slot count used when the user has not picked one.
+pub fn auto_max_running() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(2);
+    cpus.saturating_sub(1).clamp(2, 4)
 }
 
 #[derive(Clone, Default)]
@@ -108,7 +113,8 @@ struct State {
 
 struct Inner {
     spawn: Arc<Spawn>,
-    config: SchedulerConfig,
+    max_running: AtomicUsize,
+    aging: Duration,
     next_id: AtomicU64,
     state: Mutex<State>,
 }
@@ -126,7 +132,8 @@ impl Scheduler {
         Self {
             inner: Arc::new(Inner {
                 spawn: Arc::new(spawn),
-                config,
+                max_running: AtomicUsize::new(config.max_running.max(1)),
+                aging: config.aging,
                 next_id: AtomicU64::new(1),
                 state: Mutex::new(State {
                     queues: std::array::from_fn(|_| VecDeque::new()),
@@ -227,7 +234,7 @@ impl Scheduler {
                 }
             }
 
-            let max_running = self.inner.config.max_running.max(1);
+            let max_running = self.inner.max_running.load(Ordering::Relaxed).max(1);
             while state.active >= max_running {
                 let preempt = state
                     .running
@@ -337,6 +344,23 @@ impl Scheduler {
         for start in starts {
             (self.inner.spawn)(start);
         }
+    }
+
+    /// Changes the number of jobs that may run at once. Lowering the limit
+    /// lets current jobs finish but starts nothing new until a slot is free.
+    pub fn set_max_running(&self, max: usize) {
+        self.inner.max_running.store(max.max(1), Ordering::Relaxed);
+        let starts = {
+            let mut state = self.inner.state.lock().unwrap();
+            dispatch(&self.inner, &mut state)
+        };
+        for start in starts {
+            (self.inner.spawn)(start);
+        }
+    }
+
+    pub fn max_running(&self) -> usize {
+        self.inner.max_running.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> SchedulerStats {
@@ -452,8 +476,8 @@ fn pick(state: &State, aging: Duration, now: Instant) -> Option<usize> {
 fn dispatch(inner: &Inner, state: &mut State) -> Vec<Start> {
     let now = Instant::now();
     let mut starts = Vec::new();
-    while state.active < inner.config.max_running.max(1) {
-        let Some(index) = pick(state, inner.config.aging, now) else {
+    while state.active < inner.max_running.load(Ordering::Relaxed).max(1) {
+        let Some(index) = pick(state, inner.aging, now) else {
             break;
         };
         let job = state.queues[index].pop_front().expect("a queued job");
@@ -672,6 +696,21 @@ mod tests {
         assert_eq!(drive(&mut first, &spawner), Ok(1));
         assert_eq!(drive(&mut second, &spawner), Ok(2));
         assert_eq!(drive(&mut third, &spawner), Ok(3));
+    }
+
+    #[test]
+    fn raising_the_slot_limit_starts_queued_work() {
+        let (scheduler, spawner) = scheduler(1);
+        let mut first = scheduler.submit(Priority::Normal, None, |_| 1);
+        let mut second = scheduler.submit(Priority::Normal, None, |_| 2);
+        assert_eq!(scheduler.stats().queued, 1);
+        scheduler.set_max_running(2);
+        assert_eq!(scheduler.max_running(), 2);
+        assert_eq!(scheduler.stats().queued, 0);
+        assert_eq!(scheduler.stats().running, 2);
+        spawner.run_all();
+        assert_eq!(drive(&mut first, &spawner), Ok(1));
+        assert_eq!(drive(&mut second, &spawner), Ok(2));
     }
 
     #[test]

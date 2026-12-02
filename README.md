@@ -109,9 +109,15 @@ VICE starts with **Edit Mode off**: the text editor is read-only and the lock ic
 
 ### Settings
 
-Open Settings with the gear in the title bar to choose the interface language, Dark or Light, Standard or Compact row spacing, and the default location for Other Game projects. Changes apply immediately and are remembered. The same page links to the sponsor window, opens the GitHub repository so you can star the project, and opens About.
+Open Settings with the gear in the title bar. **General** sets the interface language, Dark or Light, and Standard or Compact row spacing. **Editor** controls line wrapping, whitespace marks, and whether Edit Mode asks before turning on. **Workspace** sets the default Other Game location, whether the last project reopens at launch, and whether encrypted archives may read keys from local game files. **Background** shows the running and queued job counts in the status line and sets the concurrent job limit to Auto, 2, 3, or 4. Changes apply immediately and are remembered. The same page links to the sponsor window, opens the GitHub repository so you can star the project, and opens About.
 
 On first launch VICE follows the Windows display language: Simplified Chinese, Traditional Chinese (Taiwan, Hong Kong, and Macau), Russian, or English for anything else. File and folder names always keep their original language, and game titles stay as published. Use **Close Project** in the title bar to close the current project.
+
+## BattlEye and GTA V Enhanced
+
+When a GTA V Enhanced project is open, VICE reads the Rockstar Games Launcher logs in your Documents folder to see how the game was last launched. A `GTA5_Enhanced_BE.exe` launch means BattlEye was on, so VICE shows a warning asking you to turn BattlEye off, launch the game once, and check again; a `GTA5_Enhanced.exe` launch clears it. If no matching launch record exists, VICE stays quiet rather than guessing.
+
+VICE only reads the launcher log. It never touches BattlEye, the game process, or the game's memory. Use mods only in Story Mode.
 
 ## While a game is running
 
