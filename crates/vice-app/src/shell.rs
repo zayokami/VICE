@@ -5,6 +5,7 @@ use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
 use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, parse_manifest};
+use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
 use crate::search::{ProjectSearch, SearchIndex};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
 use crate::ytd::{self, YtdDictionary, YtdError, YtdSurface};
@@ -52,6 +53,7 @@ pub struct ReferenceInput {
 pub struct FileHeaders {
     pub resource: Option<ResourceHeader>,
     pub dds: Option<DdsHeader>,
+    pub rpf: Option<RpfHeader>,
 }
 
 /// The selected file's headers, read when the selection changes. `result` is
@@ -71,6 +73,27 @@ enum YtdLoadError {
     TooLarge,
     Read(std::io::Error),
     Parse(YtdError),
+}
+
+enum RpfLoadError {
+    Read(std::io::Error),
+    TooLarge,
+    Parse(RpfError),
+}
+
+fn rpf_error_text(error: RpfLoadError) -> String {
+    match error {
+        RpfLoadError::Read(error) => read_reason(&error),
+        RpfLoadError::TooLarge => t("rpf.too_large"),
+        RpfLoadError::Parse(RpfError::NotRpf7) => t("rpf.not_rpf"),
+        RpfLoadError::Parse(RpfError::Incomplete) => t("rpf.incomplete"),
+        RpfLoadError::Parse(RpfError::Encrypted(encryption)) => tf(
+            "rpf.encrypted",
+            &[("encryption", rpf::encryption_name(encryption))],
+        ),
+        RpfLoadError::Parse(RpfError::Unsupported(_)) => t("rpf.unsupported"),
+        RpfLoadError::Parse(RpfError::Malformed(reason)) => tf("rpf.failed", &[("reason", reason)]),
+    }
 }
 
 /// Whether the selected folder contains the executable of the chosen game.
@@ -136,6 +159,8 @@ pub struct Shell {
     pub ytd: Option<YtdSurface>,
     ytd_request: u64,
     pub new_project: Option<NewProjectDialog>,
+    pub rpf: Option<RpfSurface>,
+    rpf_request: u64,
     pub sponsor_open: bool,
     pub sponsor_focus: FocusHandle,
     /// The game or multiplayer client that made VICE close itself.
@@ -251,6 +276,8 @@ impl Shell {
             ytd: None,
             ytd_request: 0,
             new_project: None,
+            rpf: None,
+            rpf_request: 0,
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
@@ -787,6 +814,7 @@ impl Shell {
         self.headers = None;
         self.texture_preview = None;
         self.ytd = None;
+        self.rpf = None;
         self.text_request += 1;
         if self.browser.current != path {
             self.asset_filter = None;
@@ -817,6 +845,7 @@ impl Shell {
         self.headers = None;
         self.texture_preview = None;
         self.ytd = None;
+        self.rpf = None;
         self.new_project = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
@@ -857,6 +886,7 @@ impl Shell {
         self.report = None;
         self.texture_preview = None;
         self.ytd = None;
+        self.rpf = None;
         self.compact_pane = CompactPane::Content;
         let search = self.search.get_or_insert_with(|| {
             let input =
@@ -1117,6 +1147,7 @@ impl Shell {
         self.report = None;
         self.texture_preview = None;
         self.ytd = None;
+        self.rpf = None;
         self.compact_pane = CompactPane::Content;
         self.hex_id += 1;
         let goto = cx.new(|cx| InputState::new(window, cx).placeholder(t("hex.goto_placeholder")));
@@ -1178,6 +1209,7 @@ impl Shell {
         self.search = None;
         self.texture_preview = None;
         self.ytd = None;
+        self.rpf = None;
         self.compact_pane = CompactPane::Content;
         self.start_report(project, root, window, cx);
     }
@@ -1731,7 +1763,15 @@ impl Shell {
             return;
         };
         if entry.kind == vice_core::EntryKind::File {
-            self.open_text(entry.relative.clone(), window, cx);
+            if entry
+                .relative
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("rpf"))
+            {
+                self.open_archive(window, cx);
+            } else {
+                self.open_text(entry.relative.clone(), window, cx);
+            }
         }
     }
 
@@ -1801,6 +1841,7 @@ impl Shell {
                     Ok(range) => Ok(FileHeaders {
                         resource: parse_resource_header(&range.bytes, range.len),
                         dds: texture::parse_dds_header(&range.bytes),
+                        rpf: rpf::parse_header(&range.bytes),
                     }),
                     Err(error) => Err(read_reason(&error)),
                 };
@@ -1846,6 +1887,7 @@ impl Shell {
         self.search = None;
         self.report = None;
         self.ytd = None;
+        self.rpf = None;
         self.compact_pane = CompactPane::Content;
         self.start_texture_preview(project, path, info, window, cx);
     }
@@ -1955,6 +1997,7 @@ impl Shell {
         self.search = None;
         self.report = None;
         self.texture_preview = None;
+        self.rpf = None;
         self.compact_pane = CompactPane::Content;
         self.start_ytd(project, path, window, cx);
     }
@@ -2125,6 +2168,168 @@ impl Shell {
         cx.notify();
     }
 
+    /// Opens the selected `.rpf` as a read-only archive.
+    pub fn open_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .browser
+            .selection()
+            .filter(|entry| entry.kind == EntryKind::File)
+        else {
+            return;
+        };
+        let path = entry.relative.clone();
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.texture_preview = None;
+        self.ytd = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_archive(project, path, window, cx);
+    }
+
+    fn start_archive(
+        &mut self,
+        project: Project,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rpf_request += 1;
+        let id = self.rpf_request;
+        let focus = cx.focus_handle().tab_stop(true);
+        self.rpf = Some(RpfSurface {
+            id,
+            path: path.clone(),
+            archive: None,
+            error: None,
+            current: 0,
+            visible: Vec::new(),
+            selected: None,
+            focus: focus.clone(),
+            scroll: UniformListScrollHandle::new(),
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+        let read = cx.background_executor().spawn(async move {
+            let head = project
+                .read_asset_range(&path, 0, 16)
+                .map_err(RpfLoadError::Read)?;
+            let header = rpf::parse_header(&head.bytes).ok_or(RpfLoadError::Parse(
+                if head.bytes.len() < 16 {
+                    RpfError::Incomplete
+                } else {
+                    RpfError::NotRpf7
+                },
+            ))?;
+            let need = 16u64
+                .checked_add(header.entries as u64 * 16)
+                .and_then(|value| value.checked_add(header.names_length as u64))
+                .ok_or(RpfLoadError::TooLarge)?;
+            if need > rpf::MAX_TOC_BYTES {
+                return Err(RpfLoadError::TooLarge);
+            }
+            let toc = project
+                .read_asset_range(&path, 0, need as usize)
+                .map_err(RpfLoadError::Read)?;
+            rpf::parse(&toc.bytes).map_err(RpfLoadError::Parse)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(surface) = shell.rpf.as_mut().filter(|surface| surface.id == id) else {
+                    return;
+                };
+                match result {
+                    Ok(archive) => {
+                        surface.current = 0;
+                        surface.visible = rpf::sorted_children(&archive, 0);
+                        surface.selected = None;
+                        surface.error = None;
+                        surface.archive = Some(archive);
+                    }
+                    Err(error) => surface.error = Some(rpf_error_text(error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn archive_enter(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(surface) = self.rpf.as_mut() else {
+            return;
+        };
+        let Some(entry_index) = surface.visible.get(index).copied() else {
+            return;
+        };
+        let Some(archive) = surface.archive.as_ref() else {
+            return;
+        };
+        if archive.entries[entry_index].is_dir() {
+            let children = rpf::sorted_children(archive, entry_index);
+            surface.current = entry_index;
+            surface.visible = children;
+            surface.selected = None;
+            surface.scroll = UniformListScrollHandle::new();
+        } else {
+            surface.selected = Some(index);
+        }
+        cx.notify();
+    }
+
+    pub fn archive_select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(surface) = &mut self.rpf {
+            surface.selected = Some(index);
+            cx.notify();
+        }
+    }
+
+    pub fn archive_step(&mut self, down: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let surface = self.rpf.as_mut()?;
+        if surface.visible.is_empty() {
+            return None;
+        }
+        let next = match surface.selected {
+            None => 0,
+            Some(index) if down => (index + 1).min(surface.visible.len() - 1),
+            Some(index) => index.saturating_sub(1),
+        };
+        surface.selected = Some(next);
+        cx.notify();
+        Some(next)
+    }
+
+    pub fn archive_up(&mut self, cx: &mut Context<Self>) {
+        let Some(surface) = self.rpf.as_mut() else {
+            return;
+        };
+        let Some(archive) = surface.archive.as_ref() else {
+            return;
+        };
+        let Some(parent) = archive.entries[surface.current].parent else {
+            return;
+        };
+        let previous = surface.current;
+        let children = rpf::sorted_children(archive, parent);
+        let selected = children.iter().position(|index| *index == previous);
+        surface.current = parent;
+        surface.visible = children;
+        surface.selected = selected;
+        surface.scroll = UniformListScrollHandle::new();
+        cx.notify();
+    }
+
+    pub fn close_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rpf = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
     pub fn calculate_sha256(&mut self, cx: &mut Context<Self>) {
         let Some(entry) = self
             .browser
@@ -2168,6 +2373,7 @@ impl Shell {
         self.report = None;
         self.texture_preview = None;
         self.ytd = None;
+        self.rpf = None;
         self.text_request += 1;
         let request = self.text_request;
         if let Some(editor) = &self.editor

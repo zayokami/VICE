@@ -4,6 +4,7 @@ use crate::{
     hex::{self, ROW_BYTES, Signature},
     i18n::{t, tf},
     report::CompareStatus,
+    rpf,
     search::SearchIndex,
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, row_height, size, ui_font},
@@ -1719,6 +1720,323 @@ impl Shell {
             .into_any_element()
     }
 
+    fn rpf_row(&self, index: usize, ink: Ink, cx: &Context<Self>) -> AnyElement {
+        let Some(surface) = &self.rpf else {
+            return div().into_any_element();
+        };
+        let Some(archive) = surface.archive.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(&entry_index) = surface.visible.get(index) else {
+            return div().into_any_element();
+        };
+        let entry = &archive.entries[entry_index];
+        let selected = surface.selected == Some(index);
+        let glyph = match entry.kind {
+            rpf::RpfEntryKind::Directory { .. } => IconName::Folder,
+            rpf::RpfEntryKind::Binary { .. } => IconName::File,
+            rpf::RpfEntryKind::Resource { .. } => IconName::FileArchive,
+        };
+        let size = entry
+            .size()
+            .map(|size| bytes(Some(u64::from(size))))
+            .unwrap_or_else(|| "—".into());
+        let name = if entry.name.is_empty() {
+            t("rpf.root")
+        } else {
+            entry.name.clone()
+        };
+        let is_dir = entry.is_dir();
+        div()
+            .id(("rpf-row", index))
+            .test_support()
+            .w_full()
+            .h(px(row_height(self.prefs.compact)))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(size::PANE_X))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(ink.selected))
+            .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
+            .child(
+                Icon::new(glyph)
+                    .with_size(px(size::ICON))
+                    .text_color(ink.quiet),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_color(ink.text)
+                    .child(name),
+            )
+            .child(meta(size).w(px(SIZE_COLUMN)).flex_none().text_right())
+            .on_click(cx.listener(move |shell, _, window, cx| {
+                if is_dir {
+                    shell.archive_enter(index, cx);
+                } else {
+                    shell.archive_select(index, cx);
+                }
+                if let Some(surface) = &shell.rpf {
+                    window.focus(&surface.focus, cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn rpf_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(surface) = &self.rpf else {
+            return div();
+        };
+        let archive = surface.archive.as_ref();
+        let inner = archive
+            .map(|archive| rpf::inner_path(archive, surface.current))
+            .unwrap_or_else(|| "/".into());
+        let count = surface.visible.len();
+        let encryption = archive
+            .map(|archive| rpf::encryption_name(archive.header.encryption))
+            .unwrap_or("—");
+        let summary = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(28.))
+            .px(px(size::PANE_X))
+            .border_b_1()
+            .border_color(ink.line)
+            .text_size(px(size::META))
+            .text_color(ink.quiet)
+            .child(meta(inner.clone()).flex_1().min_w_0().truncate())
+            .child(
+                div()
+                    .id("rpf-count")
+                    .debug_selector(|| "rpf-count".into())
+                    .child(tf(
+                        if count == 1 {
+                            "rpf.count_one"
+                        } else {
+                            "rpf.count_many"
+                        },
+                        &[("count", &count.to_string())],
+                    )),
+            )
+            .child(div().child(tf("rpf.encryption", &[("encryption", encryption)])));
+        let rows = (!surface.visible.is_empty()).then(|| {
+            uniform_list(
+                "rpf-rows",
+                surface.visible.len(),
+                cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                    range.map(|index| shell.rpf_row(index, ink, cx)).collect()
+                }),
+            )
+            .track_scroll(&surface.scroll)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+        });
+        let selected = surface
+            .selected
+            .and_then(|index| surface.visible.get(index).copied())
+            .and_then(|entry_index| {
+                archive.map(|archive| (entry_index, &archive.entries[entry_index]))
+            });
+        let details = selected.map(|(_, entry)| {
+            let name = if entry.name.is_empty() {
+                t("rpf.root")
+            } else {
+                entry.name.clone()
+            };
+            let kind = match entry.kind {
+                rpf::RpfEntryKind::Directory { .. } => t("rpf.folder"),
+                rpf::RpfEntryKind::Binary { .. } => t("rpf.file"),
+                rpf::RpfEntryKind::Resource { .. } => t("rpf.resource"),
+            };
+            let size = entry
+                .unpacked_size()
+                .map(|size| bytes(Some(u64::from(size))))
+                .unwrap_or_else(|| "—".into());
+            let mut panel = div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(2.))
+                .px(px(size::PANE_X))
+                .py(px(8.))
+                .border_t_1()
+                .border_color(ink.line)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink.text)
+                        .child(name),
+                )
+                .child(
+                    meta(tf("rpf.entry", &[("kind", &kind), ("size", &size)]))
+                        .text_color(ink.quiet),
+                );
+            if let rpf::RpfEntryKind::Binary {
+                encrypted: true, ..
+            } = entry.kind
+            {
+                panel = panel.child(
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.warning)
+                        .child(t("rpf.encrypted_entry")),
+                );
+            }
+            if let rpf::RpfEntryKind::Resource {
+                system_flags,
+                graphics_flags,
+                ..
+            } = entry.kind
+            {
+                panel = panel.child(
+                    meta(format!("0x{system_flags:08X} · 0x{graphics_flags:08X}"))
+                        .text_color(ink.quiet),
+                );
+            }
+            panel
+        });
+        let body = if archive.is_none() {
+            if let Some(error) = &surface.error {
+                notice(ink)
+                    .child(
+                        div()
+                            .id("rpf-error")
+                            .role(Role::Alert)
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .text_color(ink.error)
+                            .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                            .child(div().min_w_0().child(error.clone())),
+                    )
+                    .into_any_element()
+            } else {
+                notice(ink)
+                    .text_color(ink.quiet)
+                    .child(t("rpf.reading"))
+                    .into_any_element()
+            }
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(size::PANE_X))
+                        .h(px(size::TOOLBAR))
+                        .border_b_1()
+                        .border_color(ink.line)
+                        .child(
+                            action("rpf-up", t("rpf.up"), cx, |shell, _, cx| {
+                                shell.archive_up(cx)
+                            })
+                            .icon(Icon::new(IconName::ArrowUp).with_size(px(size::ICON_SMALL)))
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.)),
+                        )
+                        .child(meta(inner.clone()).min_w_0().truncate()),
+                )
+                .when(surface.visible.is_empty(), |body| {
+                    body.child(notice(ink).text_color(ink.quiet).child(t("rpf.empty")))
+                })
+                .when(!surface.visible.is_empty(), |body| {
+                    body.children(rows).children(details)
+                })
+                .into_any_element()
+        };
+        panel(ink)
+            .bg(ink.canvas)
+            .debug_selector(|| "rpf-view".into())
+            .child(
+                bar(ink)
+                    .on_action(
+                        cx.listener(|shell, _: &Escape, window, cx| {
+                            shell.close_archive(window, cx)
+                        }),
+                    )
+                    .child(icon(IconName::FolderArchive, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(t("rpf.title")),
+                    )
+                    .child(
+                        meta(relative_path(&surface.path))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(utility(
+                        "rpf-close",
+                        IconName::Close,
+                        t("rpf.close"),
+                        cx,
+                        |shell, window, cx| shell.close_archive(window, cx),
+                    )),
+            )
+            .child(summary)
+            .child(
+                div()
+                    .id("rpf-focus")
+                    .test_support()
+                    .role(Role::ListBox)
+                    .aria_label(t("rpf.title"))
+                    .track_focus(&surface.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "up" | "down" => {
+                                if let Some(index) =
+                                    shell.archive_step(event.keystroke.key == "down", cx)
+                                    && let Some(surface) = &shell.rpf
+                                {
+                                    surface
+                                        .scroll
+                                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                                }
+                            }
+                            "enter" => {
+                                if let Some(index) =
+                                    shell.rpf.as_ref().and_then(|surface| surface.selected)
+                                {
+                                    shell.archive_enter(index, cx);
+                                }
+                            }
+                            "backspace" => shell.archive_up(cx),
+                            "escape" => shell.close_archive(window, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(body),
+            )
+    }
+
     fn ytd_texture_row(&self, index: usize, ink: Ink, cx: &Context<Self>) -> AnyElement {
         let Some(surface) = &self.ytd else {
             return div().into_any_element();
@@ -2739,6 +3057,61 @@ impl Shell {
         )
     }
 
+    /// The selected RPF archive can open read-only when its TOC is not encrypted.
+    fn archive_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
+        let state = self.headers.as_ref()?;
+        let headers = state.result.as_ref()?.as_ref().ok()?;
+        let header = headers.rpf.as_ref()?;
+        let body = if rpf::is_readable(header) {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .whitespace_normal()
+                        .child(tf(
+                            "props.archive_entries",
+                            &[
+                                ("count", &header.entries.to_string()),
+                                ("encryption", rpf::encryption_name(header.encryption)),
+                            ],
+                        )),
+                )
+                .child(command(
+                    "open-rpf",
+                    IconName::FolderArchive,
+                    t("props.archive_open"),
+                    cx,
+                    |shell, window, cx| shell.open_archive(window, cx),
+                ))
+                .into_any_element()
+        } else if header.version == rpf::RPF7_MAGIC {
+            div()
+                .text_color(ink.warning)
+                .whitespace_normal()
+                .child(tf(
+                    "props.archive_encrypted",
+                    &[("encryption", rpf::encryption_name(header.encryption))],
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .text_color(ink.warning)
+                .whitespace_normal()
+                .child(t("props.archive_unsupported"))
+                .into_any_element()
+        };
+        Some(
+            section(ink)
+                .debug_selector(|| "archive-section".into())
+                .child(section_label(t("props.archive"), ink))
+                .child(body),
+        )
+    }
+
     /// The selected GTA V `.ytd` can open as a texture dictionary.
     fn ytd_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
         let state = self.headers.as_ref()?;
@@ -3255,6 +3628,7 @@ impl Shell {
                                 })),
                         )
                         .children(self.ytd_section(ink, cx))
+                        .children(self.archive_section(ink, cx))
                         .children(self.resource_section(ink))
                         .children(self.texture_section(ink, cx))
                         .when(file, |body| {
@@ -3448,6 +3822,7 @@ impl Shell {
             (Some(editor), true) if editor.read(cx).has_tabs() => {
                 ("centre-editor", editor.clone().into_any_element())
             }
+            _ if self.rpf.is_some() => ("centre-rpf", self.rpf_view(ink, cx).into_any_element()),
             _ if self.ytd.is_some() => ("centre-ytd", self.ytd_view(ink, cx).into_any_element()),
             _ if self.texture_preview.is_some() => (
                 "centre-texture",

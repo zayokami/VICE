@@ -9,6 +9,7 @@ mod i18n;
 mod motion;
 mod new_project;
 mod report;
+mod rpf;
 mod search;
 mod shell;
 mod sponsor;

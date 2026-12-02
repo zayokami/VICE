@@ -22,6 +22,7 @@ The game you pick is saved in the project manifest. For now every game gets the 
 
 - **Browse.** A three-pane workspace: folder tree, file list, and Properties. Sort by name, type, size, or modified time, and filter the current folder by filename.
 - **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand, hash a whole folder and its subfolders into a copyable report, and compare that report with a published checksum manifest.
+- **Archives.** Open unencrypted RPF7 archives read-only, browse their folders and files, and check entry sizes before extracting them with another tool.
 - **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Saving never overwrites a file that changed on disk.
 - **Preview textures.** Select a DDS file to see its dimensions, format, mip count, depth, layers, and cubemap flag, then open it in an explicit preview surface. GTA V Legacy texture dictionaries (`.ytd`) open as a browsable list with a preview of each texture.
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
@@ -70,6 +71,12 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - BC1–BC7 and the uncompressed formats `image_dds` supports are decoded. A texture that cannot be decoded shows the reason and offers **Retry**. Files larger than 128 MiB are not previewed.
 - Standalone `.dds` files are supported. Textures packed inside other RSC7 resources are not decoded yet.
 - Selecting a GTA V Legacy `.ytd` adds a **Texture dictionary** section; **Open Texture Dictionary** lists every texture with its dimensions and format and previews the selected one. Use **Up**/**Down** or click a row; **Esc** or **Close** returns to the list. Only RSC7 version 13 (GTA V Legacy) is supported; RSC8 and other versions show a note. Dictionaries over 256 MiB, or with more than 512 MiB of decompressed data, are refused.
+
+### Browse archives
+
+- Selecting an RPF7 `.rpf` adds an **Archive** section to Properties. **Open Archive** lists the archive's folders and files in the centre pane with their sizes, current folder, item count, and encryption type. Click a folder to enter it; use **Up** or **Backspace** to go back, and **Esc** or **Close** to return to the asset list.
+- VICE reads archives whose table of contents is unencrypted: `NONE` or `OPEN`, the usual format for mod archives. Retail AES/NG archives and RPF8 archives (Red Dead Redemption 2 and GTA V Enhanced) are recognised but not read yet; their Properties section explains why.
+- Archive browsing is read-only in this version. Entry data, export, and in-archive previews are later steps.
 
 ### Inspect bytes
 

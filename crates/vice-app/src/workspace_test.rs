@@ -985,6 +985,55 @@ fn selecting_a_ytd_opens_its_texture_dictionary(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn selecting_an_rpf_opens_its_archive(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-section").is_some());
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("rpf-view").is_some());
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        assert_eq!(archive.entries.len(), 5);
+        assert_eq!(surface.visible, vec![1, 2, 3]);
+    });
+
+    view.update(|window, cx| window.click(("rpf-row", 0usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        assert_eq!(surface.current, 1);
+        assert_eq!(surface.visible, vec![4]);
+    });
+    view.update(|window, cx| window.click(("rpf-row", 0usize), cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        assert_eq!(surface.selected, Some(0));
+    });
+
+    view.update(|window, cx| window.click("rpf-close", cx));
+    assert!(cx.read(|cx| shell.read(cx).rpf.is_none()));
+}
+
+#[gpui_kit::test]
 fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 2);
