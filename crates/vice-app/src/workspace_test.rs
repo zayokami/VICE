@@ -1061,13 +1061,190 @@ fn selecting_a_gta_iv_rpf_opens_its_archive(cx: &mut TestAppContext) {
     cx.read(|cx| {
         let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
         let archive = surface.archive.as_ref().expect("the parsed archive");
-        assert_eq!(archive.header.version, 0x5250_4632);
+        assert_eq!(archive.header.version, crate::rpf::RPF2_MAGIC);
         assert_eq!(archive.entries.len(), 3);
         assert_eq!(archive.entries[1].name, "hello.txt");
         assert_eq!(surface.visible, vec![1, 2]);
     });
     view.update(|window, cx| window.click("rpf-close", cx));
     assert!(cx.read(|cx| shell.read(cx).rpf.is_none()));
+}
+
+#[gpui_kit::test]
+fn selecting_a_red_dead_redemption_rpf_opens_its_archive(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/rdr.rpf"),
+        crate::rpf::tests::sample_rpf6(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/rdr.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-section").is_some());
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("rpf-view").is_some());
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        assert_eq!(archive.header.version, crate::rpf::RPF6_MAGIC);
+        assert_eq!(archive.entries.len(), 4);
+        assert_eq!(surface.visible, vec![1, 2]);
+        assert_eq!(archive.entries[3].name, "hello.txt");
+    });
+    view.update(|window, cx| window.click("rpf-close", cx));
+    assert!(cx.read(|cx| shell.read(cx).rpf.is_none()));
+}
+
+#[gpui_kit::test]
+fn encrypted_red_dead_redemption_archive_uses_a_local_game_key(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let (file, key) = crate::rpf::tests::sample_rpf6_encrypted();
+    fs::write(temp.path().join("demo/assets/rdr.rpf"), file).unwrap();
+    let mut exe = vec![0u8; 2048];
+    exe[512..544].copy_from_slice(&key);
+    fs::write(temp.path().join("rdr.exe"), exe).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/rdr.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-section").is_some());
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("rpf-view").is_some());
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        assert!(surface.error.is_none());
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        assert_eq!(archive.header.version, crate::rpf::RPF6_MAGIC);
+        assert_eq!(archive.entries[1].name, "folder");
+        assert_eq!(archive.entries[2].name, "tex.wtd");
+    });
+    view.update(|window, cx| window.click("rpf-close", cx));
+    assert!(cx.read(|cx| shell.read(cx).rpf.is_none()));
+}
+
+#[gpui_kit::test]
+fn encrypted_gta_iv_archive_uses_a_local_game_key(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let (file, key) = crate::rpf::tests::sample_rpf2_encrypted();
+    fs::write(temp.path().join("demo/assets/gtiv.rpf"), file).unwrap();
+    let mut exe = vec![0u8; 2048];
+    exe[512..544].copy_from_slice(&key);
+    fs::write(temp.path().join("GTAIV.exe"), exe).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/gtiv.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-section").is_some());
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("rpf-view").is_some());
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        assert!(surface.error.is_none());
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        assert_eq!(archive.header.version, crate::rpf::RPF2_MAGIC);
+        assert_eq!(archive.entries[1].name, "hello.txt");
+        assert_eq!(archive.entries[2].name, "tex.wtd");
+    });
+    view.update(|window, cx| window.click("rpf-close", cx));
+}
+
+#[gpui_kit::test]
+fn encrypted_gta_v_archive_uses_a_local_game_key(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let (file, key) = crate::rpf::tests::sample_rpf_encrypted();
+    fs::write(temp.path().join("demo/assets/pack.rpf"), file).unwrap();
+    let mut exe = vec![0u8; 2048];
+    exe[512..544].copy_from_slice(&key);
+    fs::write(temp.path().join("GTA5.exe"), exe).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-section").is_some());
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("rpf-view").is_some());
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        assert!(surface.error.is_none());
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        assert_eq!(archive.header.version, crate::rpf::RPF7_MAGIC);
+        assert_eq!(archive.entries[2].name, "hello.txt");
+        assert_eq!(archive.entries[3].name, "tex.ytd");
+    });
+    view.update(|window, cx| window.click("rpf-close", cx));
+}
+
+#[gpui_kit::test]
+fn encrypted_red_dead_redemption_archive_without_a_game_says_so(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let (file, _) = crate::rpf::tests::sample_rpf6_encrypted();
+    fs::write(temp.path().join("demo/assets/rdr.rpf"), file).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/rdr.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        assert!(surface.archive.is_none());
+        assert_eq!(
+            surface.error.as_deref(),
+            Some(crate::i18n::t("rpf.key_missing").as_str())
+        );
+    });
+    view.update(|window, cx| window.click("rpf-close", cx));
 }
 
 #[gpui_kit::test]

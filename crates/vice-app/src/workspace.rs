@@ -3434,6 +3434,7 @@ impl Shell {
         let headers = state.result.as_ref()?.as_ref().ok()?;
         let header = headers.rpf.as_ref()?;
         let encryption = rpf::encryption_name(header.encryption);
+        let decryptable = rpf::is_decryptable(header);
         let body = if rpf::is_readable(header) {
             div()
                 .flex()
@@ -3460,9 +3461,32 @@ impl Shell {
                     |shell, window, cx| shell.open_archive(window, cx),
                 ))
                 .into_any_element()
+        } else if decryptable {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .whitespace_normal()
+                        .child(tf(
+                            "props.archive_decrypt_hint",
+                            &[("encryption", encryption.as_str())],
+                        )),
+                )
+                .child(command(
+                    "open-rpf",
+                    IconName::KeyRound,
+                    t("props.archive_decrypt"),
+                    cx,
+                    |shell, window, cx| shell.open_archive(window, cx),
+                ))
+                .into_any_element()
         } else if matches!(
             header.version,
-            rpf::RPF7_MAGIC | rpf::RPF2_MAGIC | rpf::RPF3_MAGIC
+            rpf::RPF7_MAGIC | rpf::RPF2_MAGIC | rpf::RPF3_MAGIC | rpf::RPF6_MAGIC
         ) {
             div()
                 .text_color(ink.warning)

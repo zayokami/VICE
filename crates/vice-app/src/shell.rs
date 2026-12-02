@@ -1,6 +1,7 @@
 mod feedback;
 use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
+use crate::game_keys;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
@@ -80,6 +81,7 @@ enum YtdLoadError {
 enum RpfLoadError {
     Read(std::io::Error),
     TooLarge,
+    NoKey,
     Parse(RpfError),
 }
 
@@ -115,6 +117,7 @@ fn rpf_error_text(error: RpfLoadError) -> String {
     match error {
         RpfLoadError::Read(error) => read_reason(&error),
         RpfLoadError::TooLarge => t("rpf.too_large"),
+        RpfLoadError::NoKey => t("rpf.key_missing"),
         RpfLoadError::Parse(RpfError::NotRpf7) => t("rpf.not_rpf"),
         RpfLoadError::Parse(RpfError::Incomplete) => t("rpf.incomplete"),
         RpfLoadError::Parse(RpfError::Encrypted(encryption)) => {
@@ -124,6 +127,94 @@ fn rpf_error_text(error: RpfLoadError) -> String {
         RpfLoadError::Parse(RpfError::Unsupported(_)) => t("rpf.unsupported"),
         RpfLoadError::Parse(RpfError::Malformed(reason)) => tf("rpf.failed", &[("reason", reason)]),
     }
+}
+
+/// Encrypted RPF files keep their key in a game executable. Reading a local
+/// executable is the only source VICE accepts; no key is stored or shipped.
+const MAX_GAME_EXE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn archive_key_from_local_game(
+    project: &Project,
+    last_game: Option<&Path>,
+    header: &RpfHeader,
+    toc: &[u8],
+) -> Result<[u8; game_keys::KEY_BYTES], RpfLoadError> {
+    let (executables, layout, probe_start) = match header.version {
+        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => (
+            &["gtaiv.exe", "eflc.exe"][..],
+            game_keys::KeyLayout::Rpf2,
+            0x800,
+        ),
+        rpf::RPF6_MAGIC => (&["rdr.exe"][..], game_keys::KeyLayout::Rpf6, 16),
+        rpf::RPF7_MAGIC if header.encryption == rpf::ENCRYPTION_AES => {
+            (&["gta5.exe"][..], game_keys::KeyLayout::Rpf7Aes, 16)
+        }
+        _ => return Err(RpfLoadError::Parse(RpfError::Encrypted(header.encryption))),
+    };
+    let probe = toc
+        .get(probe_start..)
+        .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+    if probe.len() < 32 {
+        return Err(RpfLoadError::Parse(RpfError::Incomplete));
+    }
+    for path in game_executable_candidates(project, last_game, executables) {
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_GAME_EXE_BYTES {
+            continue;
+        }
+        let Ok(exe) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some(key) = game_keys::find_key(&exe, probe, header.entries, layout) {
+            return Ok(key);
+        }
+    }
+    Err(RpfLoadError::NoKey)
+}
+
+fn game_executable_candidates(
+    project: &Project,
+    last_game: Option<&Path>,
+    names: &[&str],
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(last) = last_game {
+        dirs.push(last.to_owned());
+    }
+    let mut current = Some(project.root.as_path());
+    for _ in 0..4 {
+        let Some(dir) = current else {
+            break;
+        };
+        dirs.push(dir.to_owned());
+        current = dir.parent();
+    }
+    dirs.sort();
+    dirs.dedup();
+
+    let mut executables = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if names
+                .iter()
+                .any(|name| file_name.eq_ignore_ascii_case(name))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                let path = entry.path();
+                if !executables.contains(&path) {
+                    executables.push(path);
+                }
+            }
+        }
+    }
+    executables
 }
 
 /// Whether the selected folder contains the executable of the chosen game.
@@ -2264,6 +2355,7 @@ impl Shell {
         });
         window.focus(&focus, cx);
         cx.notify();
+        let last_game = self.prefs.last_game_directory.clone();
         let read = cx.background_executor().spawn(async move {
             let head = project
                 .read_asset_range(&path, 0, 64)
@@ -2280,10 +2372,91 @@ impl Shell {
             if need > rpf::MAX_TOC_BYTES {
                 return Err(RpfLoadError::TooLarge);
             }
-            let toc = project
+            let mut toc = project
                 .read_asset_range(&path, 0, need as usize)
                 .map_err(RpfLoadError::Read)?;
-            rpf::parse(&toc.bytes).map_err(RpfLoadError::Parse)
+            if rpf::is_decryptable(&header) {
+                let mut key = archive_key_from_local_game(
+                    &project,
+                    last_game.as_deref(),
+                    &header,
+                    &toc.bytes,
+                )?;
+                let debug = match header.version {
+                    rpf::RPF6_MAGIC => {
+                        let body = toc
+                            .bytes
+                            .get_mut(16..)
+                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                        game_keys::decrypt_archive(body, &key, game_keys::KeyLayout::Rpf6);
+                        if header.debug_offset != 0 {
+                            let mut debug = project
+                                .read_asset_range(
+                                    &path,
+                                    header.debug_offset,
+                                    rpf::MAX_RPF6_NAMES as usize,
+                                )
+                                .map_err(RpfLoadError::Read)?
+                                .bytes;
+                            game_keys::decrypt_archive(
+                                &mut debug,
+                                &key,
+                                game_keys::KeyLayout::Rpf6,
+                            );
+                            Some(debug)
+                        } else {
+                            None
+                        }
+                    }
+                    rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => {
+                        let body = toc
+                            .bytes
+                            .get_mut(0x800..)
+                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                        game_keys::decrypt_archive(body, &key, game_keys::KeyLayout::Rpf2);
+                        None
+                    }
+                    rpf::RPF7_MAGIC => {
+                        let entries_start = 16usize;
+                        let entries_size = (header.entries as usize)
+                            .checked_mul(16)
+                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                        let names_start = entries_start
+                            .checked_add(entries_size)
+                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                        let names_end = names_start
+                            .checked_add(header.size as usize)
+                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                        let entry_bytes = toc
+                            .bytes
+                            .get_mut(entries_start..names_start)
+                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                        game_keys::decrypt_archive(
+                            entry_bytes,
+                            &key,
+                            game_keys::KeyLayout::Rpf7Aes,
+                        );
+                        let name_bytes = toc
+                            .bytes
+                            .get_mut(names_start..names_end)
+                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                        game_keys::decrypt_archive(name_bytes, &key, game_keys::KeyLayout::Rpf7Aes);
+                        None
+                    }
+                    _ => None,
+                };
+                key.fill(0);
+                return rpf::parse_decrypted(&toc.bytes, debug.as_deref())
+                    .map_err(RpfLoadError::Parse);
+            }
+            if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
+                let debug = project
+                    .read_asset_range(&path, header.debug_offset, rpf::MAX_RPF6_NAMES as usize)
+                    .map_err(RpfLoadError::Read)?;
+                rpf::parse_with_debug(&toc.bytes, Some(&debug.bytes)).map_err(RpfLoadError::Parse)
+            } else {
+                rpf::parse(&toc.bytes).map_err(RpfLoadError::Parse)
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = read.await;

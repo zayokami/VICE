@@ -1,17 +1,27 @@
-//! Read-only RPF parsing for GTA V (RPF7) and GTA IV (RPF2/RPF3) archives
-//! whose table of contents is not encrypted. Entry data is not read here; the
-//! browser only needs names, sizes, and offsets.
+//! Read-only RPF parsing for GTA V (RPF7), GTA IV (RPF2/RPF3), and Red Dead
+//! Redemption (RPF6) archives whose table of contents is not encrypted. Entry
+//! data is not read here; the browser only needs names, sizes, and offsets.
 
 use gpui_kit::{FocusHandle, UniformListScrollHandle};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use vice_core::resource_size_from_flags;
 
-pub const RPF2_MAGIC: u32 = 0x5250_4632;
-pub const RPF3_MAGIC: u32 = 0x5250_4633;
+pub const RPF0_MAGIC: u32 = 0x3046_5052;
+pub const RPF2_MAGIC: u32 = 0x3246_5052;
+pub const RPF3_MAGIC: u32 = 0x3346_5052;
+pub const RPF4_MAGIC: u32 = 0x3446_5052;
+pub const RPF6_MAGIC: u32 = 0x3646_5052;
 pub const RPF7_MAGIC: u32 = 0x5250_4637;
+pub const RPF8_MAGIC: u32 = 0x5250_4638;
+/// RPF6 keeps its debug names after the file data, so a browser reads that
+/// table separately from the TOC prefix.
+pub const MAX_RPF6_NAMES: u64 = 8 * 1024 * 1024;
 const DIRECTORY_TAG: u32 = 0x7FFF_FF00;
 const ENCRYPTION_NONE: u32 = 0;
 const ENCRYPTION_OPEN: u32 = 0x4E45_504F;
+pub const ENCRYPTION_AES: u32 = 0x0FFF_FFF9;
+pub const ENCRYPTION_NG: u32 = 0x0FEF_FFFF;
 /// Caps for malformed tables; real archives stay far below these.
 const MAX_ENTRIES: u32 = 1_000_000;
 const MAX_NAMES: u32 = 64 * 1024 * 1024;
@@ -25,6 +35,8 @@ pub struct RpfHeader {
     /// RPF7 names blob length; the whole table of contents for RPF2/3.
     pub size: u32,
     pub encryption: u32,
+    /// RPF6 byte offset of its debug name table.
+    pub debug_offset: u64,
 }
 
 #[derive(Debug)]
@@ -69,19 +81,29 @@ pub fn parse_header(head: &[u8]) -> Option<RpfHeader> {
                 size: u32_at(head, 4),
                 entries: u32_at(head, 8),
                 encryption: u32_at(head, 16),
+                debug_offset: 0,
             })
         }
+        RPF6_MAGIC => Some(RpfHeader {
+            version,
+            entries: u32::from_be_bytes(head[4..8].try_into().ok()?),
+            size: 0,
+            encryption: u32::from_be_bytes(head[12..16].try_into().ok()?),
+            debug_offset: u64::from(u32::from_be_bytes(head[8..12].try_into().ok()?)) * 8,
+        }),
         RPF7_MAGIC => Some(RpfHeader {
             version,
             entries: u32_at(head, 4),
             size: u32_at(head, 8),
             encryption: u32_at(head, 12),
+            debug_offset: 0,
         }),
-        0x5250_4630..=0x5250_4639 => Some(RpfHeader {
+        RPF0_MAGIC | RPF4_MAGIC | RPF8_MAGIC | 0x5250_4639 => Some(RpfHeader {
             version,
             entries: 0,
             size: 0,
             encryption: 0,
+            debug_offset: 0,
         }),
         _ => None,
     }
@@ -95,6 +117,10 @@ pub fn toc_length(header: &RpfHeader) -> Option<u64> {
             .checked_add(u64::from(header.entries).checked_mul(16)?)?
             .checked_add(u64::from(header.size)),
         RPF2_MAGIC | RPF3_MAGIC => 0x800u64.checked_add(u64::from(header.size)),
+        RPF6_MAGIC => {
+            let toc = u64::from(header.entries).checked_mul(20)?;
+            16u64.checked_add(toc.checked_add(15)? & !15)
+        }
         _ => None,
     }
 }
@@ -103,8 +129,8 @@ pub fn encryption_name(encryption: u32) -> String {
     match encryption {
         ENCRYPTION_NONE => "None".into(),
         ENCRYPTION_OPEN => "OPEN".into(),
-        0x0FFF_FFF9 => "AES".into(),
-        0x0FEF_FFFF => "NG".into(),
+        ENCRYPTION_AES | 0xFFFF_FFFD | 0xFFFF_FFFF => "AES".into(),
+        ENCRYPTION_NG => "NG".into(),
         _ => format!("0x{encryption:08X}"),
     }
 }
@@ -112,7 +138,16 @@ pub fn encryption_name(encryption: u32) -> String {
 pub fn is_readable(header: &RpfHeader) -> bool {
     match header.version {
         RPF7_MAGIC => matches!(header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN),
-        RPF2_MAGIC | RPF3_MAGIC => header.encryption == 0,
+        RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC => header.encryption == 0,
+        _ => false,
+    }
+}
+
+/// Whether a key read from a local game executable can unlock this archive.
+pub fn is_decryptable(header: &RpfHeader) -> bool {
+    match header.version {
+        RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC => header.encryption != 0,
+        RPF7_MAGIC => header.encryption == ENCRYPTION_AES,
         _ => false,
     }
 }
@@ -137,17 +172,17 @@ pub enum RpfEntryKind {
     Binary {
         packed_size: u32,
         unpacked_size: u32,
-        /// Archive block offset, ready for extraction.
+        /// Archive byte offset, ready for extraction.
         #[allow(dead_code)]
-        offset: u32,
+        offset: u64,
         encrypted: bool,
     },
     Resource {
         packed_size: u32,
         size: u32,
-        /// Archive block offset, ready for extraction.
+        /// Archive byte offset, ready for extraction.
         #[allow(dead_code)]
-        offset: u32,
+        offset: u64,
         system_flags: u32,
         graphics_flags: u32,
     },
@@ -186,18 +221,44 @@ impl RpfEntry {
 }
 
 /// Parses the header, entries, and names blob. `toc` may contain trailing
-/// bytes; only the declared table of contents is read.
+/// bytes; only the declared table of contents is read. For RPF6 this requires
+/// the debug name table to follow the entries in the same slice.
 pub fn parse(toc: &[u8]) -> Result<RpfArchive, RpfError> {
     let header = parse_header(toc).ok_or(RpfError::NotRpf7)?;
     match header.version {
-        RPF7_MAGIC => parse_rpf7(toc, header),
-        RPF2_MAGIC | RPF3_MAGIC => parse_rpf2(toc, header),
+        RPF7_MAGIC => parse_rpf7(toc, header, false),
+        RPF2_MAGIC | RPF3_MAGIC => parse_rpf2(toc, header, false),
+        RPF6_MAGIC => parse_rpf6(toc, header),
         _ => Err(RpfError::Unsupported(header.version)),
     }
 }
 
-fn parse_rpf7(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
-    if !matches!(header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
+/// Parses an archive whose RPF6 debug name table was read separately from the
+/// TOC prefix. Other versions ignore `debug`.
+pub fn parse_with_debug(toc: &[u8], debug: Option<&[u8]>) -> Result<RpfArchive, RpfError> {
+    let header = parse_header(toc).ok_or(RpfError::NotRpf7)?;
+    if header.version == RPF6_MAGIC {
+        parse_rpf6_with(toc, header, debug, false)
+    } else {
+        parse(toc)
+    }
+}
+
+/// Parses an archive whose table of contents and names were decrypted with a
+/// key read from a local game executable. `debug` is the separately read RPF6
+/// name table; other versions ignore it.
+pub fn parse_decrypted(toc: &[u8], debug: Option<&[u8]>) -> Result<RpfArchive, RpfError> {
+    let header = parse_header(toc).ok_or(RpfError::NotRpf7)?;
+    match header.version {
+        RPF7_MAGIC => parse_rpf7(toc, header, true),
+        RPF2_MAGIC | RPF3_MAGIC => parse_rpf2(toc, header, true),
+        RPF6_MAGIC => parse_rpf6_with(toc, header, debug, true),
+        _ => Err(RpfError::Unsupported(header.version)),
+    }
+}
+
+fn parse_rpf7(toc: &[u8], header: RpfHeader, decrypted: bool) -> Result<RpfArchive, RpfError> {
+    if !decrypted && !matches!(header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
         return Err(RpfError::Encrypted(header.encryption));
     }
     if header.entries == 0 || header.entries > MAX_ENTRIES || header.size > MAX_NAMES {
@@ -239,7 +300,7 @@ fn parse_rpf7(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
             RpfEntryKind::Binary {
                 packed_size,
                 unpacked_size,
-                offset,
+                offset: u64::from(offset),
                 encrypted: encryption == 1,
             }
         } else {
@@ -254,7 +315,7 @@ fn parse_rpf7(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
             RpfEntryKind::Resource {
                 packed_size,
                 size,
-                offset,
+                offset: u64::from(offset),
                 system_flags,
                 graphics_flags,
             }
@@ -269,8 +330,8 @@ fn parse_rpf7(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
     Ok(RpfArchive { header, entries })
 }
 
-fn parse_rpf2(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
-    if header.encryption != 0 {
+fn parse_rpf2(toc: &[u8], header: RpfHeader, decrypted: bool) -> Result<RpfArchive, RpfError> {
+    if !decrypted && header.encryption != 0 {
         return Err(RpfError::Encrypted(header.encryption));
     }
     if header.entries == 0 || header.entries > MAX_ENTRIES || header.size > MAX_NAMES {
@@ -301,11 +362,11 @@ fn parse_rpf2(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
         let offset_flags = u32_at(raw, 8);
         let flags = u32_at(raw, 12);
         let is_dir = offset_flags & 0x8000_0000 != 0;
-        let is_resource = flags & 0x8000_0000 != 0;
+        let is_resource = flags & 0xC000_0000 == 0xC000_0000;
         let kind = if is_dir {
             RpfEntryKind::Directory {
                 first: (offset_flags & 0x7FFF_FFFF) as usize,
-                count: (flags & 0x3FFF_FFFF) as usize,
+                count: (flags & 0x0FFF_FFFF) as usize,
             }
         } else if is_resource {
             let resource_flags = flags & 0x3FFF_FFFF;
@@ -315,16 +376,16 @@ fn parse_rpf2(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
             RpfEntryKind::Resource {
                 packed_size: size,
                 size: system_size.saturating_add(graphics_size),
-                offset: offset_flags & 0x7FFF_FF00,
+                offset: u64::from(offset_flags & 0x7FFF_FF00),
                 system_flags: system_size,
                 graphics_flags: graphics_size,
             }
         } else {
             let compressed = flags & 0x4000_0000 != 0;
             RpfEntryKind::Binary {
-                packed_size: if compressed { flags & 0x00FF_FFFF } else { 0 },
+                packed_size: if compressed { flags & 0xBFFF_FFFF } else { 0 },
                 unpacked_size: size,
-                offset: offset_flags & 0x7FFF_FFFF,
+                offset: u64::from(offset_flags & 0x7FFF_FFFF),
                 encrypted: false,
             }
         };
@@ -332,6 +393,134 @@ fn parse_rpf2(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
             format!("{name_offset:08X}")
         } else {
             name_at(names, name_offset as usize)?
+        };
+        entries.push(RpfEntry {
+            name,
+            parent: None,
+            kind,
+        });
+    }
+    link_tree(&mut entries)?;
+    Ok(RpfArchive { header, entries })
+}
+
+fn parse_rpf6(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
+    let count = header.entries as usize;
+    let debug = if header.debug_offset != 0 {
+        usize::try_from(header.debug_offset)
+            .ok()
+            .and_then(|start| toc.get(start..))
+            .filter(|debug| debug.len() >= count.saturating_mul(8))
+    } else {
+        None
+    };
+    parse_rpf6_with(toc, header, debug, false)
+}
+
+/// `debug` holds the per-entry 8-byte slots followed by their NUL-terminated
+/// names. Without it, entries are named by their hash.
+fn parse_rpf6_with(
+    toc: &[u8],
+    header: RpfHeader,
+    debug: Option<&[u8]>,
+    decrypted: bool,
+) -> Result<RpfArchive, RpfError> {
+    if !decrypted && header.encryption != 0 {
+        return Err(RpfError::Encrypted(header.encryption));
+    }
+    if header.entries == 0 || header.entries > MAX_ENTRIES {
+        return Err(RpfError::Malformed("the table of contents is too large"));
+    }
+    let count = header.entries as usize;
+    let entries_start = 16usize;
+    let entries_end = entries_start
+        .checked_add(
+            count
+                .checked_mul(20)
+                .ok_or(RpfError::Malformed("the table of contents is too large"))?,
+        )
+        .ok_or(RpfError::Incomplete)?;
+    let entries_data = toc
+        .get(entries_start..entries_end)
+        .ok_or(RpfError::Incomplete)?;
+    let debug_entries_len = count
+        .checked_mul(8)
+        .ok_or(RpfError::Malformed("the table of contents is too large"))?;
+    let debug = debug.filter(|debug| debug.len() >= debug_entries_len);
+    let names = debug.map(|debug| {
+        let mut names = HashMap::new();
+        for name in debug[debug_entries_len..].split(|byte| *byte == 0) {
+            if name.is_empty()
+                || name.len() > 260
+                || !name.iter().all(|byte| (0x20..=0x7E).contains(byte))
+            {
+                continue;
+            }
+            let name = String::from_utf8_lossy(name).into_owned();
+            names.entry(joaat(&name)).or_insert(name);
+        }
+        names
+    });
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let raw = &entries_data[index * 20..index * 20 + 20];
+        let name_hash = be_u32_at(raw, 0);
+        let on_disk_size = be_u32_at(raw, 4) & 0x0FFF_FFFF;
+        let offset_flags = be_u32_at(raw, 8);
+        let size_flags = be_u32_at(raw, 12);
+        let ext_flags = be_u32_at(raw, 16);
+        let is_dir = offset_flags & 0x8000_0000 != 0;
+        let is_resource = size_flags & 0x8000_0000 != 0;
+        let extended = ext_flags & 0x8000_0000 != 0;
+        let compressed = !extended && size_flags & 0x4000_0000 != 0;
+        let kind = if is_dir {
+            RpfEntryKind::Directory {
+                first: (offset_flags & 0x7FFF_FFFF) as usize,
+                count: (size_flags & 0x0FFF_FFFF) as usize,
+            }
+        } else if is_resource {
+            let has_ext = extended;
+            let system_size = if has_ext {
+                u64::from(ext_flags & 0x3FFF) << 12
+            } else {
+                u64::from(size_flags & 0x7FF) << (((size_flags >> 11) & 0xF) + 8)
+            };
+            let graphics_size = if has_ext {
+                u64::from((ext_flags >> 14) & 0x3FFF) << 12
+            } else {
+                u64::from((size_flags >> 15) & 0x7FF) << (((size_flags >> 26) & 0xF) + 8)
+            };
+            let system_size = system_size.min(u32::MAX as u64) as u32;
+            let graphics_size = graphics_size.min(u32::MAX as u64) as u32;
+            RpfEntryKind::Resource {
+                packed_size: on_disk_size,
+                size: system_size.saturating_add(graphics_size),
+                offset: u64::from(offset_flags & 0x7FFF_FF00) << 3,
+                system_flags: system_size,
+                graphics_flags: graphics_size,
+            }
+        } else {
+            RpfEntryKind::Binary {
+                packed_size: if compressed { on_disk_size } else { 0 },
+                unpacked_size: if compressed {
+                    size_flags & 0x3FFF_FFFF
+                } else {
+                    on_disk_size
+                },
+                offset: u64::from(offset_flags & 0x7FFF_FFFF) << 3,
+                encrypted: false,
+            }
+        };
+        // RPF6 debug names are a NUL-separated pool matched by name hash, not
+        // a table indexed by each entry's stored offset.
+        let name = if index == 0 {
+            String::new()
+        } else {
+            names
+                .as_ref()
+                .and_then(|names| names.get(&name_hash))
+                .cloned()
+                .unwrap_or_else(|| format!("{name_hash:08X}"))
         };
         entries.push(RpfEntry {
             name,
@@ -395,6 +584,23 @@ fn u64_at(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
+fn be_u32_at(data: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+/// Jenkins one-at-a-time, as used for RPF6 names (case-insensitive).
+fn joaat(text: &str) -> u32 {
+    let mut hash = 0u32;
+    for byte in text.bytes() {
+        hash = hash.wrapping_add(u32::from(byte.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash.wrapping_add(hash << 15)
+}
+
 /// The open archive surface. `archive` and `error` are both empty while the
 /// table of contents is read.
 pub struct RpfSurface {
@@ -456,6 +662,10 @@ pub(crate) mod tests {
 
     fn put_u32(data: &mut [u8], offset: usize, value: u32) {
         data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_be_u32(data: &mut [u8], offset: usize, value: u32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
     }
 
     fn put_u64(data: &mut [u8], offset: usize, value: u64) {
@@ -553,7 +763,7 @@ pub(crate) mod tests {
         put_u32(&mut entries, 32, 11);
         put_u32(&mut entries, 36, 32);
         put_u32(&mut entries, 40, 0x2000);
-        put_u32(&mut entries, 44, 0x8000_8002);
+        put_u32(&mut entries, 44, 0xC000_8002);
 
         let mut file = Vec::new();
         file.extend_from_slice(&RPF2_MAGIC.to_le_bytes());
@@ -584,6 +794,221 @@ pub(crate) mod tests {
         assert_eq!(archive.entries[2].size(), Some(32));
         assert_eq!(archive.entries[2].unpacked_size(), Some(768));
         assert_eq!(sorted_children(&archive, 0), vec![1, 2]);
+    }
+
+    pub(crate) fn sample_rpf6() -> Vec<u8> {
+        // Entry 0 is the root; entry 1 is a folder holding entry 3. The names
+        // pool is unordered and the per-entry slots point nowhere: names are
+        // matched by their hash, as in real RPF6 archives.
+        let names = b"\0hello.txt\0folder\0tex.wtd\0";
+        let debug_offset = 0x800u32;
+        let mut entries = vec![0u8; 4 * 20];
+        put_be_u32(&mut entries, 0, 0);
+        put_be_u32(&mut entries, 8, 0x8000_0001);
+        put_be_u32(&mut entries, 12, 2);
+        put_be_u32(&mut entries, 20, joaat("folder"));
+        put_be_u32(&mut entries, 28, 0x8000_0003);
+        put_be_u32(&mut entries, 32, 1);
+        // 2: tex.wtd resource, 32 packed bytes, 512 + 256 uncompressed.
+        put_be_u32(&mut entries, 40, joaat("tex.wtd"));
+        put_be_u32(&mut entries, 44, 32);
+        put_be_u32(&mut entries, 48, 0x2000 >> 3);
+        put_be_u32(&mut entries, 52, 0x8000_8002);
+        // 3: stored hello.txt at byte offset 0x3000.
+        put_be_u32(&mut entries, 60, joaat("hello.txt"));
+        put_be_u32(&mut entries, 64, 5);
+        put_be_u32(&mut entries, 68, 0x3000 >> 3);
+        put_be_u32(&mut entries, 72, 0);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&RPF6_MAGIC.to_le_bytes());
+        file.extend_from_slice(&4u32.to_be_bytes());
+        file.extend_from_slice(&(debug_offset / 8).to_be_bytes());
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.extend_from_slice(&entries);
+        file.resize(debug_offset as usize, 0);
+        for _ in 0..4 {
+            file.extend_from_slice(&u32::MAX.to_be_bytes());
+            file.extend_from_slice(&0u32.to_be_bytes());
+        }
+        file.extend_from_slice(names);
+        file
+    }
+
+    #[test]
+    fn parses_red_dead_redemption_rpf6_names_and_sizes() {
+        assert_eq!(joaat("hello.txt"), 0x714A_3238);
+        let file = sample_rpf6();
+        assert_eq!(&file[..4], b"RPF6");
+        let header = parse_header(&file).unwrap();
+        assert_eq!(header.version, RPF6_MAGIC);
+        assert_eq!(header.entries, 4);
+        assert_eq!(header.debug_offset, 0x800);
+        assert!(is_readable(&header));
+        assert_eq!(toc_length(&header), Some(16 + 4 * 20));
+        // The shell reads the debug names from their own offset, after the data.
+        let archive = parse_with_debug(&file[..96], Some(&file[0x800..])).unwrap();
+        assert_eq!(parse(&file).unwrap().entries[2].name, "tex.wtd");
+        assert_eq!(archive.entries[1].name, "folder");
+        assert_eq!(archive.entries[2].name, "tex.wtd");
+        assert_eq!(archive.entries[3].name, "hello.txt");
+        assert_eq!(archive.entries[2].size(), Some(32));
+        assert_eq!(archive.entries[2].unpacked_size(), Some(768));
+        assert_eq!(archive.entries[3].size(), Some(5));
+        assert!(matches!(
+            archive.entries[2].kind,
+            RpfEntryKind::Resource { offset: 0x2000, .. }
+        ));
+        assert!(matches!(
+            archive.entries[3].kind,
+            RpfEntryKind::Binary { offset: 0x3000, .. }
+        ));
+        assert_eq!(sorted_children(&archive, 0), vec![1, 2]);
+        assert_eq!(sorted_children(&archive, 1), vec![3]);
+        assert_eq!(inner_path(&archive, 3), "/folder/hello.txt");
+    }
+
+    pub(crate) fn sample_rpf6_encrypted() -> (Vec<u8>, [u8; 32]) {
+        let mut file = sample_rpf6();
+        let key = crate::game_keys::test_key();
+        file[12..16].copy_from_slice(&0xFFFF_FFFDu32.to_be_bytes());
+        crate::game_keys::encrypt_aes(&mut file[16..96], &key, 16);
+        let debug_start = 0x800;
+        let aligned = (file.len() - debug_start) & !15;
+        crate::game_keys::encrypt_aes(&mut file[debug_start..debug_start + aligned], &key, 16);
+        (file, key)
+    }
+
+    #[test]
+    fn decrypts_an_rpf6_toc_with_a_key_from_the_executable() {
+        let (mut file, key) = sample_rpf6_encrypted();
+        assert!(matches!(parse(&file), Err(RpfError::Encrypted(_))));
+
+        let header = parse_header(&file).unwrap();
+        let mut exe = vec![0u8; 2048];
+        exe[512..512 + 32].copy_from_slice(&key);
+        let found = crate::game_keys::find_key(
+            &exe,
+            &file[16..],
+            header.entries,
+            crate::game_keys::KeyLayout::Rpf6,
+        )
+        .expect("the key");
+        crate::game_keys::decrypt_archive(
+            &mut file[16..96],
+            &found,
+            crate::game_keys::KeyLayout::Rpf6,
+        );
+        let debug_start = 0x800;
+        let aligned = (file.len() - debug_start) & !15;
+        crate::game_keys::decrypt_archive(
+            &mut file[debug_start..debug_start + aligned],
+            &found,
+            crate::game_keys::KeyLayout::Rpf6,
+        );
+
+        let archive = parse_decrypted(&file, Some(&file[0x800..])).unwrap();
+        assert_eq!(archive.entries[1].name, "folder");
+        assert_eq!(archive.entries[2].name, "tex.wtd");
+        assert_eq!(archive.entries[3].name, "hello.txt");
+    }
+
+    pub(crate) fn sample_rpf2_encrypted() -> (Vec<u8>, [u8; 32]) {
+        let mut file = sample_rpf2();
+        let key = crate::game_keys::test_key();
+        file[16..20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let size = u32_at(&file, 4) as usize;
+        let full = size & !15;
+        crate::game_keys::encrypt_aes(&mut file[0x800..0x800 + full], &key, 16);
+        (file, key)
+    }
+
+    #[test]
+    fn decrypts_a_gta_iv_toc_with_a_key_from_the_executable() {
+        let (mut file, key) = sample_rpf2_encrypted();
+        assert!(matches!(parse(&file), Err(RpfError::Encrypted(_))));
+
+        let header = parse_header(&file).unwrap();
+        assert!(is_decryptable(&header));
+        let mut exe = vec![0u8; 2048];
+        exe[512..512 + 32].copy_from_slice(&key);
+        let found = crate::game_keys::find_key(
+            &exe,
+            &file[0x800..],
+            header.entries,
+            crate::game_keys::KeyLayout::Rpf2,
+        )
+        .expect("the key");
+        crate::game_keys::decrypt_archive(
+            &mut file[0x800..],
+            &found,
+            crate::game_keys::KeyLayout::Rpf2,
+        );
+
+        let archive = parse_decrypted(&file, None).unwrap();
+        assert_eq!(archive.entries[1].name, "hello.txt");
+        assert_eq!(archive.entries[2].name, "tex.wtd");
+    }
+
+    pub(crate) fn sample_rpf_encrypted() -> (Vec<u8>, [u8; 32]) {
+        let mut file = sample_rpf();
+        let key = crate::game_keys::test_key();
+        file[12..16].copy_from_slice(&ENCRYPTION_AES.to_le_bytes());
+        let entries = u32_at(&file, 4) as usize;
+        let names = u32_at(&file, 8) as usize;
+        let entries_start = 16;
+        let names_start = entries_start + entries * 16;
+        crate::game_keys::encrypt_aes(&mut file[entries_start..names_start], &key, 1);
+        crate::game_keys::encrypt_aes(&mut file[names_start..names_start + names], &key, 1);
+        (file, key)
+    }
+
+    #[test]
+    fn decrypts_a_gta_v_toc_with_a_key_from_the_executable() {
+        let (mut file, key) = sample_rpf_encrypted();
+        assert!(matches!(parse(&file), Err(RpfError::Encrypted(_))));
+
+        let header = parse_header(&file).unwrap();
+        assert!(is_decryptable(&header));
+        let entries = header.entries as usize;
+        let names = header.size as usize;
+        let entries_start = 16;
+        let names_start = entries_start + entries * 16;
+        let mut exe = vec![0u8; 2048];
+        exe[512..512 + 32].copy_from_slice(&key);
+        let found = crate::game_keys::find_key(
+            &exe,
+            &file[entries_start..],
+            header.entries,
+            crate::game_keys::KeyLayout::Rpf7Aes,
+        )
+        .expect("the key");
+        crate::game_keys::decrypt_archive(
+            &mut file[entries_start..names_start],
+            &found,
+            crate::game_keys::KeyLayout::Rpf7Aes,
+        );
+        crate::game_keys::decrypt_archive(
+            &mut file[names_start..names_start + names],
+            &found,
+            crate::game_keys::KeyLayout::Rpf7Aes,
+        );
+
+        let archive = parse_decrypted(&file, None).unwrap();
+        assert_eq!(archive.entries[2].name, "hello.txt");
+        assert_eq!(archive.entries[3].name, "tex.ytd");
+    }
+
+    #[test]
+    fn rpf6_without_debug_names_falls_back_to_hashes_and_refuses_encryption() {
+        let mut file = sample_rpf6();
+        file[8..12].copy_from_slice(&0u32.to_be_bytes());
+        let archive = parse(&file).unwrap();
+        assert_eq!(archive.entries[2].name, format!("{:08X}", joaat("tex.wtd")));
+
+        let mut encrypted = sample_rpf6();
+        encrypted[12..16].copy_from_slice(&1u32.to_be_bytes());
+        assert!(matches!(parse(&encrypted), Err(RpfError::Encrypted(1))));
     }
 
     #[test]

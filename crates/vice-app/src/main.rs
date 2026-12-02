@@ -3,6 +3,7 @@
 mod browser;
 mod checksum;
 mod editor;
+mod game_keys;
 mod game_watch;
 mod hex;
 mod i18n;

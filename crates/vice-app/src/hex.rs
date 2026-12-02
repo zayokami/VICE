@@ -32,8 +32,11 @@ pub enum Signature {
 }
 
 pub fn signature(head: &[u8]) -> Option<Signature> {
-    // RAGE packages store the magic little-endian, so "RPF7" reads as "7FPR".
+    // RPF7 and RPF8 store the reversed tag ("7FPR"); older RPFs spell it out.
     if let [digit @ b'0'..=b'9', b'F', b'P', b'R', ..] = head {
+        return Some(Signature::Rpf(char::from(*digit)));
+    }
+    if let [b'R', b'P', b'F', digit @ b'0'..=b'9', ..] = head {
         return Some(Signature::Rpf(char::from(*digit)));
     }
     if let [b'R', b'S', b'C', digit @ b'0'..=b'9', ..] = head {
@@ -207,6 +210,8 @@ mod tests {
     fn signatures_name_rage_and_common_formats_from_the_header() {
         assert_eq!(signature(b"7FPR\0\0\0\0"), Some(Signature::Rpf('7')));
         assert_eq!(signature(b"2FPR"), Some(Signature::Rpf('2')));
+        assert_eq!(signature(b"RPF2"), Some(Signature::Rpf('2')));
+        assert_eq!(signature(b"RPF6"), Some(Signature::Rpf('6')));
         assert_eq!(signature(b"RSC7\x01\0\0\0"), Some(Signature::Rsc('7')));
         assert_eq!(signature(b"DDS |\0\0\0"), Some(Signature::Dds));
         assert_eq!(

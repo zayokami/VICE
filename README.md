@@ -16,13 +16,13 @@ A project is an ordinary folder of mod files with a small manifest, so you can m
 
 **Other Game** covers any other project folder.
 
-The game you pick is saved in the project manifest. For now every game gets the same workspace: browsing, file properties, SHA-256 checksums, and text editing. VICE doesn't yet read game-specific archive or resource formats.
+The game you pick is saved in the project manifest. Every game gets the same workspace: browsing, file properties, SHA-256 checksums, and text editing, plus the archive and texture formats listed below.
 
 ## Features
 
 - **Browse.** A three-pane workspace: folder tree, file list, and Properties. Sort by name, type, size, or modified time, and filter the current folder by filename.
 - **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand, hash a whole folder and its subfolders into a copyable report, and compare that report with a published checksum manifest.
-- **Archives.** Open unencrypted RPF7 (GTA V Legacy) and RPF2/RPF3 (GTA IV) archives read-only, browse their folders and files, and check entry sizes before extracting them with another tool.
+- **Archives.** Open RPF7 (GTA V Legacy), RPF2/RPF3 (GTA IV), and RPF6 (Red Dead Redemption) archives read-only, browse their folders and files, and check entry sizes before extracting them with another tool. Encrypted GTA IV, GTA V Legacy (AES), and Red Dead Redemption archives can open with a key read from your own local game executable.
 - **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Saving never overwrites a file that changed on disk.
 - **Preview textures.** Select a DDS file to see its dimensions, format, mip count, depth, layers, and cubemap flag, then open it in an explicit preview surface. GTA V Legacy `.ytd` and GTA IV `.wtd` texture dictionaries open as a browsable list with a preview of each texture.
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
@@ -76,7 +76,8 @@ The manifest travels with the project. Preferences and recent projects stay on y
 ### Browse archives
 
 - Selecting a supported `.rpf` adds an **Archive** section to Properties. **Open Archive** lists the archive's folders and files in the centre pane with their sizes, current folder, item count, and encryption type. Click a folder to enter it; use **Up** or **Backspace** to go back, and **Esc** or **Close** to return to the asset list.
-- VICE reads archives whose table of contents is unencrypted: RPF7 with `NONE` or `OPEN` (GTA V Legacy) and RPF2/RPF3 with no encryption tag (GTA IV). RPF3 audio archives list their hashed names. Encrypted GTA IV/GTA V archives and RPF4/RPF6/RPF8 archives (Max Payne 3, Red Dead Redemption, Red Dead Redemption 2, GTA V Enhanced) are recognised but not read yet; their Properties section explains why.
+- VICE reads archives whose table of contents is unencrypted: RPF7 with `NONE` or `OPEN` (GTA V Legacy), RPF2/RPF3 with no encryption tag (GTA IV), and RPF6 with no encryption tag (Red Dead Redemption). RPF3 audio archives list their hashed names, and so do RPF6 entries when their debug name table is unavailable.
+- Encrypted RPF2/RPF3 (GTA IV), RPF7 with AES (GTA V Legacy), and RPF6 (Red Dead Redemption) archives can open from a local game installation. VICE looks for `GTAIV.exe` or `EFLC.exe`, `GTA5.exe`, or `rdr.exe` in the project folder and its parents, and in the last game folder chosen in New Project. It reads the key into memory, decrypts the table of contents and names for that read, and never saves, prints, or transmits the key. If no executable or key is found, the archive surface says so. GTA V NG-encrypted archives and RPF4/RPF8 archives (Max Payne 3, Red Dead Redemption 2, GTA V Enhanced) are recognised but not read yet; their Properties section explains why.
 - Archive browsing is read-only in this version. Entry data, export, and in-archive previews are later steps.
 
 ### Inspect bytes
@@ -167,7 +168,7 @@ VICE is free and open source. If it saves you time, you can support its developm
 
 VICE is an independent, unofficial project. It is not affiliated with, endorsed by, or sponsored by Take-Two Interactive Software, Inc. or Rockstar Games, Inc.
 
-VICE does not include, embed, or redistribute any assets, code, encryption keys, or other material owned by Take-Two Interactive or Rockstar Games. It works only with files that users supply from their own projects and legally obtained game copies.
+VICE does not include, embed, or redistribute any assets, code, encryption keys, or other material owned by Take-Two Interactive or Rockstar Games. It works only with files that users supply from their own projects and legally obtained game copies. To open an encrypted GTA IV, GTA V Legacy, or Red Dead Redemption archive, VICE can read the key from the user's own game executable into memory for that read; it does not save or display the key.
 
 Grand Theft Auto, Red Dead Redemption, Max Payne, RAGE, Rockstar Games, and Take-Two Interactive are trademarks or registered trademarks of their respective owners. They are used here only to identify the games VICE is designed to work with.
 

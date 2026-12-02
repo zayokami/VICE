@@ -1715,7 +1715,7 @@ impl Shell {
         let groups: [(&'static str, usize); 4] = [
             ("about.group.ui", 2),
             ("about.group.icons", 1),
-            ("about.group.crates", 13),
+            ("about.group.crates", 14),
             ("about.group.grammars", 1),
         ];
         let dependencies: [&[(&str, &str)]; 4] = [
@@ -1728,6 +1728,7 @@ impl Shell {
             ],
             &[("Lucide icons", "ISC")],
             &[
+                ("aes", "MIT OR Apache-2.0"),
                 ("anyhow", "MIT OR Apache-2.0"),
                 ("chrono", "MIT OR Apache-2.0"),
                 ("flate2", "MIT OR Apache-2.0"),
