@@ -1264,10 +1264,20 @@ impl Shell {
         } else {
             (None, t("status.local"))
         };
+        let stats = self.scheduler.stats();
+        let activity = (stats.active + stats.queued > 0).then(|| {
+            tf(
+                "status.background",
+                &[
+                    ("running", &stats.active.to_string()),
+                    ("queued", &stats.queued.to_string()),
+                ],
+            )
+        });
         let feedback = match &self.feedback {
             Feedback::Status(key) => t(key),
             _ if self.project.is_none() => t("status.no_project"),
-            _ => String::new(),
+            _ => activity.unwrap_or_default(),
         };
         div()
             .flex_none()

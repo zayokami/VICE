@@ -134,6 +134,10 @@ impl ChunkCache {
         self.chunks.insert(index, chunk);
     }
 
+    pub fn remove(&mut self, index: u64) {
+        self.chunks.remove(&index);
+    }
+
     /// Drops chunks farthest from `near` until at most the cache limit remain.
     pub fn trim(&mut self, near: u64) {
         while self.chunks.len() > CACHED_CHUNKS {

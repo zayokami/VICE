@@ -25,6 +25,7 @@ The game you pick is saved in the project manifest. Every game gets the same wor
 - **Archives.** Open RPF7 (GTA V Legacy), RPF2/RPF3 (GTA IV), and RPF6 (Red Dead Redemption) archives read-only, browse their folders and files, and extract selected files into the project. Encrypted GTA IV, GTA V Legacy (AES), and Red Dead Redemption archives can open with a key read from your own local game executable.
 - **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Saving never overwrites a file that changed on disk.
 - **Preview textures.** Select a DDS file to see its dimensions, format, mip count, depth, layers, and cubemap flag, then open it in an explicit preview surface. GTA V Legacy `.ytd` and GTA IV `.wtd` texture dictionaries open as a browsable list with a preview of each texture.
+- **Responsive.** File reads, archive and key scans, texture previews, checksums, and extraction share one priority scheduler. Opening an archive or starting a preview can cancel lower-priority hashing instead of waiting behind it, and repeated requests replace superseded work.
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
 - **Multilingual.** The interface comes in English, Simplified Chinese, Traditional Chinese, and Russian.
 

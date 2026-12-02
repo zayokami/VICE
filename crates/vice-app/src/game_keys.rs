@@ -52,10 +52,14 @@ pub(crate) fn find_key(
     encrypted_probe: &[u8],
     entries: u32,
     layout: KeyLayout,
+    cancelled: impl Fn() -> bool,
 ) -> Option<[u8; KEY_BYTES]> {
     let head: [u8; 32] = encrypted_probe.get(..32)?.try_into().ok()?;
     let mut plain = [0u8; 32];
-    for window in exe.windows(KEY_BYTES).step_by(4) {
+    for (index, window) in exe.windows(KEY_BYTES).step_by(4).enumerate() {
+        if index & 0x3FF == 0 && cancelled() {
+            return None;
+        }
         if window.iter().all(|byte| *byte == 0) {
             continue;
         }
@@ -161,7 +165,7 @@ mod tests {
             let mut exe = vec![0xA5u8; 2048];
             exe[512..512 + KEY_BYTES].copy_from_slice(&key);
 
-            let found = find_key(&exe, &encrypted, 3, layout).expect("the key");
+            let found = find_key(&exe, &encrypted, 3, layout, || false).expect("the key");
             assert_eq!(found, key);
             decrypt_archive(&mut encrypted, &found, layout);
             assert_eq!(encrypted, plain);
@@ -174,7 +178,20 @@ mod tests {
         for layout in [KeyLayout::Rpf2, KeyLayout::Rpf6, KeyLayout::Rpf7Aes] {
             let mut encrypted = root_head(layout);
             encrypt_aes(&mut encrypted, &test_key(), layout.rounds());
-            assert_eq!(find_key(&exe, &encrypted, 3, layout), None);
+            assert_eq!(find_key(&exe, &encrypted, 3, layout, || false), None);
         }
+    }
+
+    #[test]
+    fn a_cancelled_scan_stops_before_finding_the_key() {
+        let key = test_key();
+        let mut encrypted = root_head(KeyLayout::Rpf6);
+        encrypt_aes(&mut encrypted, &key, 16);
+        let mut exe = vec![0xA5u8; 2048];
+        exe[512..512 + KEY_BYTES].copy_from_slice(&key);
+        assert_eq!(
+            find_key(&exe, &encrypted, 3, KeyLayout::Rpf6, || true),
+            None
+        );
     }
 }

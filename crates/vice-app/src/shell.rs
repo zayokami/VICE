@@ -7,6 +7,7 @@ use crate::i18n::{self, Language, t, tf};
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
 use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, parse_manifest};
 use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
+use crate::scheduler::{CancelToken, Priority, Scheduler, SchedulerConfig};
 use crate::search::{ProjectSearch, SearchIndex};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
 use crate::wtd::{self, WtdError, WtdHeader, WtdSurface};
@@ -18,7 +19,7 @@ use gpui_kit::{
     component::input::{InputEvent, InputState, TextareaState},
     *,
 };
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vice_core::{
@@ -156,6 +157,7 @@ fn archive_key_from_local_game(
     last_game: Option<&Path>,
     header: &RpfHeader,
     toc: &[u8],
+    cancel: &CancelToken,
 ) -> Result<[u8; game_keys::KEY_BYTES], RpfLoadError> {
     let (executables, layout, probe_start) = match header.version {
         rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => (
@@ -176,20 +178,49 @@ fn archive_key_from_local_game(
         return Err(RpfLoadError::Parse(RpfError::Incomplete));
     }
     for path in game_executable_candidates(project, last_game, executables) {
+        if cancel.is_cancelled() {
+            return Err(RpfLoadError::NoKey);
+        }
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
         if !metadata.is_file() || metadata.len() > MAX_GAME_EXE_BYTES {
             continue;
         }
-        let Ok(exe) = std::fs::read(&path) else {
+        let Some(exe) = read_game_executable(&path, cancel) else {
             continue;
         };
-        if let Some(key) = game_keys::find_key(&exe, probe, header.entries, layout) {
+        if let Some(key) = game_keys::find_key(&exe, probe, header.entries, layout, || {
+            cancel.is_cancelled()
+        }) {
             return Ok(key);
         }
     }
     Err(RpfLoadError::NoKey)
+}
+
+fn read_game_executable(path: &Path, cancel: &CancelToken) -> Option<Vec<u8>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_GAME_EXE_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+        if bytes.len() as u64 > MAX_GAME_EXE_BYTES {
+            return None;
+        }
+    }
+    Some(bytes)
 }
 
 fn archive_entry_path(archive: &rpf::RpfArchive, index: usize) -> Option<PathBuf> {
@@ -363,6 +394,7 @@ pub struct Shell {
     pub prefs: Preferences,
     pub history: Vec<Recent>,
     pub feedback: Feedback,
+    pub scheduler: Scheduler,
     pub store: SettingsStore,
     pub prefs_writable: bool,
     history_writable: bool,
@@ -372,6 +404,17 @@ pub struct Shell {
 }
 
 impl Shell {
+    /// Cancels work that belongs to a centre surface being replaced.
+    fn cancel_surface_jobs(&self) {
+        self.scheduler.cancel_prefix("ytd-");
+        self.scheduler.cancel_prefix("wtd-");
+        self.scheduler.cancel_prefix("texture-decode:");
+        self.scheduler.cancel_prefix("report-");
+        self.scheduler.cancel_prefix("hex:");
+        self.scheduler.cancel_prefix("text-open:");
+        self.scheduler.cancel_key("archive-read");
+    }
+
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
         self.history.remove(index);
         self.feedback = self.persist_history(Feedback::Status("status.recent_removed"));
@@ -430,6 +473,13 @@ impl Shell {
         })
         .chain(locale_error)
         .collect::<Vec<_>>();
+        let executor = cx.background_executor().clone();
+        let scheduler = Scheduler::new(
+            move |job| {
+                executor.spawn(async move { job() }).detach();
+            },
+            SchedulerConfig::default(),
+        );
         Self {
             page: Page::Home,
             focus: cx.focus_handle(),
@@ -483,6 +533,7 @@ impl Shell {
             } else {
                 Feedback::error(errors.join("\n"))
             },
+            scheduler,
             generation: 0,
             open_request: 0,
             navigation_epoch: 0,
@@ -648,6 +699,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let scheduler = self.scheduler.clone();
         let Some(dialog) = self.new_project.as_mut() else {
             return;
         };
@@ -668,11 +720,29 @@ impl Shell {
                     dialog.missing_game = !game_dir_looks_like(&folder, dialog.game);
                 }
                 let read_folder = folder.clone();
-                let read = cx
-                    .background_executor()
-                    .spawn(async move { new_project::read_folders(&read_folder) });
+                let read = scheduler.submit(
+                    Priority::Normal,
+                    Some(format!("new-project:{}", folder.display())),
+                    move |_cancel| new_project::read_folders(&read_folder),
+                );
                 cx.spawn(async move |this, cx| {
-                    let result = read.await;
+                    let result = match read.await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            let _ = this.update(cx, |shell, cx| {
+                                if let Some(dialog) = shell
+                                    .new_project
+                                    .as_mut()
+                                    .filter(|dialog| dialog.request == request)
+                                {
+                                    dialog.loading = false;
+                                    dialog.error = Some(t("error.cancelled"));
+                                    cx.notify();
+                                }
+                            });
+                            return;
+                        }
+                    };
                     let _ = this.update(cx, |shell, cx| {
                         let Some(dialog) = shell
                             .new_project
@@ -882,15 +952,31 @@ impl Shell {
         self.open_request += 1;
         let request = self.open_request;
         let navigation_epoch = self.navigation_epoch;
-        let task = cx.background_executor().spawn(async move {
-            let result = match new_game {
-                Some(game) => Project::create_for_game(&path, game),
-                None => Project::open(&path),
-            };
-            result.map_err(|err| (path, err))
-        });
+        let scheduler = self.scheduler.clone();
+        let task = scheduler.submit(
+            Priority::High,
+            Some("project-open".into()),
+            move |_cancel| {
+                let result = match new_game {
+                    Some(game) => Project::create_for_game(&path, game),
+                    None => Project::open(&path),
+                };
+                result.map_err(|err| (path, err))
+            },
+        );
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let result = match task.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.open_request == request {
+                            this.feedback = Feedback::error(t("error.cancelled"));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.open_request != request {
                     return;
@@ -932,13 +1018,33 @@ impl Shell {
         cx.notify();
         let generation = self.generation;
         let folder = path.clone();
-        let task = cx.background_executor().spawn(async move {
-            project
-                .entries(&folder)
-                .map_err(|err| (project.root.join(&folder), err))
-        });
+        let scheduler = self.scheduler.clone();
+        let task = scheduler.submit(
+            Priority::High,
+            Some(format!("directory:{}", folder.display())),
+            move |_cancel| {
+                project
+                    .entries(&folder)
+                    .map_err(|err| (project.root.join(&folder), err))
+            },
+        );
+        let cancelled_path = path.clone();
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let result = match task.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if generation == this.generation {
+                            this.browser.set_directory(
+                                cancelled_path,
+                                Directory::Failed(t("error.cancelled")),
+                            );
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
                     return;
@@ -966,6 +1072,8 @@ impl Shell {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.clear_asset_error();
+        self.scheduler.cancel_key("headers");
+        self.scheduler.cancel_prefix("directory:");
         self.generation += 1;
         self.headers = None;
         // The next search reads the project again; an open search starts now.
@@ -983,6 +1091,7 @@ impl Shell {
     }
 
     pub fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_surface_jobs();
         self.clear_asset_error();
         self.show_editor = false;
         self.hex = None;
@@ -1009,6 +1118,7 @@ impl Shell {
     }
 
     fn reset_browser(&mut self) {
+        self.cancel_surface_jobs();
         self.text_request += 1;
         self.editor = None;
         self.show_editor = false;
@@ -1108,11 +1218,29 @@ impl Shell {
         let current = Arc::downgrade(&ticket);
         let worker = current.clone();
         self.search_index = Some(SearchIndex::Loading(ticket));
-        let read = cx
-            .background_executor()
-            .spawn(async move { project.walk(|| worker.strong_count() == 0) });
+        let scheduler = self.scheduler.clone();
+        let read = scheduler.submit(Priority::Low, Some("search-index".into()), move |cancel| {
+            project.walk(|| worker.strong_count() == 0 || cancel.is_cancelled())
+        });
         cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let result = match read.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        let still_wanted = matches!(
+                            &shell.search_index,
+                            Some(SearchIndex::Loading(ticket))
+                                if Arc::as_ptr(ticket) == current.as_ptr()
+                        );
+                        if still_wanted {
+                            shell.search_index = None;
+                            shell.ensure_search_index(cx);
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 let still_wanted = matches!(
                     &shell.search_index,
@@ -1320,6 +1448,7 @@ impl Shell {
         if self.project.is_none() {
             return;
         }
+        self.cancel_surface_jobs();
         self.page = Page::Workspace;
         self.show_editor = false;
         self.search = None;
@@ -1367,6 +1496,9 @@ impl Shell {
     }
 
     pub fn close_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = &self.hex {
+            self.scheduler.cancel_prefix(&format!("hex:{}:", view.id));
+        }
         self.hex = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -1383,6 +1515,7 @@ impl Shell {
         let Some(project) = self.project.clone() else {
             return;
         };
+        self.cancel_surface_jobs();
         self.page = Page::Workspace;
         self.show_editor = false;
         self.hex = None;
@@ -1406,6 +1539,7 @@ impl Shell {
         let id = self.report_request;
         let request = Arc::new(());
         let ticket = Arc::downgrade(&request);
+        let scheduler = self.scheduler.clone();
         let focus = cx.focus_handle().tab_stop(true);
         self.report = Some(ChecksumReport {
             id,
@@ -1426,13 +1560,26 @@ impl Shell {
         window.focus(&focus, cx);
         cx.notify();
 
-        let walk_project = project.clone();
-        let worker = ticket.clone();
-        let walk = cx
-            .background_executor()
-            .spawn(async move { walk_project.walk_from(&root, || worker.strong_count() == 0) });
         cx.spawn(async move |this, cx| {
-            let walked = walk.await;
+            let walked = loop {
+                let walk_project = project.clone();
+                let worker = ticket.clone();
+                let walk_root = root.clone();
+                let walk = scheduler.submit(
+                    Priority::Low,
+                    Some(format!("report-walk:{id}")),
+                    move |cancel| {
+                        walk_project.walk_from(&walk_root, || {
+                            worker.strong_count() == 0 || cancel.is_cancelled()
+                        })
+                    },
+                );
+                match walk.await {
+                    Ok(walked) => break walked,
+                    Err(_) if ticket.strong_count() > 0 => continue,
+                    Err(_) => return,
+                }
+            };
             let mut files = Vec::new();
             let mut wanted = true;
             let applied = this.update(cx, |shell, cx| {
@@ -1480,12 +1627,25 @@ impl Shell {
                 if ticket.strong_count() == 0 {
                     break;
                 }
-                let hash_project = project.clone();
-                let worker = ticket.clone();
-                let read = cx.background_executor().spawn(async move {
-                    hash_project.asset_sha256(&path, || worker.strong_count() == 0)
-                });
-                let result = read.await;
+                let result = loop {
+                    let hash_project = project.clone();
+                    let hash_path = path.clone();
+                    let worker = ticket.clone();
+                    let read = scheduler.submit(
+                        Priority::Low,
+                        Some(format!("report-hash:{id}:{index}")),
+                        move |cancel| {
+                            hash_project.asset_sha256(&hash_path, || {
+                                worker.strong_count() == 0 || cancel.is_cancelled()
+                            })
+                        },
+                    );
+                    match read.await {
+                        Ok(result) => break result,
+                        Err(_) if ticket.strong_count() > 0 => continue,
+                        Err(_) => return,
+                    }
+                };
                 let interrupted = matches!(
                     &result,
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted
@@ -1603,6 +1763,7 @@ impl Shell {
             return;
         };
         let id = report.id;
+        let scheduler = self.scheduler.clone();
         let dialog = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1616,17 +1777,33 @@ impl Shell {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    let metadata = std::fs::metadata(&path).map_err(ManifestLoad::Read)?;
-                    if metadata.len() > MAX_MANIFEST_BYTES {
-                        return Err(ManifestLoad::TooLarge);
-                    }
-                    let bytes = std::fs::read(&path).map_err(ManifestLoad::Read)?;
-                    String::from_utf8(bytes).map_err(|_| ManifestLoad::NotUtf8)
-                })
+            let loaded = scheduler
+                .submit(
+                    Priority::High,
+                    Some("manifest-load".into()),
+                    move |_cancel| {
+                        let metadata = std::fs::metadata(&path).map_err(ManifestLoad::Read)?;
+                        if metadata.len() > MAX_MANIFEST_BYTES {
+                            return Err(ManifestLoad::TooLarge);
+                        }
+                        let bytes = std::fs::read(&path).map_err(ManifestLoad::Read)?;
+                        String::from_utf8(bytes).map_err(|_| ManifestLoad::NotUtf8)
+                    },
+                )
                 .await;
+            let loaded = match loaded {
+                Ok(loaded) => loaded,
+                Err(_) => {
+                    let _ = this.update_in(cx, |shell, _window, cx| {
+                        if let Some(report) = shell.report.as_mut().filter(|report| report.id == id)
+                        {
+                            report.manifest_error = Some(t("error.cancelled"));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update_in(cx, |shell, window, cx| {
                 let Some(report) = shell.report.as_mut().filter(|report| report.id == id) else {
                     return;
@@ -1659,6 +1836,7 @@ impl Shell {
     }
 
     pub fn close_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scheduler.cancel_prefix("report-");
         self.report = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -1681,6 +1859,7 @@ impl Shell {
         let Some(project) = self.project.clone() else {
             return;
         };
+        let scheduler = self.scheduler.clone();
         let Some(view) = &mut self.hex else {
             return;
         };
@@ -1704,11 +1883,32 @@ impl Shell {
             let id = view.id;
             let path = view.path.clone();
             let project = project.clone();
-            let read = cx.background_executor().spawn(async move {
-                project.read_asset_range(&path, index * CHUNK_BYTES, CHUNK_BYTES as usize)
-            });
+            let read = scheduler.submit(
+                Priority::High,
+                Some(format!("hex:{id}:{index}")),
+                move |cancel| {
+                    if cancel.is_cancelled() {
+                        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                    }
+                    project.read_asset_range(&path, index * CHUNK_BYTES, CHUNK_BYTES as usize)
+                },
+            );
             cx.spawn(async move |this, cx| {
-                let result = read.await;
+                let result = match read.await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some(view) = &mut shell.hex
+                                && view.id == id
+                                && matches!(view.chunks.get(index), Some(Chunk::Loading))
+                            {
+                                view.chunks.remove(index);
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                };
                 let _ = this.update(cx, |shell, cx| {
                     let Some(view) = &mut shell.hex else {
                         return;
@@ -2007,11 +2207,29 @@ impl Shell {
         });
         cx.notify();
         let read_path = path.clone();
-        let read = cx.background_executor().spawn(async move {
-            project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)
-        });
+        let read = self
+            .scheduler
+            .submit(Priority::High, Some("headers".into()), move |_cancel| {
+                project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)
+            });
+        let cancelled_path = path.clone();
         cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let result = match read.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell
+                            .headers
+                            .as_ref()
+                            .is_some_and(|state| state.path == cancelled_path)
+                        {
+                            shell.headers = None;
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 let still_selected = shell
                     .browser
@@ -2089,6 +2307,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_surface_jobs();
         self.texture_request += 1;
         let id = self.texture_request;
         let focus = cx.focus_handle().tab_stop(true);
@@ -2111,11 +2330,28 @@ impl Shell {
         if too_large {
             return;
         }
-        let read = cx
-            .background_executor()
-            .spawn(async move { texture::decode_file(&project, &path) });
+        let read = self.scheduler.submit(
+            Priority::Normal,
+            Some(format!("texture-decode:{id}")),
+            move |_cancel| texture::decode_file(&project, &path),
+        );
         cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let result = match read.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(preview) = shell
+                            .texture_preview
+                            .as_mut()
+                            .filter(|preview| preview.id == id)
+                        {
+                            preview.error = Some(t("error.cancelled"));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 let Some(preview) = shell
                     .texture_preview
@@ -2142,6 +2378,7 @@ impl Shell {
     }
 
     pub fn close_texture_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scheduler.cancel_prefix("texture-decode:");
         self.texture_preview = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -2199,6 +2436,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_surface_jobs();
         self.ytd_request += 1;
         let id = self.ytd_request;
         let focus = cx.focus_handle().tab_stop(true);
@@ -2221,19 +2459,45 @@ impl Shell {
         if too_large {
             return;
         }
-        let read = cx.background_executor().spawn(async move {
-            let range = project
-                .read_asset_range(&path, 0, ytd::MAX_YTD_BYTES as usize)
-                .map_err(YtdLoadError::Read)?;
-            if range.len > ytd::MAX_YTD_BYTES {
-                return Err(YtdLoadError::TooLarge);
-            }
-            ytd::parse(&range.bytes)
-                .map(Arc::new)
-                .map_err(YtdLoadError::Parse)
-        });
+        let read = self.scheduler.submit(
+            Priority::High,
+            Some(format!("ytd-read:{id}")),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err(YtdLoadError::Read(std::io::Error::from(
+                        std::io::ErrorKind::Interrupted,
+                    )));
+                }
+                let range = project
+                    .read_asset_range(&path, 0, ytd::MAX_YTD_BYTES as usize)
+                    .map_err(YtdLoadError::Read)?;
+                if range.len > ytd::MAX_YTD_BYTES {
+                    return Err(YtdLoadError::TooLarge);
+                }
+                if cancel.is_cancelled() {
+                    return Err(YtdLoadError::Read(std::io::Error::from(
+                        std::io::ErrorKind::Interrupted,
+                    )));
+                }
+                ytd::parse(&range.bytes)
+                    .map(Arc::new)
+                    .map_err(YtdLoadError::Parse)
+            },
+        );
         cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let result = match read.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(surface) = shell.ytd.as_mut().filter(|surface| surface.id == id)
+                        {
+                            surface.error = Some(t("error.cancelled"));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 let Some(surface) = shell.ytd.as_mut().filter(|surface| surface.id == id) else {
                     return;
@@ -2274,11 +2538,27 @@ impl Shell {
         surface.image = None;
         surface.image_error = None;
         cx.notify();
-        let decode = cx
-            .background_executor()
-            .spawn(async move { ytd::decode_texture(&dictionary, index) });
+        let decode = self.scheduler.submit(
+            Priority::Normal,
+            Some(format!("ytd-decode:{id}")),
+            move |_cancel| ytd::decode_texture(&dictionary, index),
+        );
         cx.spawn(async move |this, cx| {
-            let result = decode.await;
+            let result = match decode.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ =
+                        this.update(cx, |shell, cx| {
+                            if let Some(surface) = shell.ytd.as_mut().filter(|surface| {
+                                surface.id == id && surface.selected == Some(index)
+                            }) {
+                                surface.image_error = Some(t("error.cancelled"));
+                                cx.notify();
+                            }
+                        });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 let Some(surface) = shell
                     .ytd
@@ -2353,6 +2633,7 @@ impl Shell {
     }
 
     pub fn close_ytd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scheduler.cancel_prefix("ytd-");
         self.ytd = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -2390,6 +2671,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_surface_jobs();
         self.rpf_request += 1;
         let id = self.rpf_request;
         let focus = cx.focus_handle().tab_stop(true);
@@ -2407,110 +2689,134 @@ impl Shell {
         window.focus(&focus, cx);
         cx.notify();
         let last_game = self.prefs.last_game_directory.clone();
-        let read = cx.background_executor().spawn(async move {
-            let head = project
-                .read_asset_range(&path, 0, 64)
-                .map_err(RpfLoadError::Read)?;
-            let header = rpf::parse_header(&head.bytes).ok_or(RpfLoadError::Parse(
-                if head.bytes.len() < 16 {
-                    RpfError::Incomplete
-                } else {
-                    RpfError::NotRpf7
-                },
-            ))?;
-            let need = rpf::toc_length(&header)
-                .ok_or(RpfLoadError::Parse(RpfError::Unsupported(header.version)))?;
-            if need > rpf::MAX_TOC_BYTES {
-                return Err(RpfLoadError::TooLarge);
-            }
-            let mut toc = project
-                .read_asset_range(&path, 0, need as usize)
-                .map_err(RpfLoadError::Read)?;
-            if rpf::is_decryptable(&header) {
-                let mut key = archive_key_from_local_game(
-                    &project,
-                    last_game.as_deref(),
-                    &header,
-                    &toc.bytes,
-                )?;
-                let debug = match header.version {
-                    rpf::RPF6_MAGIC => {
-                        let body = toc
-                            .bytes
-                            .get_mut(16..)
-                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                        game_keys::decrypt_archive(body, &key, game_keys::KeyLayout::Rpf6);
-                        if header.debug_offset != 0 {
-                            let mut debug = project
-                                .read_asset_range(
-                                    &path,
-                                    header.debug_offset,
-                                    rpf::MAX_RPF6_NAMES as usize,
-                                )
-                                .map_err(RpfLoadError::Read)?
-                                .bytes;
-                            game_keys::decrypt_archive(
-                                &mut debug,
-                                &key,
-                                game_keys::KeyLayout::Rpf6,
-                            );
-                            Some(debug)
+        let read =
+            self.scheduler
+                .submit(Priority::High, Some("archive-read".into()), move |cancel| {
+                    let head = project
+                        .read_asset_range(&path, 0, 64)
+                        .map_err(RpfLoadError::Read)?;
+                    let header = rpf::parse_header(&head.bytes).ok_or(RpfLoadError::Parse(
+                        if head.bytes.len() < 16 {
+                            RpfError::Incomplete
                         } else {
-                            None
-                        }
+                            RpfError::NotRpf7
+                        },
+                    ))?;
+                    let need = rpf::toc_length(&header)
+                        .ok_or(RpfLoadError::Parse(RpfError::Unsupported(header.version)))?;
+                    if need > rpf::MAX_TOC_BYTES {
+                        return Err(RpfLoadError::TooLarge);
                     }
-                    rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => {
-                        let body = toc
-                            .bytes
-                            .get_mut(0x800..)
-                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                        game_keys::decrypt_archive(body, &key, game_keys::KeyLayout::Rpf2);
-                        None
+                    let mut toc = project
+                        .read_asset_range(&path, 0, need as usize)
+                        .map_err(RpfLoadError::Read)?;
+                    if rpf::is_decryptable(&header) {
+                        let mut key = archive_key_from_local_game(
+                            &project,
+                            last_game.as_deref(),
+                            &header,
+                            &toc.bytes,
+                            &cancel,
+                        )?;
+                        let debug = match header.version {
+                            rpf::RPF6_MAGIC => {
+                                let body = toc
+                                    .bytes
+                                    .get_mut(16..)
+                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                                game_keys::decrypt_archive(body, &key, game_keys::KeyLayout::Rpf6);
+                                if header.debug_offset != 0 {
+                                    let mut debug = project
+                                        .read_asset_range(
+                                            &path,
+                                            header.debug_offset,
+                                            rpf::MAX_RPF6_NAMES as usize,
+                                        )
+                                        .map_err(RpfLoadError::Read)?
+                                        .bytes;
+                                    game_keys::decrypt_archive(
+                                        &mut debug,
+                                        &key,
+                                        game_keys::KeyLayout::Rpf6,
+                                    );
+                                    Some(debug)
+                                } else {
+                                    None
+                                }
+                            }
+                            rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => {
+                                let body = toc
+                                    .bytes
+                                    .get_mut(0x800..)
+                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                                game_keys::decrypt_archive(body, &key, game_keys::KeyLayout::Rpf2);
+                                None
+                            }
+                            rpf::RPF7_MAGIC => {
+                                let entries_start = 16usize;
+                                let entries_size = (header.entries as usize)
+                                    .checked_mul(16)
+                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                                let names_start = entries_start
+                                    .checked_add(entries_size)
+                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                                let names_end = names_start
+                                    .checked_add(header.size as usize)
+                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                                let entry_bytes = toc
+                                    .bytes
+                                    .get_mut(entries_start..names_start)
+                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                                game_keys::decrypt_archive(
+                                    entry_bytes,
+                                    &key,
+                                    game_keys::KeyLayout::Rpf7Aes,
+                                );
+                                let name_bytes = toc
+                                    .bytes
+                                    .get_mut(names_start..names_end)
+                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+                                game_keys::decrypt_archive(
+                                    name_bytes,
+                                    &key,
+                                    game_keys::KeyLayout::Rpf7Aes,
+                                );
+                                None
+                            }
+                            _ => None,
+                        };
+                        key.fill(0);
+                        return rpf::parse_decrypted(&toc.bytes, debug.as_deref())
+                            .map_err(RpfLoadError::Parse);
                     }
-                    rpf::RPF7_MAGIC => {
-                        let entries_start = 16usize;
-                        let entries_size = (header.entries as usize)
-                            .checked_mul(16)
-                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                        let names_start = entries_start
-                            .checked_add(entries_size)
-                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                        let names_end = names_start
-                            .checked_add(header.size as usize)
-                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                        let entry_bytes = toc
-                            .bytes
-                            .get_mut(entries_start..names_start)
-                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                        game_keys::decrypt_archive(
-                            entry_bytes,
-                            &key,
-                            game_keys::KeyLayout::Rpf7Aes,
-                        );
-                        let name_bytes = toc
-                            .bytes
-                            .get_mut(names_start..names_end)
-                            .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                        game_keys::decrypt_archive(name_bytes, &key, game_keys::KeyLayout::Rpf7Aes);
-                        None
+                    if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
+                        let debug = project
+                            .read_asset_range(
+                                &path,
+                                header.debug_offset,
+                                rpf::MAX_RPF6_NAMES as usize,
+                            )
+                            .map_err(RpfLoadError::Read)?;
+                        rpf::parse_with_debug(&toc.bytes, Some(&debug.bytes))
+                            .map_err(RpfLoadError::Parse)
+                    } else {
+                        rpf::parse(&toc.bytes).map_err(RpfLoadError::Parse)
                     }
-                    _ => None,
-                };
-                key.fill(0);
-                return rpf::parse_decrypted(&toc.bytes, debug.as_deref())
-                    .map_err(RpfLoadError::Parse);
-            }
-            if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
-                let debug = project
-                    .read_asset_range(&path, header.debug_offset, rpf::MAX_RPF6_NAMES as usize)
-                    .map_err(RpfLoadError::Read)?;
-                rpf::parse_with_debug(&toc.bytes, Some(&debug.bytes)).map_err(RpfLoadError::Parse)
-            } else {
-                rpf::parse(&toc.bytes).map_err(RpfLoadError::Parse)
-            }
-        });
+                });
         cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let result = match read.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(surface) = shell.rpf.as_mut().filter(|surface| surface.id == id)
+                        {
+                            surface.error = Some(t("error.cancelled"));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 let Some(surface) = shell.rpf.as_mut().filter(|surface| surface.id == id) else {
                     return;
@@ -2596,6 +2902,7 @@ impl Shell {
     }
 
     pub fn close_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scheduler.cancel_key("archive-read");
         self.rpf = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -2667,34 +2974,52 @@ impl Shell {
         }
         self.feedback = Feedback::Idle;
         cx.notify();
-        let extract = cx.background_executor().spawn(async move {
-            let range = project
-                .read_asset_range(&source, spec.offset, spec.stored_size as usize)
-                .map_err(ExtractError::Read)?;
-            if range.bytes.len() < spec.stored_size as usize {
-                return Err(ExtractError::Failed("the entry data is incomplete".into()));
-            }
-            let data = rpf::prepare_extracted(&spec, &range.bytes, version)
-                .map_err(ExtractError::Failed)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(ExtractError::Write)?;
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        ExtractError::Exists
-                    } else {
-                        ExtractError::Write(error)
-                    }
-                })?;
-            file.write_all(&data).map_err(ExtractError::Write)?;
-            Ok(())
-        });
+        let key = format!("extract:{}", target.display());
+        let extract = self
+            .scheduler
+            .submit(Priority::Critical, Some(key), move |cancel| {
+                let range = project
+                    .read_asset_range(&source, spec.offset, spec.stored_size as usize)
+                    .map_err(ExtractError::Read)?;
+                if range.bytes.len() < spec.stored_size as usize {
+                    return Err(ExtractError::Failed("the entry data is incomplete".into()));
+                }
+                if cancel.is_cancelled() {
+                    return Err(ExtractError::Failed("the extraction was cancelled".into()));
+                }
+                let data = rpf::prepare_extracted(&spec, &range.bytes, version)
+                    .map_err(ExtractError::Failed)?;
+                if cancel.is_cancelled() {
+                    return Err(ExtractError::Failed("the extraction was cancelled".into()));
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(ExtractError::Write)?;
+                }
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            ExtractError::Exists
+                        } else {
+                            ExtractError::Write(error)
+                        }
+                    })?;
+                file.write_all(&data).map_err(ExtractError::Write)?;
+                Ok(())
+            });
         cx.spawn(async move |this, cx| {
-            let result = extract.await;
+            let result = match extract.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.feedback = Feedback::error(t("error.cancelled"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| match result {
                 Ok(()) => {
                     shell.feedback = Feedback::Status("status.extracted");
@@ -2747,6 +3072,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_surface_jobs();
         self.wtd_request += 1;
         let id = self.wtd_request;
         let focus = cx.focus_handle().tab_stop(true);
@@ -2769,19 +3095,45 @@ impl Shell {
         if too_large {
             return;
         }
-        let read = cx.background_executor().spawn(async move {
-            let range = project
-                .read_asset_range(&path, 0, wtd::MAX_WTD_BYTES as usize)
-                .map_err(WtdLoadError::Read)?;
-            if range.len > wtd::MAX_WTD_BYTES {
-                return Err(WtdLoadError::TooLarge);
-            }
-            wtd::parse(&range.bytes)
-                .map(Arc::new)
-                .map_err(WtdLoadError::Parse)
-        });
+        let read = self.scheduler.submit(
+            Priority::High,
+            Some(format!("wtd-read:{id}")),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err(WtdLoadError::Read(std::io::Error::from(
+                        std::io::ErrorKind::Interrupted,
+                    )));
+                }
+                let range = project
+                    .read_asset_range(&path, 0, wtd::MAX_WTD_BYTES as usize)
+                    .map_err(WtdLoadError::Read)?;
+                if range.len > wtd::MAX_WTD_BYTES {
+                    return Err(WtdLoadError::TooLarge);
+                }
+                if cancel.is_cancelled() {
+                    return Err(WtdLoadError::Read(std::io::Error::from(
+                        std::io::ErrorKind::Interrupted,
+                    )));
+                }
+                wtd::parse(&range.bytes)
+                    .map(Arc::new)
+                    .map_err(WtdLoadError::Parse)
+            },
+        );
         cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let result = match read.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(surface) = shell.wtd.as_mut().filter(|surface| surface.id == id)
+                        {
+                            surface.error = Some(t("error.cancelled"));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 let Some(surface) = shell.wtd.as_mut().filter(|surface| surface.id == id) else {
                     return;
@@ -2822,11 +3174,27 @@ impl Shell {
         surface.image = None;
         surface.image_error = None;
         cx.notify();
-        let decode = cx
-            .background_executor()
-            .spawn(async move { wtd::decode_texture(&dictionary, index) });
+        let decode = self.scheduler.submit(
+            Priority::Normal,
+            Some(format!("wtd-decode:{id}")),
+            move |_cancel| wtd::decode_texture(&dictionary, index),
+        );
         cx.spawn(async move |this, cx| {
-            let result = decode.await;
+            let result = match decode.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ =
+                        this.update(cx, |shell, cx| {
+                            if let Some(surface) = shell.wtd.as_mut().filter(|surface| {
+                                surface.id == id && surface.selected == Some(index)
+                            }) {
+                                surface.image_error = Some(t("error.cancelled"));
+                                cx.notify();
+                            }
+                        });
+                    return;
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 let Some(surface) = shell
                     .wtd
@@ -2901,6 +3269,7 @@ impl Shell {
     }
 
     pub fn close_wtd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scheduler.cancel_prefix("wtd-");
         self.wtd = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -2921,12 +3290,24 @@ impl Shell {
         let ticket = Arc::downgrade(&request);
         self.browser.checksum = Checksum::Calculating(request);
         cx.notify();
-        let worker_ticket = ticket.clone();
-        let read = cx.background_executor().spawn(async move {
-            project.asset_sha256(&path, || worker_ticket.strong_count() == 0)
-        });
+        let scheduler = self.scheduler.clone();
+        let key = format!("checksum:{}", path.display());
         cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let result = loop {
+                let hash_project = project.clone();
+                let hash_path = path.clone();
+                let worker = ticket.clone();
+                let read = scheduler.submit(Priority::Low, Some(key.clone()), move |cancel| {
+                    hash_project.asset_sha256(&hash_path, || {
+                        worker.strong_count() == 0 || cancel.is_cancelled()
+                    })
+                });
+                match read.await {
+                    Ok(result) => break result,
+                    Err(_) if ticket.strong_count() > 0 => continue,
+                    Err(_) => return,
+                }
+            };
             let _ = this.update(cx, |shell, cx| {
                 if let Checksum::Calculating(current) = &shell.browser.checksum
                     && Arc::as_ptr(current) == ticket.as_ptr()
@@ -2946,6 +3327,7 @@ impl Shell {
         let Some(project) = self.project.clone() else {
             return;
         };
+        self.cancel_surface_jobs();
         self.report = None;
         self.texture_preview = None;
         self.ytd = None;
@@ -2963,14 +3345,27 @@ impl Shell {
             return;
         }
         let epoch = self.navigation_epoch;
-        let read = cx.background_executor().spawn(async move {
-            match project.open_text(&path) {
+        let read = self.scheduler.submit(
+            Priority::High,
+            Some(format!("text-open:{}", path.display())),
+            move |_cancel| match project.open_text(&path) {
                 Ok(document) => Ok((project, document)),
                 Err(err) => Err((project.root.join(&path), err)),
-            }
-        });
+            },
+        );
         cx.spawn_in(window, async move |owner, cx| {
-            let result = read.await;
+            let result = match read.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = owner.update_in(cx, |shell, _window, cx| {
+                        if shell.text_request == request && shell.navigation_epoch == epoch {
+                            shell.feedback = Feedback::error(t("error.cancelled"));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
             let _ = owner.update_in(cx, |shell, window, cx| {
                 if shell.text_request != request || shell.navigation_epoch != epoch {
                     return;

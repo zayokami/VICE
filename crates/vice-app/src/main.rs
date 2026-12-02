@@ -11,6 +11,7 @@ mod motion;
 mod new_project;
 mod report;
 mod rpf;
+mod scheduler;
 mod search;
 mod shell;
 mod sponsor;

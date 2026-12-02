@@ -1013,6 +1013,7 @@ pub(crate) mod tests {
             &file[16..],
             header.entries,
             crate::game_keys::KeyLayout::Rpf6,
+            || false,
         )
         .expect("the key");
         crate::game_keys::decrypt_archive(
@@ -1058,6 +1059,7 @@ pub(crate) mod tests {
             &file[0x800..],
             header.entries,
             crate::game_keys::KeyLayout::Rpf2,
+            || false,
         )
         .expect("the key");
         crate::game_keys::decrypt_archive(
@@ -1102,6 +1104,7 @@ pub(crate) mod tests {
             &file[entries_start..],
             header.entries,
             crate::game_keys::KeyLayout::Rpf7Aes,
+            || false,
         )
         .expect("the key");
         crate::game_keys::decrypt_archive(
