@@ -3,6 +3,7 @@ use crate::browser::{Browser, Checksum, Directory};
 use crate::editor::Editor;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
+use crate::report::{ChecksumReport, ReportRow};
 use crate::search::{ProjectSearch, SearchIndex};
 pub(crate) use feedback::read_reason;
 use feedback::storage_write_error;
@@ -13,7 +14,7 @@ use gpui_kit::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use vice_core::{Game, Preferences, Project, Recent, SettingsStore};
+use vice_core::{EntryKind, Game, Preferences, Project, Recent, SettingsStore};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -53,6 +54,8 @@ pub struct Shell {
     pub search_index: Option<SearchIndex>,
     pub hex: Option<HexView>,
     hex_id: u64,
+    pub report: Option<ChecksumReport>,
+    report_request: u64,
     pub sponsor_open: bool,
     pub sponsor_focus: FocusHandle,
     /// The game or multiplayer client that made VICE close itself.
@@ -160,6 +163,8 @@ impl Shell {
             search_index: None,
             hex: None,
             hex_id: 0,
+            report: None,
+            report_request: 0,
             sponsor_open: false,
             sponsor_focus: cx.focus_handle().tab_stop(true),
             game_block: None,
@@ -476,6 +481,7 @@ impl Shell {
         self.clear_asset_error();
         self.show_editor = false;
         self.hex = None;
+        self.report = None;
         self.text_request += 1;
         if self.browser.current != path {
             self.asset_filter = None;
@@ -502,6 +508,7 @@ impl Shell {
         self.search = None;
         self.search_index = None;
         self.hex = None;
+        self.report = None;
         self.list_scroll = UniformListScrollHandle::new();
         self.compact_pane = CompactPane::Content;
     }
@@ -538,6 +545,7 @@ impl Shell {
         self.page = Page::Workspace;
         self.show_editor = false;
         self.hex = None;
+        self.report = None;
         self.compact_pane = CompactPane::Content;
         let search = self.search.get_or_insert_with(|| {
             let input =
@@ -794,6 +802,7 @@ impl Shell {
         self.page = Page::Workspace;
         self.show_editor = false;
         self.search = None;
+        self.report = None;
         self.compact_pane = CompactPane::Content;
         self.hex_id += 1;
         let goto = cx.new(|cx| InputState::new(window, cx).placeholder(t("hex.goto_placeholder")));
@@ -836,6 +845,183 @@ impl Shell {
         self.hex = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
+    }
+
+    /// Opens a checksum report for the current folder and everything below it.
+    pub fn open_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.browser.current.clone();
+        self.report_folder(root, window, cx);
+    }
+
+    /// Opens a checksum report for one project-relative folder.
+    pub fn report_folder(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_report(project, root, window, cx);
+    }
+
+    fn start_report(
+        &mut self,
+        project: Project,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.report_request += 1;
+        let id = self.report_request;
+        let request = Arc::new(());
+        let ticket = Arc::downgrade(&request);
+        let focus = cx.focus_handle().tab_stop(true);
+        self.report = Some(ChecksumReport {
+            id,
+            root: root.clone(),
+            rows: Vec::new(),
+            unreadable: 0,
+            done: 0,
+            failed: 0,
+            error: None,
+            running: Some(request),
+            focus: focus.clone(),
+            scroll: UniformListScrollHandle::new(),
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+
+        let walk_project = project.clone();
+        let worker = ticket.clone();
+        let walk = cx
+            .background_executor()
+            .spawn(async move { walk_project.walk_from(&root, || worker.strong_count() == 0) });
+        cx.spawn(async move |this, cx| {
+            let walked = walk.await;
+            let mut files = Vec::new();
+            let mut wanted = true;
+            let applied = this.update(cx, |shell, cx| {
+                let Some(report) = shell.report.as_mut().filter(|report| report.id == id) else {
+                    wanted = false;
+                    return;
+                };
+                match walked {
+                    Ok(walk) => {
+                        report.unreadable = walk.unreadable.len();
+                        report.rows = walk
+                            .entries
+                            .into_iter()
+                            .filter(|entry| entry.kind == EntryKind::File)
+                            .map(|entry| ReportRow {
+                                path: entry.relative,
+                                bytes: entry.bytes,
+                                digest: None,
+                            })
+                            .collect();
+                        files = report.rows.iter().map(|row| row.path.clone()).collect();
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        report.error = Some(read_reason(&error));
+                        report.running = None;
+                        wanted = false;
+                        cx.notify();
+                    }
+                }
+            });
+            if applied.is_err() || !wanted {
+                return;
+            }
+            if files.is_empty() {
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(report) = shell.report.as_mut().filter(|report| report.id == id) {
+                        report.running = None;
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            for (index, path) in files.into_iter().enumerate() {
+                if ticket.strong_count() == 0 {
+                    break;
+                }
+                let hash_project = project.clone();
+                let worker = ticket.clone();
+                let read = cx.background_executor().spawn(async move {
+                    hash_project.asset_sha256(&path, || worker.strong_count() == 0)
+                });
+                let result = read.await;
+                let interrupted = matches!(
+                    &result,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted
+                );
+                let mut alive = false;
+                let updated = this.update(cx, |shell, cx| {
+                    let Some(report) = shell.report.as_mut().filter(|report| report.id == id)
+                    else {
+                        return;
+                    };
+                    let Some(row) = report.rows.get_mut(index) else {
+                        return;
+                    };
+                    match result {
+                        Ok(digest) => {
+                            row.digest = Some(Ok(digest));
+                            report.done += 1;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error) => {
+                            row.digest = Some(Err(read_reason(&error)));
+                            report.done += 1;
+                            report.failed += 1;
+                        }
+                    }
+                    alive = true;
+                    cx.notify();
+                });
+                if updated.is_err() || !alive || interrupted {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(report) = shell.report.as_mut().filter(|report| report.id == id) {
+                    report.running = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn copy_report(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = &self.report else {
+            return;
+        };
+        let text = report.copy_text();
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.feedback = Feedback::Status("status.report_copied");
+        cx.notify();
+    }
+
+    pub fn close_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.report = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    pub fn retry_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.report.as_ref().map(|report| report.root.clone()) else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.start_report(project, root, window, cx);
     }
 
     /// Requests every chunk the view could show from its top row.
@@ -1152,6 +1338,7 @@ impl Shell {
         let Some(project) = self.project.clone() else {
             return;
         };
+        self.report = None;
         self.text_request += 1;
         let request = self.text_request;
         if let Some(editor) = &self.editor

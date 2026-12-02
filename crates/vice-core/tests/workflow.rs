@@ -418,6 +418,53 @@ fn walk_lists_the_whole_project_without_following_links() {
 }
 
 #[test]
+fn walk_from_lists_only_the_chosen_subtree_and_keeps_the_root_error() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    for folder in ["stream/textures", "stream/Models", "meta"] {
+        fs::create_dir_all(project.root.join(folder)).unwrap();
+    }
+    for file in [
+        "stream/textures/wall.dds",
+        "stream/Models/crane.ydr",
+        "meta/handling.meta",
+    ] {
+        fs::write(project.root.join(file), b"x").unwrap();
+    }
+
+    let walk = project.walk_from(Path::new("stream"), || false).unwrap();
+    let paths: Vec<_> = walk
+        .entries
+        .iter()
+        .map(|entry| entry.relative.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "stream/Models",
+            "stream/Models/crane.ydr",
+            "stream/textures",
+            "stream/textures/wall.dds",
+        ]
+    );
+    assert!(walk.unreadable.is_empty());
+    assert_eq!(
+        project
+            .walk_from(Path::new("stream"), || true)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Interrupted
+    );
+    assert_eq!(
+        project
+            .walk_from(Path::new("missing"), || false)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
 fn walk_stops_when_cancelled_and_fails_only_for_an_unreadable_root() {
     let home = tempdir().unwrap();
     let project = Project::create(&home.path().join("demo")).unwrap();

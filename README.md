@@ -21,7 +21,7 @@ The game you pick is saved in the project manifest. For now every game gets the 
 ## Features
 
 - **Browse.** A three-pane workspace: folder tree, file list, and Properties. Sort by name, type, size, or modified time, and filter the current folder by filename.
-- **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand and copy it for comparison.
+- **Verify.** Check the project-relative path, exact byte count, and modification time. Calculate a file's SHA-256 on demand, or hash a whole folder and its subfolders into a copyable report.
 - **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Saving never overwrites a file that changed on disk.
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
 - **Multilingual.** The interface comes in English, Simplified Chinese, Traditional Chinese, and Russian.
@@ -58,6 +58,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Press **Ctrl+C**, or click **Copy Relative Path**, to copy the selected file's project-relative path. Right-click any row for the same command.
 - Under **SHA-256**, click **Calculate** to hash the bytes on disk, then **Copy SHA-256** to copy all 64 lowercase hex digits. Selecting another file or refreshing cancels a pending calculation. Use **Recalculate** after an external change.
 - Click **Compare with Reference** and paste the checksum the mod author published. VICE shows whether the calculated SHA-256 matches. Case, spaces, dashes, and a `sha256:` prefix are ignored. The reference stays while you check other files; press **Esc** or the clear button to remove it.
+- Click the checksum-report button in the file-list toolbar, or right-click a folder and choose **Checksum report**, to hash every file in that folder and its subfolders. Rows show each file's path, size, and SHA-256 as hashing proceeds; **Copy report** copies standard `hash  path` lines for every successful file. Folders that cannot be read and files that cannot be hashed are counted without stopping the run. **Esc** or **Close** stops a pending run and returns to the list; **Retry** starts again after a folder read error.
 
 ### Inspect bytes
 

@@ -12,7 +12,7 @@ use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     component::{
-        Icon, Sizable,
+        Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
         input::{Escape, Input},
         menu::{ContextMenuExt, PopupMenuItem},
@@ -64,11 +64,20 @@ fn entry_context_menu(
         let target = path.clone();
         let menu = match kind {
             EntryKind::Directory => {
+                let report_target = target.clone();
                 menu.item(PopupMenuItem::new(t("assets.open_folder")).on_click(
                     window.listener_for(&owner, move |shell, _, window, cx| {
                         shell.navigate(target.clone(), window, cx)
                     }),
                 ))
+                .item(
+                    PopupMenuItem::new(t("report.open")).on_click(window.listener_for(
+                        &owner,
+                        move |shell, _, window, cx| {
+                            shell.report_folder(report_target.clone(), window, cx)
+                        },
+                    )),
+                )
             }
             EntryKind::File => {
                 let hex_target = target.clone();
@@ -805,6 +814,13 @@ impl Shell {
                         |shell, window, cx| shell.open_search(window, cx),
                     ))
                     .child(utility(
+                        "checksum-report",
+                        IconName::ListChecks,
+                        t("report.open"),
+                        cx,
+                        |shell, window, cx| shell.open_report(window, cx),
+                    ))
+                    .child(utility(
                         "refresh",
                         IconName::RefreshCw,
                         t("assets.refresh"),
@@ -1008,7 +1024,12 @@ impl Shell {
                 }))
                 .child(contents)
                 .context_menu(move |menu, window, _| {
-                    menu.item(
+                    menu.item(PopupMenuItem::new(t("report.open")).on_click(
+                        window.listener_for(&owner, |shell, _, window, cx| {
+                            shell.open_report(window, cx)
+                        }),
+                    ))
+                    .item(
                         PopupMenuItem::new(t("assets.refresh")).on_click(
                             window.listener_for(&owner, |shell, _, _, cx| shell.refresh(cx)),
                         ),
@@ -1623,6 +1644,264 @@ impl Shell {
             )
     }
 
+    fn report_row(&self, index: usize, ink: Ink) -> AnyElement {
+        let Some(report) = &self.report else {
+            return div().into_any_element();
+        };
+        let row = &report.rows[index];
+        let folder = row
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_else(|| relative_path(&report.root));
+        let hashing = row.digest.is_none() && report.running.is_some() && index == report.done;
+        let detail = match &row.digest {
+            Some(Ok(digest)) => meta(digest.clone())
+                .text_color(ink.text)
+                .w_full()
+                .min_w_0()
+                .truncate(),
+            Some(Err(error)) => div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .min_w_0()
+                .text_color(ink.warning)
+                .child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning))
+                .child(div().min_w_0().truncate().child(error.clone())),
+            None if hashing => div()
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(t("report.hashing")),
+            None => div()
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(t("report.waiting")),
+        };
+        div()
+            .id(("report-row", index))
+            .test_support()
+            .w_full()
+            .h(px(row_height(self.prefs.compact) + 18.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .px(px(size::PANE_X))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(IconName::File, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(relative(0.45))
+                            .min_w_0()
+                            .truncate()
+                            .text_color(ink.text)
+                            .child(name(&row.path)),
+                    )
+                    .child(meta(folder).flex_1().min_w_0().truncate())
+                    .child(
+                        meta(bytes(row.bytes))
+                            .w(px(SIZE_COLUMN))
+                            .flex_none()
+                            .text_right(),
+                    ),
+            )
+            .child(div().pl(px(size::ICON + 8.)).min_w_0().child(detail))
+            .into_any_element()
+    }
+
+    fn report_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(report) = &self.report else {
+            return div();
+        };
+        let running = report.running.is_some();
+        let total = report.rows.len();
+        let size = bytes(Some(report.total_bytes()));
+        let mut summary = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(28.))
+            .px(px(size::PANE_X))
+            .border_b_1()
+            .border_color(ink.line)
+            .text_size(px(size::META))
+            .text_color(ink.quiet);
+        if let Some(error) = &report.error {
+            summary = summary
+                .child(
+                    div()
+                        .id("report-error")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_color(ink.error)
+                        .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .child(tf("report.error", &[("reason", error)])),
+                        ),
+                )
+                .child(command(
+                    "report-retry",
+                    IconName::RefreshCw,
+                    t("assets.retry"),
+                    cx,
+                    |shell, window, cx| shell.retry_report(window, cx),
+                ));
+        } else if report.rows.is_empty() {
+            summary = summary.child(t(if running {
+                "report.reading"
+            } else {
+                "report.empty"
+            }));
+        } else {
+            summary = summary.child(div().id("report-summary").role(Role::Status).child(
+                if running {
+                    tf(
+                        "report.progress",
+                        &[
+                            ("done", &report.done.to_string()),
+                            ("total", &total.to_string()),
+                            ("size", &size),
+                        ],
+                    )
+                } else {
+                    tf(
+                        if total == 1 {
+                            "report.summary_one"
+                        } else {
+                            "report.summary_many"
+                        },
+                        &[("count", &total.to_string()), ("size", &size)],
+                    )
+                },
+            ));
+            if report.failed > 0 {
+                summary = summary.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_color(ink.warning)
+                        .child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning))
+                        .child(tf(
+                            if report.failed == 1 {
+                                "report.failed_one"
+                            } else {
+                                "report.failed_many"
+                            },
+                            &[("count", &report.failed.to_string())],
+                        )),
+                );
+            }
+            if report.unreadable > 0 {
+                summary = summary.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_color(ink.warning)
+                        .child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning))
+                        .child(tf(
+                            if report.unreadable == 1 {
+                                "report.unreadable_one"
+                            } else {
+                                "report.unreadable_many"
+                            },
+                            &[("count", &report.unreadable.to_string())],
+                        )),
+                );
+            }
+        }
+        let rows = (!report.rows.is_empty()).then(|| {
+            uniform_list(
+                "report-rows",
+                report.rows.len(),
+                cx.processor(move |shell, range: std::ops::Range<usize>, _, _| {
+                    range.map(|index| shell.report_row(index, ink)).collect()
+                }),
+            )
+            .track_scroll(&report.scroll)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+        });
+        panel(ink)
+            .bg(ink.canvas)
+            .debug_selector(|| "report-view".into())
+            .child(
+                bar(ink)
+                    .on_action(
+                        cx.listener(|shell, _: &Escape, window, cx| shell.close_report(window, cx)),
+                    )
+                    .child(icon(IconName::ListChecks, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(t("report.open")),
+                    )
+                    .child(
+                        meta(relative_path(&report.root))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        utility(
+                            "report-copy",
+                            IconName::Copy,
+                            t("report.copy"),
+                            cx,
+                            |shell, _, cx| shell.copy_report(cx),
+                        )
+                        .disabled(!report.copyable()),
+                    )
+                    .child(utility(
+                        "report-close",
+                        IconName::Close,
+                        t("report.close"),
+                        cx,
+                        |shell, window, cx| shell.close_report(window, cx),
+                    )),
+            )
+            .child(summary)
+            .child(
+                div()
+                    .id("report-focus")
+                    .test_support()
+                    .role(Role::ListBox)
+                    .aria_label(t("report.open"))
+                    .track_focus(&report.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            shell.close_report(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .children(rows),
+            )
+    }
+
     fn checksum_field(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let state = &self.browser.checksum;
         let mut commands = div()
@@ -2161,6 +2440,10 @@ impl Shell {
             _ if self.search.is_some() => (
                 "centre-search",
                 self.search_view(ink, cx).into_any_element(),
+            ),
+            _ if self.report.is_some() => (
+                "centre-report",
+                self.report_view(ink, cx).into_any_element(),
             ),
             _ => (
                 "centre-assets",

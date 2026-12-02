@@ -7,6 +7,7 @@ mod game_watch;
 mod hex;
 mod i18n;
 mod motion;
+mod report;
 mod search;
 mod shell;
 mod sponsor;

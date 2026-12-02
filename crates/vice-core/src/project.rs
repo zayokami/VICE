@@ -409,8 +409,15 @@ impl Project {
     /// any other folder that fails is skipped and reported in `unreadable`.
     /// Cancellation returns `Interrupted`.
     pub fn walk(&self, cancelled: impl Fn() -> bool) -> io::Result<ProjectWalk> {
+        self.walk_from(Path::new(""), cancelled)
+    }
+
+    /// Lists `root` and everything below it. The root's own entry is not
+    /// included. An unreadable root is an error; any other folder that fails is
+    /// skipped and reported in `unreadable`. Cancellation returns `Interrupted`.
+    pub fn walk_from(&self, root: &Path, cancelled: impl Fn() -> bool) -> io::Result<ProjectWalk> {
         let mut walk = ProjectWalk::default();
-        let mut pending = vec![PathBuf::new()];
+        let mut pending = vec![root.to_owned()];
         while let Some(folder) = pending.pop() {
             if cancelled() {
                 return Err(problem(
@@ -429,7 +436,7 @@ impl Project {
                     );
                     walk.entries.extend(entries);
                 }
-                Err(error) if folder.as_os_str().is_empty() => return Err(error),
+                Err(error) if folder == root => return Err(error),
                 Err(_) => walk.unreadable.push(folder),
             }
         }

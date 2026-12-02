@@ -571,6 +571,91 @@ fn sha256_reference_reports_match_and_mismatch_and_survives_switching_files(
 }
 
 #[gpui_kit::test]
+fn checksum_report_hashes_the_current_folder_and_copies_its_lines(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 2);
+    let nested = temp.path().join("demo/assets/stream/models");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("crane.ydr"), b"asset").unwrap();
+    // A file outside the reported folder stays out of the report.
+    fs::create_dir(temp.path().join("demo/meta")).unwrap();
+    fs::write(temp.path().join("demo/meta/handling.meta"), b"asset").unwrap();
+
+    cx.update_window(handle, |_, window, cx| window.click("checksum-report", cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    // SHA-256 of the fixture bytes b"asset".
+    let digest = "d59386e0ae435e292fbe0ebcdb954b75ed5fb3922091277cb19f798fc5d50718";
+    let line = |path: std::path::PathBuf| format!("{digest}  {}\n", path.display());
+    let expected = [
+        line(Path::new("assets").join("shot-00.dat")),
+        line(Path::new("assets").join("shot-01.dat")),
+        line(
+            Path::new("assets")
+                .join("stream")
+                .join("models")
+                .join("crane.ydr"),
+        ),
+    ]
+    .concat();
+    let paths = cx.read(|cx| {
+        let shell = shell.read(cx);
+        let report = shell.report.as_ref().unwrap();
+        assert!(report.running.is_none());
+        assert_eq!((report.done, report.failed, report.unreadable), (3, 0, 0));
+        assert!(
+            report
+                .rows
+                .iter()
+                .all(|row| { matches!(&row.digest, Some(Ok(value)) if value == digest) })
+        );
+        assert_eq!(report.copy_text(), expected);
+        report
+            .rows
+            .iter()
+            .map(|row| row.path.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        paths,
+        [
+            "assets/shot-00.dat",
+            "assets/shot-01.dat",
+            "assets/stream/models/crane.ydr",
+        ]
+    );
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("report-view").is_some());
+    view.update(|window, cx| window.click("report-copy", cx));
+    assert_eq!(
+        cx.read(|cx| cx.read_from_clipboard().unwrap().text())
+            .unwrap(),
+        expected
+    );
+    cx.update_window(handle, |_, window, cx| window.click("report-close", cx))
+        .unwrap();
+    assert!(cx.read(|cx| shell.read(cx).report.is_none()));
+}
+
+#[gpui_kit::test]
+fn checksum_report_says_when_the_folder_has_no_files(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 0);
+    cx.update_window(handle, |_, window, cx| window.click("checksum-report", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let report = shell.read(cx).report.as_ref().unwrap();
+        assert!(report.rows.is_empty());
+        assert!(report.running.is_none());
+        assert!(report.error.is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 2);
