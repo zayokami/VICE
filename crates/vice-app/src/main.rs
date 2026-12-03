@@ -9,6 +9,7 @@ mod editor;
 mod game_keys;
 mod game_watch;
 mod hashgen;
+mod heat;
 mod hex;
 mod i18n;
 mod motion;
@@ -46,7 +47,8 @@ gpui_kit::actions!(
         FilterAssets,
         SearchProject,
         HashGenerator,
-        ToggleUiDebug
+        ToggleUiDebug,
+        ToggleDebugMenu
     ]
 );
 
@@ -58,6 +60,7 @@ fn bind_project_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", SearchProject, Some("Vice")),
         KeyBinding::new("ctrl-shift-h", HashGenerator, Some("Vice")),
         KeyBinding::new("ctrl-shift-d", ToggleUiDebug, Some("Vice")),
+        KeyBinding::new("ctrl-shift-m", ToggleDebugMenu, Some("Vice")),
     ]);
 }
 

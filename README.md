@@ -144,7 +144,9 @@ VICE only ends its own process; it never stops, suspends, or blocks the game or 
 
 ### UI debug mode
 
-Press **Ctrl+Shift+D** to overlay four red corner frames and a **UI DEBUG MODE** label on any page. The overlay paints above the interface but registers no input, so controls underneath keep working. Start VICE with `--ui-debug` to enable it immediately, including on Home and Settings. The state lasts for the session and is not saved.
+Press **Ctrl+Shift+D** to draw a thick red service-mode-style frame around the whole window: a vertical **UI DEBUG MODE** label on the left edge, **VICE** and the current window size along the bottom, and a live HUD in the top-right corner with the cursor coordinates, window size, UI scale, theme, and current page. The overlay paints above the interface but registers no input, so controls underneath keep working. Start VICE with `--ui-debug` to enable it immediately, including on Home and Settings. The state lasts for the session and is not saved.
+
+Press **Ctrl+Shift+M** to open the **UI Debug Menu** and jump straight to a page or surface: Home, Projects, Settings, the asset list, project search, Hash Generator, checksum report, text editor, hex viewer, archive and texture viewers, or the New Project, About, and Sponsor windows. It also previews the Edit Mode prompt, the four error-banner actions, a status-line message, the BattlEye warning, the draft-recovery banner, and the game-guard notice. Rows that need a project, a matching file, or open tabs show why they are unavailable; **Up**/**Down** move, **Enter** opens, and **Esc** closes. Opening the menu also turns the red frame on.
 
 ### Translations
 

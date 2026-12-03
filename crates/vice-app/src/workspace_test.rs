@@ -3184,9 +3184,9 @@ fn the_leak_scan_runs_only_for_gta_vi_projects(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn ui_debug_mode_draws_corner_frames_and_a_label(cx: &mut TestAppContext) {
+fn ui_debug_mode_draws_the_frame_and_label(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
-    let (handle, _shell) = open_shell(cx, temp.path());
+    let (handle, shell) = open_shell(cx, temp.path());
     let mut view = VisualTestContext::from_window(handle, cx);
     view.update(|window, cx| window.render_frame(cx));
     assert!(view.debug_bounds("ui-debug").is_none());
@@ -3195,10 +3195,134 @@ fn ui_debug_mode_draws_corner_frames_and_a_label(cx: &mut TestAppContext) {
     view.update(|window, cx| window.render_frame(cx));
     assert!(view.debug_bounds("ui-debug").is_some());
     assert!(view.debug_bounds("ui-debug-label").is_some());
+    assert!(view.debug_bounds("ui-debug-hud").is_some());
+
+    view.update(|window, cx| window.hover("Settings", cx));
+    cx.read(|cx| assert!(shell.read(cx).mouse.is_some()));
 
     view.update(|window, cx| window.press("ctrl-shift-d", cx));
     view.update(|window, cx| window.render_frame(cx));
     assert!(view.debug_bounds("ui-debug").is_none());
+}
+
+#[gpui_kit::test]
+fn debug_menu_previews_a_ui_surface(cx: &mut TestAppContext) {
+    use crate::shell::DebugTarget;
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.press("ctrl-shift-m", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.debug_menu);
+        assert!(shell.ui_debug);
+    });
+    assert!(view.debug_bounds("debug-menu").is_some());
+
+    let hash_index = DebugTarget::ALL
+        .iter()
+        .position(|target| *target == DebugTarget::HashGen)
+        .expect("the hash generator row");
+    view.update(|window, cx| window.click(("debug-menu-row", hash_index), cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(!shell.debug_menu);
+        assert!(shell.hashgen.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn debug_menu_previews_error_and_notice_banners(cx: &mut TestAppContext) {
+    use crate::shell::DebugTarget;
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let mut view = VisualTestContext::from_window(handle, cx);
+    let activate = |cx: &mut TestAppContext, target: DebugTarget| {
+        cx.update_window(handle, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                let index = DebugTarget::ALL
+                    .iter()
+                    .position(|candidate| *candidate == target)
+                    .expect("the debug target");
+                shell.activate_debug_target(index, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+
+    activate(cx, DebugTarget::BattlEye);
+    assert!(view.debug_bounds("battle-eye-banner").is_some());
+
+    activate(cx, DebugTarget::Recovery);
+    assert!(view.debug_bounds("recovery-banner").is_some());
+
+    activate(cx, DebugTarget::GameGuard);
+    assert!(view.debug_bounds("game-block").is_some());
+    view.update(|window, cx| window.click("debug-game-guard-close", cx));
+    cx.read(|cx| assert!(!shell.read(cx).debug_game_block));
+
+    activate(cx, DebugTarget::BustedNotice);
+    assert!(view.debug_bounds("busted").is_some());
+    view.update(|window, cx| window.click("debug-busted-close", cx));
+    cx.read(|cx| assert!(!shell.read(cx).debug_busted));
+
+    activate(cx, DebugTarget::StatusMessage);
+    cx.read(|cx| {
+        assert!(matches!(
+            &shell.read(cx).feedback,
+            Feedback::Status("debug.status_sample")
+        ))
+    });
+
+    activate(cx, DebugTarget::ErrorOpenProject);
+    cx.read(|cx| {
+        assert!(matches!(
+            &shell.read(cx).feedback,
+            Feedback::Error {
+                recovery: crate::shell::Recovery::OpenProject { .. },
+                ..
+            }
+        ))
+    });
+}
+
+#[gpui_kit::test]
+fn the_six_star_easter_egg_renders_over_the_leak_notice(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    shell.update(cx, |shell, cx| {
+        shell.debug_busted = true;
+        shell.crime_reported = true;
+        shell.crime_stars = 6;
+        cx.notify();
+    });
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("busted").is_some());
+    assert!(view.debug_bounds("crime-report").is_some());
+    for selector in [
+        "crime-star-0",
+        "crime-star-1",
+        "crime-star-2",
+        "crime-star-3",
+        "crime-star-4",
+        "crime-star-5",
+    ] {
+        assert!(view.debug_bounds(selector).is_some(), "{selector}");
+    }
+    view.update(|window, cx| window.click("debug-busted-close", cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(!shell.debug_busted);
+        assert!(!shell.crime_reported);
+        assert_eq!(shell.crime_stars, 0);
+    });
 }
 
 #[gpui_kit::test]

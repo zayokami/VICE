@@ -5,6 +5,7 @@ use crate::dead_hand;
 use crate::editor::Editor;
 use crate::game_keys;
 use crate::hashgen::{Algorithm as HashAlgorithm, Format as HashFormat, HashGenerator};
+use crate::heat;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
@@ -38,6 +39,301 @@ pub enum Page {
     Workspace,
     Projects,
     Settings,
+}
+
+/// A UI surface the debug menu can jump to or preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugTarget {
+    Home,
+    Projects,
+    Settings,
+    Assets,
+    Search,
+    HashGen,
+    Report,
+    Editor,
+    Hex,
+    Archive,
+    Ytd,
+    Wtd,
+    Texture,
+    NewProject,
+    About,
+    Sponsor,
+    Unlock,
+    ErrorBanner,
+    ErrorOpenProject,
+    ErrorCreateProject,
+    ErrorRefreshAssets,
+    StatusMessage,
+    BattlEye,
+    Recovery,
+    GameGuard,
+    BustedNotice,
+    CrimeReport,
+    ToggleFrame,
+}
+
+impl DebugTarget {
+    pub const ALL: [Self; 28] = [
+        Self::Home,
+        Self::Projects,
+        Self::Settings,
+        Self::Assets,
+        Self::Search,
+        Self::HashGen,
+        Self::Report,
+        Self::Editor,
+        Self::Hex,
+        Self::Archive,
+        Self::Ytd,
+        Self::Wtd,
+        Self::Texture,
+        Self::NewProject,
+        Self::About,
+        Self::Sponsor,
+        Self::Unlock,
+        Self::ErrorBanner,
+        Self::ErrorOpenProject,
+        Self::ErrorCreateProject,
+        Self::ErrorRefreshAssets,
+        Self::StatusMessage,
+        Self::BattlEye,
+        Self::Recovery,
+        Self::GameGuard,
+        Self::BustedNotice,
+        Self::CrimeReport,
+        Self::ToggleFrame,
+    ];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Home => "nav.home",
+            Self::Projects => "nav.projects",
+            Self::Settings => "nav.settings",
+            Self::Assets => "nav.workspace",
+            Self::Search => "debug.search",
+            Self::HashGen => "hashgen.title",
+            Self::Report => "report.open",
+            Self::Editor => "debug.editor",
+            Self::Hex => "debug.hex",
+            Self::Archive => "rpf.title",
+            Self::Ytd => "debug.ytd",
+            Self::Wtd => "debug.wtd",
+            Self::Texture => "debug.texture",
+            Self::NewProject => "debug.new_project",
+            Self::About => "about.title",
+            Self::Sponsor => "sponsor.title",
+            Self::Unlock => "debug.unlock",
+            Self::ErrorBanner => "debug.error",
+            Self::ErrorOpenProject => "debug.error_open",
+            Self::ErrorCreateProject => "debug.error_create",
+            Self::ErrorRefreshAssets => "debug.error_refresh",
+            Self::StatusMessage => "debug.status_message",
+            Self::BattlEye => "debug.battleye",
+            Self::Recovery => "debug.recovery",
+            Self::GameGuard => "debug.game_guard",
+            Self::BustedNotice => "debug.busted",
+            Self::CrimeReport => "debug.crime_report",
+            Self::ToggleFrame => "debug.frame",
+        }
+    }
+
+    /// Why a disabled row is disabled. Enabled rows show no hint.
+    pub fn hint_key(self) -> Option<&'static str> {
+        match self {
+            Self::Home
+            | Self::Projects
+            | Self::Settings
+            | Self::NewProject
+            | Self::About
+            | Self::Sponsor
+            | Self::Unlock
+            | Self::ErrorBanner
+            | Self::ErrorOpenProject
+            | Self::ErrorCreateProject
+            | Self::ErrorRefreshAssets
+            | Self::StatusMessage
+            | Self::GameGuard
+            | Self::BustedNotice
+            | Self::CrimeReport
+            | Self::ToggleFrame => None,
+            Self::Assets
+            | Self::Search
+            | Self::HashGen
+            | Self::Report
+            | Self::BattlEye
+            | Self::Recovery => Some("debug.needs_project"),
+            Self::Editor => Some("debug.needs_tabs"),
+            Self::Hex => Some("debug.needs_file"),
+            Self::Archive | Self::Ytd | Self::Wtd | Self::Texture => {
+                Some("debug.needs_matching_file")
+            }
+        }
+    }
+
+    pub fn enabled(self, shell: &Shell, cx: &App) -> bool {
+        let project = shell.project.is_some();
+        match self {
+            Self::Assets
+            | Self::Search
+            | Self::HashGen
+            | Self::Report
+            | Self::BattlEye
+            | Self::Recovery => project,
+            Self::Editor => shell
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.read(cx).has_tabs()),
+            Self::Hex => project && selected_file(shell).is_some(),
+            Self::Archive => project && selected_extension(shell, "rpf"),
+            Self::Ytd => project && selected_extension(shell, "ytd"),
+            Self::Wtd => project && selected_extension(shell, "wtd"),
+            Self::Texture => project && selected_extension(shell, "dds"),
+            _ => true,
+        }
+    }
+
+    pub fn is_current(self, shell: &Shell, cx: &App) -> bool {
+        match self {
+            Self::Home => shell.page == Page::Home,
+            Self::Projects => shell.page == Page::Projects,
+            Self::Settings => shell.page == Page::Settings,
+            Self::Assets => {
+                shell.page == Page::Workspace
+                    && shell.project.is_some()
+                    && !shell.show_editor
+                    && shell.search.is_none()
+                    && shell.report.is_none()
+                    && shell.hex.is_none()
+                    && shell.rpf.is_none()
+                    && shell.ytd.is_none()
+                    && shell.wtd.is_none()
+                    && shell.texture_preview.is_none()
+                    && shell.hashgen.is_none()
+            }
+            Self::Search => shell.search.is_some(),
+            Self::HashGen => shell.hashgen.is_some(),
+            Self::Report => shell.report.is_some(),
+            Self::Editor => {
+                shell.show_editor
+                    && shell
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.read(cx).has_tabs())
+            }
+            Self::Hex => shell.hex.is_some(),
+            Self::Archive => shell.rpf.is_some(),
+            Self::Ytd => shell.ytd.is_some(),
+            Self::Wtd => shell.wtd.is_some(),
+            Self::Texture => shell.texture_preview.is_some(),
+            Self::BattlEye => shell.debug_battleye,
+            Self::Recovery => shell.debug_recovery,
+            Self::GameGuard => shell.debug_game_block,
+            Self::BustedNotice => shell.debug_busted,
+            Self::CrimeReport => shell.crime_reported,
+            Self::ToggleFrame => shell.ui_debug,
+            _ => false,
+        }
+    }
+
+    pub fn activate(self, shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
+        match self {
+            Self::Home => {
+                shell.page = Page::Home;
+                shell.show_editor = false;
+            }
+            Self::Projects => shell.page = Page::Projects,
+            Self::Settings => shell.page = Page::Settings,
+            Self::Assets => shell.show_assets(window, cx),
+            Self::Search => shell.open_search(window, cx),
+            Self::HashGen => shell.open_hash_generator(window, cx),
+            Self::Report => shell.report_folder(shell.browser.current.clone(), window, cx),
+            Self::Editor => {
+                shell.page = Page::Workspace;
+                if let Some(editor) = &shell.editor
+                    && editor.read(cx).has_tabs()
+                {
+                    shell.show_editor = true;
+                    shell.compact_pane = CompactPane::Content;
+                    editor.update(cx, |editor, cx| editor.focus_active(window, cx));
+                }
+            }
+            Self::Hex => {
+                if let Some(entry) = selected_file(shell) {
+                    let path = entry.relative.clone();
+                    shell.open_hex(path, window, cx);
+                }
+            }
+            Self::Archive => shell.open_archive(window, cx),
+            Self::Ytd => shell.open_ytd(window, cx),
+            Self::Wtd => shell.open_wtd(window, cx),
+            Self::Texture => shell.open_texture_preview(window, cx),
+            Self::NewProject => shell.pick(true, window, cx),
+            Self::About => shell.open_about(window, cx),
+            Self::Sponsor => shell.open_sponsor(window, cx),
+            Self::Unlock => {
+                shell.unlock_prompt = true;
+                shell.unlock_prompt_dont_ask = false;
+            }
+            Self::ErrorBanner => {
+                shell.feedback = Feedback::Error {
+                    message: t("debug.error_sample"),
+                    recovery: Recovery::Dismiss,
+                }
+            }
+            Self::ErrorOpenProject => {
+                shell.feedback = Feedback::Error {
+                    message: t("debug.error_sample"),
+                    recovery: Recovery::OpenProject { missing: None },
+                }
+            }
+            Self::ErrorCreateProject => {
+                shell.feedback = Feedback::Error {
+                    message: t("debug.error_sample"),
+                    recovery: Recovery::CreateProject,
+                }
+            }
+            Self::ErrorRefreshAssets => {
+                shell.feedback = Feedback::Error {
+                    message: t("debug.error_sample"),
+                    recovery: Recovery::RefreshAssets,
+                }
+            }
+            Self::StatusMessage => shell.feedback = Feedback::Status("debug.status_sample"),
+            Self::BattlEye => {
+                shell.page = Page::Workspace;
+                shell.debug_battleye = true;
+                shell.battle_eye_dismissed = false;
+            }
+            Self::Recovery => {
+                shell.page = Page::Workspace;
+                shell.debug_recovery = true;
+            }
+            Self::GameGuard => shell.debug_game_block = true,
+            Self::BustedNotice => shell.debug_busted = true,
+            Self::CrimeReport => {
+                shell.debug_busted = true;
+                shell.crime_reported = true;
+                shell.crime_stars = 6;
+            }
+            Self::ToggleFrame => shell.toggle_ui_debug(cx),
+        }
+        cx.notify();
+    }
+}
+
+fn selected_file(shell: &Shell) -> Option<&vice_core::Entry> {
+    shell
+        .browser
+        .selection()
+        .filter(|entry| entry.kind == EntryKind::File)
+}
+
+fn selected_extension(shell: &Shell, extension: &str) -> bool {
+    selected_file(shell)
+        .and_then(|entry| entry.relative.extension())
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -629,6 +925,16 @@ pub struct Shell {
     pub page: Page,
     /// Draw the red debug frame and label over the whole window.
     pub ui_debug: bool,
+    pub debug_battleye: bool,
+    pub debug_recovery: bool,
+    pub debug_game_block: bool,
+    pub debug_busted: bool,
+    /// Last pointer position in window coordinates, shown by the debug HUD.
+    pub mouse: Option<Point<Pixels>>,
+    pub debug_menu: bool,
+    pub(crate) debug_menu_selected: usize,
+    pub debug_menu_focus: FocusHandle,
+    pub debug_menu_scroll: UniformListScrollHandle,
     pub focus: FocusHandle,
     pub selected_game: Option<Game>,
     pub project: Option<Project>,
@@ -691,6 +997,9 @@ pub struct Shell {
     /// A CyberLeek file was found; VICE warns and closes itself.
     pub wanted_level: Option<dead_hand::WantedFile>,
     pub busted_seconds: u32,
+    /// Ten leak detections raise the hidden six-star easter egg.
+    pub crime_reported: bool,
+    pub crime_stars: usize,
     apb_serial: u64,
     /// Independent, non-resettable tripwire for the watchdog.
     six_stars: Arc<AtomicBool>,
@@ -831,6 +1140,15 @@ impl Shell {
         let mut shell = Self {
             page: Page::Home,
             ui_debug: false,
+            debug_battleye: false,
+            debug_recovery: false,
+            debug_game_block: false,
+            debug_busted: false,
+            mouse: None,
+            debug_menu: false,
+            debug_menu_selected: 0,
+            debug_menu_focus: cx.focus_handle().tab_stop(true),
+            debug_menu_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             selected_game: None,
             project: None,
@@ -892,6 +1210,8 @@ impl Shell {
             battle_eye_request: 0,
             wanted_level: None,
             busted_seconds: 0,
+            crime_reported: false,
+            crime_stars: 0,
             apb_serial: 0,
             six_stars: Arc::new(AtomicBool::new(false)),
             recovery: None,
@@ -1778,6 +2098,9 @@ impl Shell {
         if self.wanted_level.is_some() {
             return;
         }
+        if heat::record_attempt(&self.store.0) {
+            self.show_crime_report(cx);
+        }
         self.wanted_level = Some(suspect);
         self.six_stars.store(true, Ordering::Relaxed);
         self.busted_seconds = 10;
@@ -1819,6 +2142,28 @@ impl Shell {
         .detach();
     }
 
+    /// The hidden ten-hit easter egg: six wanted stars climb in, then the
+    /// regular ten-second leak countdown still ends the session.
+    fn show_crime_report(&mut self, cx: &mut Context<Self>) {
+        self.crime_reported = true;
+        self.crime_stars = 0;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            for star in 1..=6 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.crime_reported {
+                        shell.crime_stars = star;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn reset_browser(&mut self) {
         self.cancel_surface_jobs();
         self.reset_battle_eye();
@@ -1836,6 +2181,13 @@ impl Shell {
         self.scheduler.cancel_key("archive-search-index");
         self.archive_index = None;
         self.hashgen = None;
+        self.debug_menu = false;
+        self.debug_battleye = false;
+        self.debug_recovery = false;
+        self.debug_game_block = false;
+        self.debug_busted = false;
+        self.crime_reported = false;
+        self.crime_stars = 0;
         self.hex = None;
         self.report = None;
         self.headers = None;
@@ -2390,6 +2742,82 @@ impl Shell {
     /// starts with it on.
     pub fn toggle_ui_debug(&mut self, cx: &mut Context<Self>) {
         self.ui_debug = !self.ui_debug;
+        cx.notify();
+    }
+
+    /// Opens the list of UI surfaces to preview. Opening it also turns the red
+    /// frame on so the mode is visible behind the menu.
+    pub fn toggle_debug_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.debug_menu {
+            self.close_debug_menu(window, cx);
+            return;
+        }
+        self.debug_menu = true;
+        self.ui_debug = true;
+        self.debug_menu_selected = 0;
+        self.debug_menu_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+        window.focus(&self.debug_menu_focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_debug_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.debug_menu = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn step_debug_menu(&mut self, down: bool, cx: &mut Context<Self>) {
+        let last = DebugTarget::ALL.len().saturating_sub(1);
+        self.debug_menu_selected = if down {
+            (self.debug_menu_selected + 1).min(last)
+        } else {
+            self.debug_menu_selected.saturating_sub(1)
+        };
+        self.debug_menu_scroll
+            .scroll_to_item(self.debug_menu_selected, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Activates a debug row, closing the menu first unless the row is the
+    /// frame toggle (which should stay visible while it changes).
+    pub fn activate_debug_target(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = DebugTarget::ALL.get(index).copied() else {
+            return;
+        };
+        if !target.enabled(self, cx) {
+            return;
+        }
+        if target == DebugTarget::ToggleFrame {
+            target.activate(self, window, cx);
+            cx.notify();
+            return;
+        }
+        self.debug_menu = false;
+        target.activate(self, window, cx);
+        cx.notify();
+    }
+
+    /// Returns to the workspace asset list from any centre surface.
+    pub fn show_assets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_surface_jobs();
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.report = None;
+        self.texture_preview = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.wtd = None;
+        self.search = None;
+        self.archive_filter = None;
+        self.compact_pane = CompactPane::Content;
+        window.focus(&self.list_focus, cx);
         cx.notify();
     }
 
@@ -4590,6 +5018,11 @@ impl Shell {
 
     pub fn restore_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(snapshot) = self.recovery.take() else {
+            if self.debug_recovery {
+                self.debug_recovery = false;
+                self.feedback = Feedback::Idle;
+                cx.notify();
+            }
             return;
         };
         let Some(project) = self.project.clone() else {
@@ -4651,6 +5084,12 @@ impl Shell {
     }
 
     pub fn discard_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.recovery.is_none() && self.debug_recovery {
+            self.debug_recovery = false;
+            self.feedback = Feedback::Idle;
+            cx.notify();
+            return;
+        }
         self.forget_recovery_checkpoint();
         self.recovery = None;
         self.feedback = Feedback::Status("status.recovery_discarded");

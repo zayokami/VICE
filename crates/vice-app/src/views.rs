@@ -1,7 +1,8 @@
 use crate::{
-    FilterAssets, HashGenerator, NewProject, OpenProject, SearchProject, ToggleUiDebug,
+    FilterAssets, HashGenerator, NewProject, OpenProject, SearchProject, ToggleDebugMenu,
+    ToggleUiDebug,
     i18n::{self, Language, t, tf},
-    shell::{Feedback, Page, Recovery, Shell},
+    shell::{DebugTarget, Feedback, Page, Recovery, Shell},
     sponsor,
     style::{Ink, meta_font, size, ui_font},
 };
@@ -1249,7 +1250,11 @@ impl Shell {
     }
 
     fn recovery_banner(&self, ink: Ink, cx: &Context<Self>) -> Option<AnyElement> {
-        let recovery = self.recovery.as_ref()?;
+        let count = self
+            .recovery
+            .as_ref()
+            .map(|recovery| recovery.drafts.len())
+            .or_else(|| self.debug_recovery.then_some(1))?;
         Some(
             div()
                 .id("recovery-banner")
@@ -1288,10 +1293,7 @@ impl Shell {
                                 .text_size(px(size::META))
                                 .text_color(ink.quiet)
                                 .whitespace_normal()
-                                .child(tf(
-                                    "recovery.body",
-                                    &[("count", &recovery.drafts.len().to_string())],
-                                )),
+                                .child(tf("recovery.body", &[("count", &count.to_string())])),
                         )
                         .child(
                             div()
@@ -1325,13 +1327,16 @@ impl Shell {
     }
 
     fn battle_eye_banner(&self, ink: Ink, cx: &Context<Self>) -> Option<AnyElement> {
-        if self.page != Page::Workspace
-            || self.battle_eye != crate::battle_eye::BattlEyeState::Enabled
-            || self.battle_eye_dismissed
-            || !self
-                .project
-                .as_ref()
-                .is_some_and(|project| project.game == Game::GtaVEnhanced)
+        if self.page != Page::Workspace {
+            return None;
+        }
+        if !self.debug_battleye
+            && (self.battle_eye != crate::battle_eye::BattlEyeState::Enabled
+                || self.battle_eye_dismissed
+                || !self
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| project.game == Game::GtaVEnhanced))
         {
             return None;
         }
@@ -1386,7 +1391,10 @@ impl Shell {
                                         "battle-eye-check",
                                         t("battleye.check"),
                                         cx,
-                                        |shell, _, cx| shell.check_battle_eye(cx),
+                                        |shell, _, cx| {
+                                            shell.debug_battleye = false;
+                                            shell.check_battle_eye(cx);
+                                        },
                                     )
                                     .small(),
                                 )
@@ -1395,7 +1403,10 @@ impl Shell {
                                         "battle-eye-dismiss",
                                         t("battleye.dismiss"),
                                         cx,
-                                        |shell, _, cx| shell.dismiss_battle_eye(cx),
+                                        |shell, _, cx| {
+                                            shell.debug_battleye = false;
+                                            shell.dismiss_battle_eye(cx);
+                                        },
                                     )
                                     .small()
                                     .ghost(),
@@ -2477,7 +2488,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.wanted_level.as_ref()?;
+        let preview = self.wanted_level.is_none() && self.debug_busted;
+        if self.wanted_level.is_none() && !preview {
+            return None;
+        }
+        let seconds = if preview { 10 } else { self.busted_seconds };
         Some(
             div()
                 .id("busted-backdrop")
@@ -2515,7 +2530,7 @@ impl Shell {
                             div()
                                 .text_color(ink.quiet)
                                 .whitespace_normal()
-                                .child(t("busted.body")),
+                                .child(tf("busted.body", &[("seconds", &seconds.to_string())])),
                         )
                         .child(
                             div()
@@ -2523,19 +2538,175 @@ impl Shell {
                                 .text_color(ink.warning)
                                 .child(tf(
                                     "busted.countdown",
-                                    &[("seconds", &self.busted_seconds.to_string())],
+                                    &[("seconds", &seconds.to_string())],
                                 )),
                         )
-                        .child(
+                        .child(if preview {
+                            action(
+                                "debug-busted-close",
+                                t("debug.close_preview"),
+                                cx,
+                                |shell, _, cx| {
+                                    shell.debug_busted = false;
+                                    shell.crime_reported = false;
+                                    shell.crime_stars = 0;
+                                    cx.notify();
+                                },
+                            )
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(10.))
+                            .into_any_element()
+                        } else {
                             action("busted-quit", t("busted.quit"), cx, |_, _, cx| cx.quit())
                                 .small()
                                 .h(px(size::BUTTON))
-                                .px(px(10.)),
-                        ),
+                                .px(px(10.))
+                                .into_any_element()
+                        }),
                     crate::motion::RISE,
                     window,
                     cx,
                 ))
+                .into_any_element(),
+        )
+    }
+
+    /// The hidden ten-hit reference: six wanted stars climb in at the top-right
+    /// while the leak notice is up. The note underneath is deliberately clear
+    /// that nothing was reported anywhere.
+    fn crime_report_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.crime_reported {
+            return None;
+        }
+        let white = rgb(0xFFFFFF);
+        let mut star = |index: usize| {
+            let graphic = div()
+                .relative()
+                .w(px(28.))
+                .h(px(28.))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::StarFill)
+                                .with_size(px(32.))
+                                .text_color(rgba(0xFFFF_FF12)),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::StarFill)
+                                .with_size(px(25.))
+                                .text_color(rgba(0xFFFF_FF24)),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::StarFill)
+                                .with_size(px(19.))
+                                .text_color(white),
+                        ),
+                );
+            div()
+                .id(("crime-star", index))
+                .debug_selector(move || format!("crime-star-{index}"))
+                .w(px(28.))
+                .h(px(28.))
+                .child(crate::motion::reveal(
+                    format!("crime-star-reveal-{index}"),
+                    graphic,
+                    2.,
+                    window,
+                    cx,
+                ))
+                .into_any_element()
+        };
+        let slots = (0..6).map(|index| {
+            if index < self.crime_stars {
+                star(index)
+            } else {
+                div().w(px(28.)).h(px(28.)).into_any_element()
+            }
+        });
+        let stars = div()
+            .id("crime-stars")
+            .debug_selector(|| "crime-stars".into())
+            .absolute()
+            .top(px(18.))
+            .right(px(18.))
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .children(slots);
+        let note = div()
+            .w_full()
+            .px(px(14.))
+            .py(px(12.))
+            .rounded(px(4.))
+            .bg(rgba(0x1415_18D9))
+            .border_1()
+            .border_color(rgba(0xFFFF_FF14))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(14.))
+                    .text_color(white)
+                    .child(t("busted.crime_title")),
+            )
+            .child(
+                div()
+                    .text_size(px(size::META))
+                    .line_height(px(size::META_LINE))
+                    .text_color(rgba(0xFFFF_FFD9))
+                    .whitespace_normal()
+                    .child(t("busted.crime_note")),
+            );
+        let top = (f32::from(window.viewport_size().height) * 0.30).max(96.);
+        Some(
+            div()
+                .id("crime-report")
+                .debug_selector(|| "crime-report".into())
+                .absolute()
+                .inset_0()
+                .child(stars)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(16.))
+                        .top(px(top))
+                        .w(px(300.))
+                        .child(crate::motion::reveal(
+                            "crime-report-note",
+                            note,
+                            3.,
+                            window,
+                            cx,
+                        )),
+                )
                 .into_any_element(),
         )
     }
@@ -2547,7 +2718,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let exe = self.game_block.as_ref()?;
+        let preview = self.debug_game_block && self.game_block.is_none();
+        let exe = self
+            .game_block
+            .as_deref()
+            .or_else(|| preview.then_some("GTA5.exe"))?;
         let game = crate::game_watch::product_label(exe);
         Some(
             div()
@@ -2586,12 +2761,27 @@ impl Shell {
                                 .text_color(ink.quiet)
                                 .child(tf("game.block_body", &[("game", game)])),
                         )
-                        .child(
+                        .child(if preview {
+                            action(
+                                "debug-game-guard-close",
+                                t("debug.close_preview"),
+                                cx,
+                                |shell, _, cx| {
+                                    shell.debug_game_block = false;
+                                    cx.notify();
+                                },
+                            )
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(10.))
+                            .into_any_element()
+                        } else {
                             action("quit-now", t("game.quit_now"), cx, |_, _, cx| cx.quit())
                                 .small()
                                 .h(px(size::BUTTON))
-                                .px(px(10.)),
-                        ),
+                                .px(px(10.))
+                                .into_any_element()
+                        }),
                     crate::motion::RISE,
                     window,
                     cx,
@@ -2647,57 +2837,357 @@ fn preference_row(label: impl IntoElement, control: impl IntoElement, ink: Ink) 
 }
 
 impl Shell {
-    /// A loud, decorative frame for checking layout and UI states. None of its
-    /// elements register a hitbox, so every control underneath stays clickable.
-    fn ui_debug_overlay(&self, ink: Ink) -> impl IntoElement {
-        let red = ink.error;
-        let corner = |top: bool, left: bool| {
-            div()
-                .absolute()
-                .w(px(40.))
-                .h(px(40.))
-                .border_2()
-                .border_color(red)
-                .when(top, |corner| corner.top(px(8.)))
-                .when(!top, |corner| corner.bottom(px(8.)))
-                .when(left, |corner| corner.left(px(8.)))
-                .when(!left, |corner| corner.right(px(8.)))
+    /// A Tesla service-mode style frame for checking layout and UI states: a
+    /// thick red border around the whole window, a vertical label on the left,
+    /// and status text along the bottom. None of its elements register a
+    /// hitbox, so every control underneath stays clickable.
+    fn ui_debug_overlay(
+        &self,
+        width: f32,
+        height: f32,
+        scale: f32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        const EDGE: f32 = 10.;
+        let red = rgb(0xE82127);
+        let white = rgb(0xFFFFFF);
+        let quiet = rgba(0xFFFFFF99);
+        let vertical = "U\nI\n\nD\nE\nB\nU\nG\n\nM\nO\nD\nE";
+        let size = format!("{} × {}", width.round() as i32, height.round() as i32);
+        let cursor = self
+            .mouse
+            .map(|position| {
+                format!(
+                    "{}, {}",
+                    f32::from(position.x).round() as i32,
+                    f32::from(position.y).round() as i32
+                )
+            })
+            .unwrap_or_else(|| "—".into());
+        let page = match self.page {
+            Page::Home => "Home",
+            Page::Workspace => "Workspace",
+            Page::Projects => "Projects",
+            Page::Settings => "Settings",
         };
+        let theme = if self.prefs.dark { "Dark" } else { "Light" };
+        let row = |label: &str, value: String| {
+            div()
+                .flex()
+                .justify_between()
+                .gap(px(8.))
+                .child(div().text_color(quiet).child(label.to_owned()))
+                .child(div().text_color(white).child(value))
+        };
+        let owner = cx.entity();
+        let hud = div()
+            .id("ui-debug-hud")
+            .debug_selector(|| "ui-debug-hud".into())
+            .absolute()
+            .top(px(EDGE + 8.))
+            .right(px(EDGE + 8.))
+            .w(px(196.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(4.))
+            .bg(rgba(0x0B0C_0E99))
+            .border_1()
+            .border_color(red)
+            .font(meta_font())
+            .text_size(px(10.))
+            .line_height(px(12.))
+            .child(row("CURSOR", cursor))
+            .child(row("WINDOW", size.clone()))
+            .child(row("SCALE", format!("{scale:.2}×")))
+            .child(row("THEME", theme.into()))
+            .child(row("PAGE", page.into()));
+        let top = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(EDGE))
+            .bg(red);
+        let bottom = div()
+            .absolute()
+            .bottom(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(EDGE))
+            .bg(red);
+        let left = div()
+            .absolute()
+            .top(px(0.))
+            .bottom(px(0.))
+            .left(px(0.))
+            .w(px(EDGE))
+            .bg(red);
+        let right = div()
+            .absolute()
+            .top(px(0.))
+            .bottom(px(0.))
+            .right(px(0.))
+            .w(px(EDGE))
+            .bg(red);
         div()
             .id("ui-debug")
             .debug_selector(|| "ui-debug".into())
             .absolute()
             .inset_0()
-            .flex()
-            .flex_col()
-            .items_center()
+            .child(top)
+            .child(bottom)
+            .child(left)
+            .child(right)
+            .child(hud)
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _cx| {
+                        let owner = owner.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                owner.update(cx, |shell, cx| {
+                                    shell.mouse = Some(event.position);
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 div()
-                    .id("ui-debug-label")
-                    .debug_selector(|| "ui-debug-label".into())
-                    .mt(px(10.))
-                    .px(px(10.))
-                    .py(px(3.))
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(red)
-                    .bg(ink.chrome)
+                    .absolute()
+                    .top(px(0.))
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .w(px(EDGE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("ui-debug-label")
+                            .debug_selector(|| "ui-debug-label".into())
+                            .font(meta_font())
+                            .text_size(px(9.))
+                            .line_height(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(white)
+                            .child(vertical),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(EDGE + 8.))
+                    .right(px(EDGE + 8.))
+                    .bottom(px(0.))
+                    .h(px(EDGE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .font(meta_font())
+                    .text_size(px(9.))
+                    .line_height(px(9.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(white)
+                    .child("VICE")
+                    .child(size),
+            )
+    }
+
+    fn debug_menu_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.debug_menu {
+            return None;
+        }
+        let viewport = window.viewport_size();
+        let panel_width = (f32::from(viewport.width) - 48.).clamp(320., 560.);
+        let list_height = (f32::from(viewport.height) - 150.).clamp(160., 460.);
+        Some(
+            div()
+                .id("debug-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.close_debug_menu(window, cx)),
+                )
+                .child(crate::motion::reveal(
+                    "debug-menu-window",
+                    div()
+                        .id("debug-menu")
+                        .debug_selector(|| "debug-menu".into())
+                        .role(Role::Alert)
+                        .track_focus(&self.debug_menu_focus)
+                        .w(px(panel_width))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            match event.keystroke.key.as_str() {
+                                "up" | "down" => {
+                                    shell.step_debug_menu(event.keystroke.key == "down", cx)
+                                }
+                                "enter" => {
+                                    let index = shell.debug_menu_selected;
+                                    shell.activate_debug_target(index, window, cx);
+                                }
+                                "escape" => shell.close_debug_menu(window, cx),
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(16.))
+                                .py(px(12.))
+                                .border_b_1()
+                                .border_color(ink.line)
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::Bug)
+                                        .with_size(px(size::ICON))
+                                        .text_color(ink.error),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ink.text)
+                                        .truncate()
+                                        .child(t("debug.title")),
+                                )
+                                .child(
+                                    Button::new("debug-menu-close")
+                                        .icon(Icon::new(IconName::Close).with_size(px(size::ICON)))
+                                        .accessibility_label(t("debug.close"))
+                                        .tooltip(t("debug.close"))
+                                        .tab_stop(true)
+                                        .ghost()
+                                        .size(px(size::ICON_BUTTON))
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.close_debug_menu(window, cx)
+                                        })),
+                                ),
+                        )
+                        .child(
+                            uniform_list(
+                                "debug-menu-items",
+                                DebugTarget::ALL.len(),
+                                cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                                    range
+                                        .map(|index| shell.debug_menu_row(index, ink, cx))
+                                        .collect()
+                                }),
+                            )
+                            .track_scroll(&self.debug_menu_scroll)
+                            .w_full()
+                            .h(px(list_height)),
+                        ),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn debug_menu_row(&self, index: usize, ink: Ink, cx: &Context<Self>) -> AnyElement {
+        let target = DebugTarget::ALL[index];
+        let enabled = target.enabled(self, cx);
+        let current = target.is_current(self, cx);
+        let selected = self.debug_menu_selected == index;
+        let detail = if !enabled {
+            target.hint_key().map(t).unwrap_or_default()
+        } else if target == DebugTarget::ToggleFrame {
+            t(if self.ui_debug {
+                "debug.on"
+            } else {
+                "debug.off"
+            })
+        } else {
+            String::new()
+        };
+        div()
+            .id(("debug-menu-row", index))
+            .test_support()
+            .role(Role::ListBoxOption)
+            .aria_selected(selected)
+            .w_full()
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(ink.selected))
+            .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
+            .child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .flex_none()
+                    .rounded_full()
+                    .when(current, |dot| dot.bg(ink.focus)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if enabled { ink.text } else { ink.quiet })
+                    .when(selected && enabled, |label| {
+                        label.font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(t(target.label_key())),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
                     .font(meta_font())
                     .text_size(px(size::META))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(red)
-                    .child("UI DEBUG MODE"),
+                    .text_color(if enabled { ink.quiet } else { ink.warning })
+                    .child(detail),
             )
-            .child(corner(true, true))
-            .child(corner(true, false))
-            .child(corner(false, true))
-            .child(corner(false, false))
+            .on_click(cx.listener(move |shell, _, window, cx| {
+                shell.debug_menu_selected = index;
+                shell.activate_debug_target(index, window, cx);
+            }))
+            .into_any_element()
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
+        let height = f32::from(window.viewport_size().height);
+        let scale = window.scale_factor();
         let ink = Ink::new(self.prefs.dark);
         let workspace = self.page == Page::Workspace && self.project.is_some();
         let content = match self.page {
@@ -2755,6 +3245,9 @@ impl Render for Shell {
                 shell.open_hash_generator(window, cx)
             }))
             .on_action(cx.listener(|shell, _: &ToggleUiDebug, _, cx| shell.toggle_ui_debug(cx)))
+            .on_action(cx.listener(|shell, _: &ToggleDebugMenu, window, cx| {
+                shell.toggle_debug_menu(window, cx)
+            }))
             .on_action(
                 cx.listener(|shell, _: &NewProject, window, cx| shell.pick(true, window, cx)),
             )
@@ -2786,9 +3279,13 @@ impl Render for Shell {
             .children(self.sponsor_window(ink, window, cx))
             .children(self.game_block_window(ink, window, cx))
             .children(self.busted_window(ink, window, cx))
+            .children(self.crime_report_overlay(window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
             .children(self.new_project_window(ink, cx))
-            .when(self.ui_debug, |root| root.child(self.ui_debug_overlay(ink)))
+            .children(self.debug_menu_window(ink, window, cx))
+            .when(self.ui_debug, |root| {
+                root.child(self.ui_debug_overlay(width, height, scale, cx))
+            })
     }
 }
