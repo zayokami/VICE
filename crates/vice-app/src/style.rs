@@ -33,6 +33,32 @@ pub(crate) struct Ink {
     pub error: Hsla,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{meta_font, star_gold, ui_font};
+    use gpui_kit::Hsla;
+
+    #[test]
+    fn the_star_glow_stays_opaque_and_differs_by_theme() {
+        let dark = star_gold(true);
+        let light = star_gold(false);
+        assert_eq!(dark.a, 1.0);
+        assert_eq!(light.a, 1.0);
+        assert_ne!(dark, light);
+        assert_ne!(dark, Hsla::default());
+    }
+
+    #[test]
+    fn fonts_keep_their_families_and_fallbacks() {
+        let ui = ui_font();
+        assert_eq!(ui.family.as_ref(), "Segoe UI");
+        assert!(ui.fallbacks.is_some());
+        let meta = meta_font();
+        assert_eq!(meta.family.as_ref(), "Cascadia Mono");
+        assert!(meta.fallbacks.is_some());
+    }
+}
+
 impl Ink {
     pub fn new(dark: bool) -> Self {
         if dark {

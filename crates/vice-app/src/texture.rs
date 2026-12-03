@@ -138,10 +138,15 @@ pub fn decode_file(project: &Project, path: &Path) -> Result<DecodedTexture, Pre
     let range = project
         .read_asset_range(path, 0, MAX_TEXTURE_BYTES as usize)
         .map_err(PreviewFailure::Read)?;
-    if range.len > MAX_TEXTURE_BYTES {
+    if exceeds_preview_limit(range.len) {
         return Err(PreviewFailure::TooLarge);
     }
     decode_dds(&range.bytes, 0).map_err(PreviewFailure::Decode)
+}
+
+/// Exactly the limit is allowed; one byte more is not.
+fn exceeds_preview_limit(len: u64) -> bool {
+    len > MAX_TEXTURE_BYTES
 }
 
 /// The open texture preview. `image` and `error` are both empty while decoding.
@@ -211,5 +216,33 @@ mod tests {
     fn short_and_foreign_headers_stay_honest() {
         assert_eq!(parse_dds_header(b"DDS "), Some(DdsHeader::Incomplete));
         assert_eq!(parse_dds_header(b"RSC7"), None);
+    }
+
+    #[test]
+    fn exactly_128_header_bytes_are_complete() {
+        let texture = sample_dxt1();
+        assert!(matches!(
+            parse_dds_header(&texture[..128]),
+            Some(DdsHeader::Info(_))
+        ));
+    }
+
+    #[test]
+    fn the_preview_limit_is_exclusive_above_128_mib() {
+        assert!(!exceeds_preview_limit(MAX_TEXTURE_BYTES));
+        assert!(exceeds_preview_limit(MAX_TEXTURE_BYTES + 1));
+    }
+
+    #[test]
+    fn a_file_under_the_limit_reaches_the_decoder() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let mut bytes = sample_dxt1();
+        bytes.resize(2 * 1024 * 1024, 0);
+        std::fs::write(project.root.join("big.dds"), &bytes).unwrap();
+        assert!(!matches!(
+            decode_file(&project, Path::new("big.dds")),
+            Err(PreviewFailure::TooLarge)
+        ));
     }
 }

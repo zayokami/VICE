@@ -82,6 +82,13 @@ fn system_locale() -> Option<String> {
     let mut buffer = [0u16; 85];
     // SAFETY: the buffer length passed matches the stack buffer, which outlives the call.
     let written = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+    locale_from_written(written, &buffer)
+}
+
+/// Turns `GetUserDefaultLocaleName`'s return value into the locale tag. The
+/// count includes the terminating NUL; 0 or 1 mean no usable name.
+#[cfg(windows)]
+fn locale_from_written(written: i32, buffer: &[u16]) -> Option<String> {
     (written > 1).then(|| String::from_utf16_lossy(&buffer[..written as usize - 1]))
 }
 
@@ -246,6 +253,28 @@ mod tests {
         for key in ["settings.about", "settings.about_note"] {
             assert!(ENGLISH.contains_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn language_codes_round_trip_case_insensitively() {
+        for language in Language::ALL {
+            assert_eq!(Language::from_code(language.code()), Some(language));
+            assert_eq!(
+                Language::from_code(&language.code().to_uppercase()),
+                Some(language)
+            );
+        }
+        assert_eq!(Language::from_code("fr"), None);
+        assert_eq!(Language::from_code(""), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_locale_buffer_drops_its_terminator() {
+        let buffer = [u16::from(b'e'), u16::from(b'n'), 0, 0];
+        assert_eq!(locale_from_written(0, &buffer), None);
+        assert_eq!(locale_from_written(1, &buffer), None);
+        assert_eq!(locale_from_written(3, &buffer).as_deref(), Some("en"));
     }
 
     #[test]

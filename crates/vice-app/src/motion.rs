@@ -54,10 +54,20 @@ pub fn reveal(
         .sample(window, cx);
     let progress = sample.progress;
     element
-        .opacity(0.2 + 0.8 * progress)
+        .opacity(reveal_opacity(progress))
         .relative()
-        .top(px(rise * (1.0 - progress)))
+        .top(px(reveal_offset(rise, progress)))
         .into_any_element()
+}
+
+/// Starts at 20% opacity so the first frame is visible.
+fn reveal_opacity(progress: f32) -> f32 {
+    0.2 + 0.8 * progress
+}
+
+/// The remaining rise as the panel settles.
+fn reveal_offset(rise: f32, progress: f32) -> f32 {
+    rise * (1.0 - progress)
 }
 
 /// Samples a mount/unmount animation. When `present` turns false the sample keeps
@@ -90,4 +100,58 @@ pub fn scrim(color: Hsla, progress: f32) -> Hsla {
 /// How far a leaving panel has settled, in pixels.
 pub fn leaving_offset(sample: PresenceSample, rise: f32) -> Pixels {
     px(rise * (1.0 - sample.progress))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::base::motion::MotionStatus;
+
+    fn sample(phase: PresencePhase, progress: f32) -> PresenceSample {
+        PresenceSample {
+            phase,
+            progress,
+            status: MotionStatus::Running,
+        }
+    }
+
+    #[test]
+    fn reveal_fades_in_and_rises_into_place() {
+        assert_eq!(reveal_opacity(0.0), 0.2);
+        assert_eq!(reveal_opacity(1.0), 1.0);
+        assert_eq!(reveal_offset(6.0, 0.0), 6.0);
+        assert_eq!(reveal_offset(6.0, 1.0), 0.0);
+        assert_eq!(reveal_offset(6.0, 0.25), 4.5);
+    }
+
+    #[test]
+    fn only_exiting_samples_count_as_leaving() {
+        assert!(is_leaving(sample(PresencePhase::Exiting, 0.5)));
+        for phase in [
+            PresencePhase::Entering,
+            PresencePhase::Present,
+            PresencePhase::Absent,
+        ] {
+            assert!(!is_leaving(sample(phase, 0.5)));
+        }
+    }
+
+    #[test]
+    fn the_scrim_scales_its_alpha_by_progress() {
+        let color: Hsla = gpui_kit::rgb(0xff0000).into();
+        assert_eq!(scrim(color, 0.25).a, 0.25);
+        assert_eq!(scrim(color, 0.0).a, 0.0);
+    }
+
+    #[test]
+    fn leaving_panels_settle_back_to_their_slot() {
+        assert_eq!(
+            leaving_offset(sample(PresencePhase::Exiting, 0.25), 6.0),
+            px(4.5)
+        );
+        assert_eq!(
+            leaving_offset(sample(PresencePhase::Exiting, 1.0), 6.0),
+            px(0.)
+        );
+    }
 }

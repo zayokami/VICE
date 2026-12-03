@@ -75,6 +75,18 @@ mod tests {
     }
 
     #[test]
+    fn each_choice_has_its_own_label_key() {
+        assert_eq!(Algorithm::Default.label_key(), "hashgen.default");
+        assert_eq!(
+            Algorithm::CaseSensitive.label_key(),
+            "hashgen.case_sensitive"
+        );
+        assert_eq!(Format::Hex.label_key(), "hashgen.hex");
+        assert_eq!(Format::Unsigned.label_key(), "hashgen.unsigned");
+        assert_eq!(Format::Signed.label_key(), "hashgen.signed");
+    }
+
+    #[test]
     fn default_ignores_case_and_sensitive_keeps_it() {
         assert_eq!(Algorithm::Default.hash("Adder"), 0xB779_A091);
         assert_eq!(Algorithm::Default.hash("adder"), 0xB779_A091);

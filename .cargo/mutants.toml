@@ -1,0 +1,48 @@
+# Mutants that cannot change observable behavior, or that would need a
+# deterministic filesystem fault to test. Everything else stays enabled.
+exclude_re = [
+    # An opened handle's metadata cannot report both "regular file" and
+    # "link" here, so the && mutant is equivalent.
+    'text\.rs:49:28: replace \|\| with && in regular_metadata',
+    # The +1 only matters when a file grows between the metadata check and the
+    # read; otherwise the preceding size check already rejects the file.
+    'text\.rs:64:32: replace \+ with \* in read_bytes',
+
+    # The hash result does not depend on the read buffer size.
+    'asset\.rs:70:33: replace \* with \+ in Project::asset_sha256',
+    # Retrying EINTR cannot be injected through std::fs::File.
+    'asset\.rs:77:27: replace match guard e\.kind\(\) == io\.ErrorKind::Interrupted with (false|true) in Project::asset_sha256',
+    'asset\.rs:77:36: replace == with != in Project::asset_sha256',
+    # cfg(unix) identity checks are compiled out on Windows; covered by the
+    # Unix-only replacement test when this suite runs there.
+    'asset\.rs:9[4-7]:[0-9]+: replace (!= with ==|\|\| with &&) in Project::asset_sha256',
+    # A Windows share-deny handle keeps the file stable, so these post-hash
+    # comparisons cannot diverge in a test.
+    'asset\.rs:10[45]:13: replace \|\| with && in Project::asset_sha256',
+
+    # serde_json reports missing or mistyped fields as data errors, and every
+    # other parse failure also fails the version-only parse.
+    'project\.rs:118:27: replace match guard error\.is_data\(\) with true in LegacyManifest::parse',
+    # Unix-only open flags.
+    'project\.rs:200:48: replace \| with (&|\^) in open_manifest',
+    # TOCTOU guard: the metadata length check already rejects oversized files.
+    'project\.rs:233:41: replace \+ with (\*|-) in read_manifest',
+    # FILE_SHARE_READ and FILE_SHARE_DELETE have disjoint bits, so | and ^ agree.
+    'project\.rs:313:44: replace \| with \^ in with_vicepf',
+    # Every value stays far above the longest name a filesystem accepts.
+    'project\.rs:340:88: replace - with (/|\+) in Project::create_for_game',
+    # Windows rejects non-file, non-link handles during open before this check;
+    # on Unix the same branch is reached only through platform-only file types.
+    'project\.rs:214:27: replace \|\| with && in open_manifest',
+
+    # Requires injecting a write failure into a temporary backup file.
+    'settings\.rs:187:44: replace \|\| with && in SettingsStore::back_up',
+
+    # Queries the host OS locale. The buffer-to-tag helper is unit-tested; the
+    # value itself depends on the machine running the tests.
+    'i18n\.rs:81:5: replace system_locale -> Option<String> with',
+    # Unix-only variant, compiled out on Windows.
+    'i18n\.rs:97:5: replace system_locale -> Option<String> with',
+    # Depends on the executable's layout next to locales/.
+    'i18n\.rs:124:5: replace locale_dir -> Option<std::path::PathBuf> with',
+]

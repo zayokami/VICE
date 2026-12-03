@@ -80,8 +80,11 @@ fn reads_ranges_of_a_file_and_returns_nothing_past_the_end() {
     assert_eq!(head.len, 256);
     let tail = project.read_asset_range(path, 250, 64).unwrap();
     assert_eq!(tail.bytes, &bytes[250..]);
+    // Only the bytes that can still be read are reserved.
+    assert_eq!(tail.bytes.capacity(), 6);
     let past = project.read_asset_range(path, 1_000, 64).unwrap();
     assert!(past.bytes.is_empty());
+    assert_eq!(past.bytes.capacity(), 0);
     assert_eq!(past.len, 256);
     // Folders and paths outside the project fail the same checks as hashing.
     assert!(

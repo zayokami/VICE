@@ -2089,6 +2089,10 @@ impl Shell {
                 env!("CARGO_PKG_VERSION").to_owned(),
             ))
             .child(row(t("about.developer"), "zayoka".into()))
+            .child(
+                row(t("about.email"), "vice@zayoka.com".into())
+                    .debug_selector(|| "about-email".into()),
+            )
             .child(row(t("about.copyright"), "© 2026 zayoka".into()))
             .child(
                 div()

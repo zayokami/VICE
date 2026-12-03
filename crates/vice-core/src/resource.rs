@@ -103,6 +103,39 @@ mod tests {
     }
 
     #[test]
+    fn every_size_bit_contributes_its_documented_page_count() {
+        // One page is 0x200 bytes; each flag bit selects how many pages.
+        for (flags, expected) in [
+            (1 << 27, 512),
+            (1 << 26, 1024),
+            (1 << 25, 2048),
+            (1 << 24, 4096),
+            (1 << 17, 8192),
+            (1 << 11, 16_384),
+            (1 << 7, 32_768),
+            (1 << 5, 65_536),
+            (1 << 4, 131_072),
+        ] {
+            assert_eq!(resource_size_from_flags(flags), expected, "{flags:#x}");
+        }
+        let every_bit: u32 = [
+            1 << 27,
+            1 << 26,
+            1 << 25,
+            1 << 24,
+            1 << 17,
+            1 << 11,
+            1 << 7,
+            1 << 5,
+            1 << 4,
+        ]
+        .into_iter()
+        .fold(0, |flags, bit| flags | bit);
+        // 1 + 2 + 4 + 8 + 16 + 32 + 64 + 128 + 256 pages of 0x200 bytes.
+        assert_eq!(resource_size_from_flags(every_bit), 512 * 511);
+    }
+
+    #[test]
     fn an_rsc7_header_reports_version_sections_and_stored_body() {
         let head = rsc7(165, (0xA << 28) | (1 << 17), 0x5000_0000);
         let Some(ResourceHeader::Rsc7(info)) = parse_resource_header(&head, 116) else {

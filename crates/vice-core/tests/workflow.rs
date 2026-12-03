@@ -127,6 +127,56 @@ fn every_game_keeps_its_vicepf_byte_and_round_trips() {
 }
 
 #[test]
+fn game_grouping_labels_and_notes_stay_consistent() {
+    let expected = [
+        (
+            Game::GtaIv,
+            Some("Grand Theft Auto"),
+            "IV",
+            Some("The Complete Edition"),
+        ),
+        (Game::GtaVLegacy, Some("Grand Theft Auto"), "V Legacy", None),
+        (
+            Game::GtaVEnhanced,
+            Some("Grand Theft Auto"),
+            "V Enhanced",
+            None,
+        ),
+        (
+            Game::GtaVi,
+            Some("Grand Theft Auto"),
+            "VI",
+            Some("Future release"),
+        ),
+        (
+            Game::Rdr,
+            Some("Red Dead Redemption"),
+            "Red Dead Redemption",
+            Some("Includes Undead Nightmare"),
+        ),
+        (
+            Game::Rdr2,
+            Some("Red Dead Redemption"),
+            "Red Dead Redemption 2",
+            None,
+        ),
+        (Game::MaxPayne3, Some("Max Payne"), "3", None),
+        (
+            Game::Generic,
+            None,
+            "Other Game",
+            Some("Any project folder"),
+        ),
+    ];
+    assert_eq!(Game::ALL.len(), expected.len());
+    for (game, series, short, note) in expected {
+        assert_eq!(game.series(), series, "{game:?}");
+        assert_eq!(game.short_label(), short, "{game:?}");
+        assert_eq!(game.note(), note, "{game:?}");
+    }
+}
+
+#[test]
 fn default_projects_use_generic() {
     let home = tempdir().unwrap();
     let project = Project::create(&home.path().join("default")).unwrap();
@@ -174,6 +224,55 @@ fn opens_and_records_the_exact_legacy_manifest_without_migration() {
         Project::open(&disguised).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn a_manifest_directory_or_directory_link_is_rejected() {
+    let home = tempdir().unwrap();
+    let directory = home.path().join("folder.VICEPF");
+    fs::create_dir(&directory).unwrap();
+    let error = Project::open(&directory).unwrap_err();
+    #[cfg(windows)]
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
+    #[cfg(unix)]
+    {
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains("regular file"), "{error}");
+    }
+
+    let target = home.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let link = home.path().join("linked.VICEPF");
+    link_dir(&target, &link);
+    let error = Project::open(&link).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+    assert!(
+        error.to_string().contains("Links are not supported"),
+        "{error}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_symlink_manifest_is_rejected() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("real")).unwrap();
+    let link = home.path().join("linked.VICEPF");
+    match std::os::windows::fs::symlink_file(&project.manifest_path, &link) {
+        Err(error)
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32) =>
+        {
+            panic!(
+                "Windows file-symlink test requires Developer Mode or SeCreateSymbolicLinkPrivilege. Enable Developer Mode or grant that privilege to this test account, then rerun the test. {error}"
+            )
+        }
+        Err(error) => panic!("creating the Windows file symlink failed: {error}"),
+        result => result.unwrap(),
+    }
+    let error = Project::open(&link).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+    assert!(error.to_string().contains("regular file"), "{error}");
 }
 
 #[test]
@@ -265,6 +364,17 @@ fn create_never_adopts_an_existing_directory() {
         ErrorKind::AlreadyExists
     );
     assert_eq!(fs::read_to_string(original).unwrap(), "original");
+}
+
+#[test]
+fn a_whitespace_only_folder_name_is_rejected_before_anything_is_created() {
+    let home = tempdir().unwrap();
+    // U+00A0 is whitespace for `str::trim` but legal in file names.
+    let folder = home.path().join("\u{a0}");
+    fs::create_dir(&folder).unwrap();
+    let error = Project::create(&folder).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("valid name"), "{error}");
 }
 
 #[test]
@@ -480,6 +590,46 @@ fn walk_stops_when_cancelled_and_fails_only_for_an_unreadable_root() {
 }
 
 #[cfg(windows)]
+#[test]
+fn walk_reports_an_unreadable_subfolder_instead_of_failing() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    let blocked = project.root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("hidden.txt"), b"x").unwrap();
+    icacls(&blocked, &["/deny", "*S-1-1-0:(RD)"]);
+    let walk = project.walk(|| false);
+    icacls(&blocked, &["/remove:d", "*S-1-1-0"]);
+    let walk = walk.unwrap();
+    assert_eq!(walk.unreadable, [Path::new("blocked").to_owned()]);
+    assert!(
+        walk.entries
+            .iter()
+            .any(|entry| entry.relative == Path::new("blocked"))
+    );
+    assert!(
+        walk.entries
+            .iter()
+            .all(|entry| entry.relative != Path::new("blocked/hidden.txt"))
+    );
+    assert_eq!(
+        fs::read(blocked.join("hidden.txt")).unwrap(),
+        b"x",
+        "the walk must not delete or alter blocked content"
+    );
+}
+
+#[cfg(windows)]
+fn icacls(path: &Path, args: &[&str]) {
+    let output = std::process::Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(windows)]
 fn link_dir(target: &Path, link: &Path) {
     // Junctions also work for accounts without symlink privilege.
     let output = std::process::Command::new("cmd.exe")
@@ -534,6 +684,11 @@ fn legacy_preferences_default_only_the_missing_fields() {
     );
     assert!(prefs.collapsed_sections.is_empty());
     assert_eq!(prefs.language, None);
+    // Safety-facing switches default to on for records written before they existed.
+    assert!(prefs.edit_locked);
+    assert!(prefs.edit_lock_prompt);
+    assert!(prefs.show_background_activity);
+    assert!(prefs.use_local_archive_keys);
 
     prefs.inspector_width = 350.;
     prefs.collapsed_sections = vec!["Grand Theft Auto".into()];
@@ -722,4 +877,18 @@ fn a_damaged_storage_file_falls_back_to_the_last_good_backup() {
     let (prefs, recovered) = store.preferences_recovering().unwrap();
     assert!(!recovered);
     assert!(!prefs.compact);
+}
+
+#[test]
+fn an_unreadable_primary_is_an_error_even_when_a_backup_exists() {
+    let home = tempdir().unwrap();
+    let store = SettingsStore(home.path().to_owned());
+    store.save_preferences(&Preferences::default()).unwrap();
+    store.save_preferences(&Preferences::default()).unwrap();
+    assert!(store.0.join("settings.json.bak").is_file());
+    fs::remove_file(store.0.join("settings.json")).unwrap();
+    fs::create_dir(store.0.join("settings.json")).unwrap();
+    let error = store.preferences_recovering().unwrap_err();
+    assert_ne!(error.kind(), ErrorKind::InvalidData, "{error}");
+    assert!(!store.0.join("settings.json").is_file());
 }

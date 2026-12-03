@@ -117,6 +117,11 @@ impl TextDocument {
         self.crlf
     }
 
+    /// Choose the line ending used the next time this document is saved.
+    pub fn set_crlf(&mut self, crlf: bool) {
+        self.crlf = crlf;
+    }
+
     /// Whether the file on disk starts with a UTF-8 byte order mark.
     pub fn has_bom(&self) -> bool {
         self.baseline.starts_with(BOM)

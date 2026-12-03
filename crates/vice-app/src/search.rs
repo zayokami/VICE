@@ -169,6 +169,23 @@ mod tests {
     }
 
     #[test]
+    fn each_scope_selects_its_own_sources_and_label() {
+        use super::SearchScope;
+        assert!(SearchScope::Files.includes_files());
+        assert!(!SearchScope::Files.includes_archives());
+        assert!(!SearchScope::Archives.includes_files());
+        assert!(SearchScope::Archives.includes_archives());
+        assert!(SearchScope::Everything.includes_files());
+        assert!(SearchScope::Everything.includes_archives());
+        assert_eq!(SearchScope::Files.label_key(), "search.scope_files");
+        assert_eq!(SearchScope::Archives.label_key(), "search.scope_archives");
+        assert_eq!(
+            SearchScope::Everything.label_key(),
+            "search.scope_everything"
+        );
+    }
+
+    #[test]
     fn names_match_without_case_and_paths_match_with_either_separator() {
         let list = entries(&[
             "stream/textures/Harbor_Wall.dds",

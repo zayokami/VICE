@@ -435,7 +435,8 @@ fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) 
     let mut view = VisualTestContext::from_window(handle, cx);
     view.update(|window, cx| window.render_frame(cx));
     assert!(view.debug_bounds("about-window").is_some());
-    // The MIT text and the third-party section are present.
+    // The contact row, MIT text, and the third-party section are present.
+    assert!(view.debug_bounds("about-email").is_some());
     assert!(view.debug_bounds("about-license").is_some());
     assert!(view.debug_bounds("about-disclaimer").is_some());
     assert!(view.debug_bounds("about-notices").is_some());

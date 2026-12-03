@@ -132,6 +132,20 @@ mod tests {
         }
     }
 
+    #[gpui_kit::test]
+    fn the_async_completion_popup_never_triggers(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::input::CompletionProvider;
+        let provider = super::LocalCompletion { language: "json" };
+        cx.update(|cx| assert!(!provider.is_completion_trigger(0, "", cx)));
+    }
+
+    #[test]
+    fn only_toml_keeps_hyphens_inside_an_identifier() {
+        // A hyphen ends the identifier outside TOML, so the keyword completes.
+        assert_eq!(completion_suffix("in-f", 4, "json"), Some("alse"));
+        assert_eq!(completion_suffix("in-f", 4, "toml"), None);
+    }
+
     #[test]
     fn preserves_case_underscores_and_toml_key_hyphens() {
         let text = "_Player2 _player1 _P";

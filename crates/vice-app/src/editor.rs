@@ -16,6 +16,7 @@ use gpui_kit::{
         input::{
             EditorState, Escape, Input, InputEditsEvent, InputEvent, InputState, RangeDecoration,
             RangeDecorationCollection, RangeDecorationStyle, Replace, Rope, RopeExt, Search,
+            TabSize,
         },
         tab::{Tab, TabBar},
     },
@@ -47,6 +48,8 @@ gpui_kit::actions!(
         DeleteLine,
         ToggleSoftWrap,
         ToggleWhitespace,
+        SelectNextOccurrence,
+        ToggleLineEndings,
     ]
 );
 
@@ -65,6 +68,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", DuplicateLine, Some("ViceEditor")),
         KeyBinding::new("ctrl-shift-k", DeleteLine, Some("ViceEditor")),
         KeyBinding::new("alt-z", ToggleSoftWrap, Some("ViceEditor")),
+        KeyBinding::new("ctrl-d", SelectNextOccurrence, Some("ViceEditor")),
+        KeyBinding::new("ctrl-shift-l", ToggleLineEndings, Some("ViceEditor")),
     ]);
 }
 
@@ -163,6 +168,8 @@ pub struct SearchBar {
     decorations: Option<RangeDecorationCollection>,
     regex: Option<Regex>,
     error: Option<String>,
+    history_index: Option<usize>,
+    history_draft: String,
     _query_events: Subscription,
     _replace_events: Subscription,
 }
@@ -262,14 +269,80 @@ fn current_selection_range(
     })
 }
 
+/// Pick indentation from the file itself, as a code editor should. Tabs win
+/// when most indented lines start with one; otherwise the most common leading
+/// space width from 2 to 8 is used.
+fn detect_tab_size(text: &str) -> TabSize {
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let mut widths: HashMap<usize, usize> = HashMap::new();
+    for line in text.lines().take(2_000) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('\t') {
+            tab_lines += 1;
+        } else if line.starts_with(' ') {
+            space_lines += 1;
+            let width = line.chars().take_while(|ch| *ch == ' ').count();
+            if (2..=8).contains(&width) {
+                *widths.entry(width).or_default() += 1;
+            }
+        }
+    }
+    if tab_lines > space_lines {
+        TabSize {
+            tab_size: 4,
+            hard_tabs: true,
+        }
+    } else {
+        TabSize {
+            tab_size: widths
+                .into_iter()
+                .max_by_key(|(_, count)| *count)
+                .map(|(width, _)| width)
+                .unwrap_or(4),
+            hard_tabs: false,
+        }
+    }
+}
+
+fn word_at(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let cursor = cursor.min(text.len());
+    let mut start = cursor;
+    while start > 0 {
+        let ch = text[..start].chars().next_back()?;
+        if !is_word(ch) {
+            break;
+        }
+        start -= ch.len_utf8();
+    }
+    let mut end = cursor;
+    while end < text.len() {
+        let ch = text[end..].chars().next()?;
+        if !is_word(ch) {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    (start < end).then_some(start..end)
+}
+
 struct DocumentTab {
     document: TextDocument,
     buffer: Entity<EditorState>,
     saved: Rope,
     committed_dirty: bool,
     error: Option<String>,
+    tab_size: TabSize,
     _edits: Subscription,
     _caret: Subscription,
+}
+
+struct SelectNextState {
+    word: String,
+    next: usize,
 }
 
 impl DocumentTab {
@@ -297,6 +370,8 @@ pub struct Editor {
     options: ViewOptions,
     line_prompt: Option<LinePrompt>,
     pub search: Option<SearchBar>,
+    search_history: Vec<String>,
+    select_next: Option<SelectNextState>,
 }
 
 impl EventEmitter<DocumentSaved> for Editor {}
@@ -316,6 +391,8 @@ impl Editor {
             options,
             line_prompt: None,
             search: None,
+            search_history: Vec::new(),
+            select_next: None,
         }
     }
 
@@ -452,16 +529,30 @@ impl Editor {
                 .new(|cx| InputState::new(window, cx).placeholder(t("editor.replace_placeholder")));
             let query_events =
                 cx.subscribe_in(&query, window, |this, _, event, window, cx| match event {
-                    InputEvent::Change => this.apply_search(true, cx),
-                    InputEvent::PressEnter { shift, .. } => this.step_search(!shift, window, cx),
+                    InputEvent::Change => {
+                        if let Some(search) = &mut this.search {
+                            search.history_index = None;
+                        }
+                        this.apply_search(true, cx)
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.remember_search(cx);
+                        this.step_search(!shift, window, cx)
+                    }
                     _ => {}
                 });
             let replace_events =
                 cx.subscribe_in(&replace, window, |this, _, event, window, cx| match event {
                     InputEvent::PressEnter {
                         secondary: true, ..
-                    } => this.replace_all(window, cx),
-                    InputEvent::PressEnter { .. } => this.replace_current(window, cx),
+                    } => {
+                        this.remember_search(cx);
+                        this.replace_all(window, cx)
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.remember_search(cx);
+                        this.replace_current(window, cx)
+                    }
                     _ => {}
                 });
             self.search = Some(SearchBar {
@@ -476,6 +567,8 @@ impl Editor {
                 decorations: None,
                 regex: None,
                 error: None,
+                history_index: None,
+                history_draft: String::new(),
                 _query_events: query_events,
                 _replace_events: replace_events,
             });
@@ -574,6 +667,7 @@ impl Editor {
     }
 
     fn step_search(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_search(cx);
         let Some((len, current)) = self
             .search
             .as_ref()
@@ -610,6 +704,7 @@ impl Editor {
     }
 
     fn replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_search(cx);
         let Some((replace_mode, replacement, current, matches, regex)) =
             self.search.as_ref().map(|search| {
                 (
@@ -647,6 +742,7 @@ impl Editor {
     }
 
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_search(cx);
         let Some((replace_mode, replacement, matches, regex)) =
             self.search.as_ref().map(|search| {
                 (
@@ -719,6 +815,63 @@ impl Editor {
         cx.notify();
     }
 
+    fn remember_search(&mut self, cx: &App) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let query = search.query.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.search_history.retain(|entry| entry != &query);
+        self.search_history.insert(0, query);
+        self.search_history.truncate(50);
+    }
+
+    fn recall_search_history(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let len = self.search_history.len();
+        if len == 0 {
+            return;
+        }
+        let current_index = search.history_index;
+        let draft = if current_index.is_none() {
+            search.query.read(cx).value().to_string()
+        } else {
+            search.history_draft.clone()
+        };
+        let next = if back {
+            match current_index {
+                None => Some(0),
+                Some(index) if index + 1 < len => Some(index + 1),
+                Some(_) => Some(len - 1),
+            }
+        } else {
+            match current_index {
+                None => return,
+                Some(0) => None,
+                Some(index) => Some(index - 1),
+            }
+        };
+        let value = match next {
+            Some(index) => self.search_history[index].clone(),
+            None => draft.clone(),
+        };
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        search.history_index = next;
+        search.history_draft = draft;
+        search.query.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+            input.select_all(window, cx);
+        });
+        self.apply_search(true, cx);
+        cx.notify();
+    }
+
     fn toggle_search_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.search.as_ref().and_then(|search| search.scope.clone());
         let scope = if current.is_some() {
@@ -743,6 +896,7 @@ impl Editor {
     }
 
     fn select_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_search(cx);
         let Some(matches) = self.search.as_ref().map(|search| search.matches.clone()) else {
             return;
         };
@@ -759,6 +913,101 @@ impl Editor {
             }
         });
         window.focus(&tab.buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Zed-style Ctrl+D: select the word at the caret, then add the next
+    /// occurrence of the same word on each further press.
+    fn select_next_occurrence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let (text, cursor, selection) = {
+            let state = tab.buffer.read(cx);
+            (
+                state.text().to_string(),
+                state.cursor(),
+                current_selection_range(state),
+            )
+        };
+        let (word, seed) = match &selection {
+            Some(range) => {
+                let Some(word) = text.get(range.clone()) else {
+                    return;
+                };
+                if word.is_empty() || word.contains('\n') {
+                    return;
+                }
+                (word.to_string(), range.clone())
+            }
+            None => {
+                let Some(range) = word_at(&text, cursor) else {
+                    return;
+                };
+                (text[range.clone()].to_string(), range)
+            }
+        };
+        let Ok(regex) = RegexBuilder::new(&regex::escape(&word)).build() else {
+            return;
+        };
+        let occurrences = ranges_from_regex(&regex, &text);
+        if occurrences.len() <= 1 {
+            tab.buffer
+                .update(cx, |state, cx| state.set_selected_range(seed.clone(), cx));
+            window.focus(&tab.buffer.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
+        let seed_index = occurrences
+            .iter()
+            .position(|range| range == &seed || (range.start <= cursor && cursor < range.end))
+            .unwrap_or(0);
+        if selection.is_none() {
+            tab.buffer
+                .update(cx, |state, cx| state.set_selected_range(seed, cx));
+            self.select_next = Some(SelectNextState {
+                word,
+                next: seed_index + 1,
+            });
+        } else {
+            let next = if self
+                .select_next
+                .as_ref()
+                .is_some_and(|state| state.word == word)
+            {
+                self.select_next
+                    .as_ref()
+                    .map(|state| state.next)
+                    .unwrap_or(0)
+            } else {
+                seed_index + 1
+            };
+            tab.buffer.update(cx, |state, cx| {
+                state.add_selection(occurrences[next % occurrences.len()].clone(), cx);
+            });
+            self.select_next = Some(SelectNextState {
+                word,
+                next: next + 1,
+            });
+        }
+        window.focus(&tab.buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn toggle_line_endings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read_only = self.read_only || self.confirming.is_some();
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if read_only {
+            tab.error = Some(t("editor.locked_save"));
+            cx.notify();
+            return;
+        }
+        tab.document.set_crlf(!tab.document.crlf());
+        tab.committed_dirty = true;
+        tab.error = None;
+        self.focus_active(window, cx);
         cx.notify();
     }
 
@@ -792,6 +1041,7 @@ impl Editor {
     }
 
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_search(cx);
         if let Some(collection) = self
             .search
             .as_mut()
@@ -845,7 +1095,15 @@ impl Editor {
             .bg(theme.background)
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_search(window, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" && event.keystroke.modifiers.alt {
+                if (event.keystroke.key == "up" || event.keystroke.key == "down")
+                    && this
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.query.focus_handle(cx).is_focused(window))
+                {
+                    this.recall_search_history(event.keystroke.key == "up", window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "enter" && event.keystroke.modifiers.alt {
                     this.select_all_matches(window, cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "l" && event.keystroke.modifiers.control {
@@ -1154,11 +1412,13 @@ impl Editor {
         }
         let dirty = initial != saved;
         let language = document_language(&document.relative);
+        let tab_size = detect_tab_size(&initial);
         let buffer = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
                 .line_number(true)
                 .searchable(false)
+                .tab_size(tab_size)
                 .soft_wrap(self.options.soft_wrap)
                 .show_whitespaces(self.options.whitespace)
                 .default_value(initial);
@@ -1166,6 +1426,7 @@ impl Editor {
             state
         });
         let edits = cx.subscribe(&buffer, |this, buffer, event: &InputEditsEvent, cx| {
+            this.select_next = None;
             if let Some((_, text)) = event.edits().last()
                 && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.buffer == buffer)
             {
@@ -1175,10 +1436,7 @@ impl Editor {
                     cx.notify();
                 }
             }
-            if this
-                .search
-                .as_ref()
-                .is_some_and(|search| search.mode != SearchMode::Literal)
+            if this.search.is_some()
                 && this
                     .tabs
                     .get(this.active)
@@ -1194,6 +1452,7 @@ impl Editor {
             buffer,
             committed_dirty: dirty,
             error: None,
+            tab_size,
             _edits: edits,
             _caret: caret,
         });
@@ -1438,6 +1697,12 @@ impl Render for Editor {
             .on_action(
                 cx.listener(|this, _: &Replace, window, cx| this.open_search(true, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &SelectNextOccurrence, window, cx| {
+                this.select_next_occurrence(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLineEndings, window, cx| {
+                this.toggle_line_endings(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)),
             )
@@ -1624,9 +1889,14 @@ impl Render for Editor {
                             ));
                         }
                         let document = &active.document;
+                        let tab_size = active.tab_size;
                         let format = [
                             caret,
-                            if document.crlf() { "CRLF" } else { "LF" }.to_owned(),
+                            format!(
+                                "{} {}",
+                                if tab_size.hard_tabs { "Tabs" } else { "Spaces" },
+                                tab_size.tab_size
+                            ),
                             document_kind(&document.relative),
                             if document.has_bom() {
                                 "UTF-8 BOM".to_owned()
@@ -1648,6 +1918,16 @@ impl Render for Editor {
                                     .flex_none()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format),
+                            )
+                            .child(
+                                Button::new("editor-line-endings")
+                                    .compact()
+                                    .ghost()
+                                    .label(if document.crlf() { "CRLF" } else { "LF" })
+                                    .tooltip(t("editor.toggle_line_endings"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_line_endings(window, cx)
+                                    })),
                             )
                     })
                     .when_some(active.error.as_ref(), |bar, error| {
@@ -1886,6 +2166,108 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn search_history_recalls_previous_queries(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("notes.txt");
+        fs::write(project.root.join(relative), "alpha beta gamma\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        let query = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                editor
+                    .read(cx)
+                    .search
+                    .as_ref()
+                    .expect("search")
+                    .query
+                    .read(cx)
+                    .value()
+                    .to_string()
+            })
+        };
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.press("ctrl-f", cx));
+        view.update(|window, cx| window.input("alpha", cx));
+        view.update(|window, cx| window.press("enter", cx));
+        view.update(|window, cx| window.press("ctrl-a", cx));
+        view.update(|window, cx| window.input("beta", cx));
+        view.update(|window, cx| window.press("enter", cx));
+        view.update(|window, cx| window.press("ctrl-a", cx));
+        view.update(|window, cx| window.input("gamma", cx));
+        view.update(|window, cx| window.press("up", cx));
+        assert_eq!(query(cx), "beta");
+        view.update(|window, cx| window.press("up", cx));
+        assert_eq!(query(cx), "alpha");
+        view.update(|window, cx| window.press("down", cx));
+        assert_eq!(query(cx), "beta");
+        view.update(|window, cx| window.press("down", cx));
+        assert_eq!(query(cx), "gamma");
+
+        view.update(|window, cx| window.press("escape", cx));
+        view.update(|window, cx| window.press("ctrl-f", cx));
+        view.update(|window, cx| window.press("up", cx));
+        assert_eq!(query(cx), "gamma");
+    }
+
+    #[test]
+    fn indentation_is_detected_from_the_document() {
+        use super::detect_tab_size;
+
+        assert!(detect_tab_size("\tfoo\n\tbar\n").hard_tabs);
+        assert_eq!(detect_tab_size("\tfoo\n\tbar\n").tab_size, 4);
+        assert!(!detect_tab_size("    foo\n    bar\n").hard_tabs);
+        assert_eq!(detect_tab_size("    foo\n    bar\n").tab_size, 4);
+        assert_eq!(detect_tab_size("  foo\n  bar\n").tab_size, 2);
+        assert_eq!(detect_tab_size("foo\nbar\n").tab_size, 4);
+    }
+
+    #[gpui_kit::test]
+    fn select_next_occurrence_adds_multiple_cursors(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("notes.txt");
+        fs::write(project.root.join(relative), "foo bar foo baz foo\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| {
+            window.press("ctrl-d", cx);
+            window.press("ctrl-d", cx);
+            window.press("ctrl-d", cx);
+            window.input("X", cx);
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                editor.read(cx).tabs[0].buffer.read(cx).text().to_string(),
+                "X bar X baz X\n"
+            )
+        });
+    }
+
+    #[gpui_kit::test]
+    fn toggling_line_endings_saves_crlf(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("notes.txt");
+        fs::write(project.root.join(relative), "a\nb\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| {
+            window.press("ctrl-shift-l", cx);
+            window.press("ctrl-s", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read(project.root.join(relative)).unwrap(),
+            b"a\r\nb\r\n"
+        );
+        cx.read(|cx| assert!(!editor.read(cx).tabs[0].dirty(cx)));
+    }
+
+    #[gpui_kit::test]
     fn find_and_replace_updates_the_active_document(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let project = Project::create(&temp.path().join("demo")).unwrap();
@@ -2067,11 +2449,11 @@ print(a)
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.press("tab", cx);
-            assert_eq!(editor.read(cx).tabs[0].buffer.read(cx).text(), "  true");
+            assert_eq!(editor.read(cx).tabs[0].buffer.read(cx).text(), "    true");
             window.press("ctrl-s", cx);
         })
         .unwrap();
-        assert_eq!(fs::read_to_string(file).unwrap(), "  true");
+        assert_eq!(fs::read_to_string(file).unwrap(), "    true");
     }
 
     #[gpui_kit::test]

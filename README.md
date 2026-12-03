@@ -99,9 +99,10 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Double-click a text file, press **Enter** on it, or click **Open as Text**. Files open as tabs. **Back to Assets** returns to the list and keeps your drafts.
 - **Ctrl+S** saves, **Ctrl+W** closes a tab, and **Ctrl+PageUp** / **Ctrl+PageDown** switch tabs. Closing a tab with unsaved edits asks you to save or discard them.
 - Completions come from language keywords and identifiers already in the file. Press **Tab** to accept a suggestion or **Esc** to dismiss it. With no suggestion, **Tab** indents.
-- **Ctrl+F** opens find in the active file and **Ctrl+H** opens it with replace. The bar shows the match count, previous/next, match case, whole-word and regular-expression toggles, **Replace**, and **Replace All**. **Ctrl+L** limits the search to the current selection; **Alt+Enter** selects every match; in the replace field, **Ctrl+Enter** runs Replace All. **Enter** moves to the next match, **Shift+Enter** to the previous, and **Esc** closes it. Invalid regular expressions stay in the bar with the reason. Regex replacements expand `$1` and `${name}` capture groups; literal and whole-word replacements are literal. Replace controls stay hidden while Edit Mode is off.
+- **Ctrl+F** opens find in the active file and **Ctrl+H** opens it with replace. The bar shows the match count, previous/next, match case, whole-word and regular-expression toggles, **Replace**, and **Replace All**. **Ctrl+L** limits the search to the current selection; **Alt+Enter** selects every match; in the replace field, **Ctrl+Enter** runs Replace All. **Up** and **Down** in the find field recall earlier queries. **Enter** moves to the next match, **Shift+Enter** to the previous, and **Esc** closes it. Invalid regular expressions stay in the bar with the reason. Regex replacements expand `$1` and `${name}` capture groups; literal and whole-word replacements are literal. Replace controls stay hidden while Edit Mode is off.
 - JSON, TOML, Lua, YAML, and XML are highlighted. Files such as GTA V's `.meta` use the XML grammar.
-- The status line shows the caret's line and column, any selection, the line endings (LF or CRLF), the file type, and whether the file has a UTF-8 BOM.
+- **Ctrl+D** selects the word under the caret, then adds each next occurrence as another cursor. **Ctrl+Shift+L**, or the LF/CRLF chip in the status line, switches line endings and saves the tab in that format. VICE detects tabs or spaces and their width from the file, shows it in the status line, and uses smart indentation, bracket/quote pairing, and code folding from the editor engine.
+- The status line shows the caret's line and column, any selection, the detected indentation, the line endings (LF or CRLF), the file type, and whether the file has a UTF-8 BOM.
 - Press **Ctrl+G** and type a line number, or `line:column`, to jump there. **Ctrl+/** comments or uncomments the selected lines (Lua `--`, TOML and YAML `#`, XML `<!-- -->`), **Alt+Up** and **Alt+Down** move them, **Ctrl+Shift+D** duplicates them, and **Ctrl+Shift+K** deletes them. The same commands, **Alt+Z** to wrap long lines, and a **Show Whitespace** toggle are in the right-click menu; wrap and whitespace are remembered.
 - The editor accepts UTF-8 files up to 1 MiB. It keeps a BOM if one is present, and keeps LF or CRLF line endings. Files with mixed line endings or binary control bytes stay out of the editor. If the file changes on disk, VICE keeps your edits in the tab instead of overwriting the other version.
 - Every five seconds VICE checkpoints dirty editor tabs under its local settings folder. If VICE closes unexpectedly, reopen the project and use the recovery banner's **Restore Drafts** to reopen them as unsaved tabs, together with the other tabs that were open. **Discard** deletes only that recovery checkpoint. Drafts are capped at 16 tabs and 6 MiB of text, restoration never writes to disk, and the checkpoint is removed once every tab is saved, when you leave the project, and when you discard it on exit.
@@ -174,6 +175,14 @@ The script stops at the first stage that fails. It:
 
 The Windows filesystem tests need an NTFS temp directory and permission to create symlinks, which Windows Developer Mode provides.
 
+For mutation testing, install [`cargo-mutants`](https://mutants.rs/) and run the curated set:
+
+```powershell
+.\scripts\mutants.ps1
+```
+
+The script mutates `vice-core` in a scratch copy, then the app's testable logic modules in place so they reuse `.local\strict-target`. In-place runs rewrite the source tree one mutant at a time, so do not edit files while they run. `.cargo/mutants.toml` lists the few mutations that are equivalent or would need deterministic filesystem-fault injection; each entry explains why.
+
 See [PRODUCT.md](PRODUCT.md) for product scope and [DESIGN.md](DESIGN.md) for the workbench design specification.
 
 ## Sponsor
@@ -183,6 +192,10 @@ VICE is free and open source. If it saves you time, you can support its developm
 | BTC | ETH | SOL |
 |---|---|---|
 | ![BTC QR code](sponsor/sponsor-btc.svg) | ![ETH QR code](sponsor/sponsor-eth.svg) | ![SOL QR code](sponsor/sponsor-sol.svg) |
+
+## Contact
+
+[vice@zayoka.com](mailto:vice@zayoka.com)
 
 ## Disclaimer
 

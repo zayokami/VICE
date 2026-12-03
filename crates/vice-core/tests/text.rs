@@ -55,6 +55,90 @@ fn round_trips_format_and_advances_baseline_after_each_save() {
 }
 
 #[test]
+fn reports_line_endings_and_bom_and_allows_tabs() {
+    for (bytes, crlf, bom) in [
+        (b"a\tb\n".as_slice(), false, false),
+        (b"\xef\xbb\xbfa\tb\r\n".as_slice(), true, true),
+    ] {
+        let (_tmp, project, relative) = fixture(bytes);
+        let document = project.open_text(&relative).unwrap();
+        assert_eq!(document.text, "a\tb\n");
+        assert_eq!(document.crlf(), crlf);
+        assert_eq!(document.has_bom(), bom);
+    }
+}
+
+#[test]
+fn set_crlf_controls_the_next_save() {
+    let (_tmp, project, relative) = fixture(b"alpha\r\nbeta\r\n");
+    let path = project.root.join(&relative);
+    let mut document = project.open_text(&relative).unwrap();
+    assert!(document.crlf());
+    assert_eq!(document.text, "alpha\nbeta\n");
+    document.set_crlf(false);
+    project.save_text(&mut document, "alpha\nbeta\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"alpha\nbeta\n");
+    assert!(!document.crlf());
+    document.set_crlf(true);
+    project.save_text(&mut document, "gamma\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"gamma\r\n");
+    assert!(document.crlf());
+}
+
+#[test]
+fn refuses_leading_fe_ff_when_the_file_has_no_bom() {
+    let (_tmp, project, relative) = fixture(b"plain");
+    let path = project.root.join(&relative);
+    let mut document = project.open_text(&relative).unwrap();
+    assert!(!document.has_bom());
+    assert_error(
+        project
+            .save_text(&mut document, "\u{feff}plain")
+            .unwrap_err(),
+        ErrorKind::InvalidData,
+        "leading U+FEFF",
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"plain");
+    assert_eq!(document.text, "plain");
+}
+
+#[test]
+fn the_editor_limit_is_exclusive_above_exactly_one_mib() {
+    const LIMIT: usize = 1024 * 1024;
+    let (_tmp, project, relative) = fixture(b"plain");
+    let path = project.root.join(&relative);
+    let mut document = project.open_text(&relative).unwrap();
+    let exact = "a".repeat(LIMIT);
+    project.save_text(&mut document, &exact).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), LIMIT as u64);
+    // Length alone decides the limit: invalid content beyond it reports the
+    // size error rather than a narrower parse error.
+    let over_limit_with_lone_cr = "a".repeat(LIMIT) + "\r";
+    assert_error(
+        project
+            .save_text(&mut document, &over_limit_with_lone_cr)
+            .unwrap_err(),
+        ErrorKind::InvalidData,
+        "1 MiB",
+    );
+    assert_eq!(fs::metadata(&path).unwrap().len(), LIMIT as u64);
+    assert_eq!(document.text, exact);
+}
+
+#[test]
+fn authored_errors_expose_a_stable_problem_code() {
+    let (_tmp, project, relative) = fixture(b"plain");
+    let mut document = project.open_text(&relative).unwrap();
+    let error = project.save_text(&mut document, "x\0").unwrap_err();
+    let problem = vice_core::Problem::of(&error).expect("VICE-authored error");
+    assert_eq!(problem.code, "core.control_bytes");
+    assert!(problem.args.is_empty());
+    assert_eq!(error.to_string(), "The file contains binary control bytes.");
+    let missing = project.open_text(Path::new("missing.txt")).unwrap_err();
+    assert!(vice_core::Problem::of(&missing).is_none());
+}
+
+#[test]
 fn rejects_binary_invalid_utf8_and_ambiguous_line_endings() {
     let (_tmp, project, relative) = fixture(b"");
     let path = project.root.join(&relative);

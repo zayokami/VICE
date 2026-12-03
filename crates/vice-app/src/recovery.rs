@@ -175,6 +175,119 @@ mod tests {
     }
 
     #[test]
+    fn drafts_between_the_text_and_file_limits_round_trip() {
+        let root = tempdir().unwrap();
+        let project = Uuid::new_v4();
+        let draft = Draft {
+            relative: PathBuf::from("big.txt"),
+            text: "x".repeat(2 * 1024 * 1024),
+            active: true,
+        };
+        save(
+            root.path(),
+            project,
+            std::slice::from_ref(&draft),
+            &Workspace::default(),
+        )
+        .unwrap();
+        assert_eq!(load(root.path(), project).unwrap().drafts, [draft]);
+    }
+
+    #[test]
+    fn the_stored_file_limit_is_exclusive_above_eight_mib() {
+        let root = tempdir().unwrap();
+        let project = Uuid::new_v4();
+        let draft = Draft {
+            relative: PathBuf::from("a.txt"),
+            text: "draft".into(),
+            active: false,
+        };
+        save(
+            root.path(),
+            project,
+            std::slice::from_ref(&draft),
+            &Workspace::default(),
+        )
+        .unwrap();
+        let file = path(root.path(), project);
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes.resize(MAX_RECOVERY_BYTES as usize, b' ');
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(load(root.path(), project).unwrap().drafts, [draft]);
+        bytes.push(b' ');
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(load(root.path(), project), None);
+    }
+
+    #[test]
+    fn an_unknown_version_is_ignored_even_with_drafts() {
+        let root = tempdir().unwrap();
+        let project = Uuid::new_v4();
+        let draft = Draft {
+            relative: PathBuf::from("a.txt"),
+            text: "draft".into(),
+            active: false,
+        };
+        save(
+            root.path(),
+            project,
+            std::slice::from_ref(&draft),
+            &Workspace::default(),
+        )
+        .unwrap();
+        let file = path(root.path(), project);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        value["version"] = 2.into();
+        std::fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(load(root.path(), project), None);
+    }
+
+    #[test]
+    fn the_text_budget_is_inclusive_at_exactly_six_mib() {
+        let root = tempdir().unwrap();
+        let project = Uuid::new_v4();
+        let exact = Draft {
+            relative: PathBuf::from("exact.txt"),
+            text: "x".repeat(MAX_TEXT_BYTES),
+            active: false,
+        };
+        save(
+            root.path(),
+            project,
+            std::slice::from_ref(&exact),
+            &Workspace::default(),
+        )
+        .unwrap();
+        assert_eq!(load(root.path(), project).unwrap().drafts, [exact]);
+        let over = Draft {
+            relative: PathBuf::from("over.txt"),
+            text: "x".repeat(MAX_TEXT_BYTES + 1),
+            active: false,
+        };
+        save(
+            root.path(),
+            project,
+            std::slice::from_ref(&over),
+            &Workspace::default(),
+        )
+        .unwrap();
+        assert_eq!(load(root.path(), project), None);
+        assert!(!path(root.path(), project).exists());
+    }
+
+    #[test]
+    fn clearing_ignores_only_a_missing_file() {
+        let root = tempdir().unwrap();
+        let project = Uuid::new_v4();
+        clear(root.path(), project).unwrap();
+        clear(root.path(), project).unwrap();
+        let directory = path(root.path(), project);
+        std::fs::create_dir_all(&directory).unwrap();
+        assert!(clear(root.path(), project).is_err());
+    }
+
+    #[test]
     fn the_text_budget_is_enforced() {
         let root = tempdir().unwrap();
         let project = Uuid::new_v4();
