@@ -7685,6 +7685,7 @@ dependencies = [
  "image",
  "image_dds",
  "lsp-types",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

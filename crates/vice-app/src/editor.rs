@@ -9,17 +9,20 @@ mod menu;
 
 use crate::i18n::{problem_text, t, tf};
 use gpui_kit::{
+    assets::IconName,
     component::{
-        ActiveTheme, Disableable, Sizable,
+        ActiveTheme, Disableable, Icon, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::{
-            EditorState, Escape, Input, InputEditsEvent, InputEvent, InputState, Rope, RopeExt,
+            EditorState, Escape, Input, InputEditsEvent, InputEvent, InputState, RangeDecoration,
+            RangeDecorationCollection, RangeDecorationStyle, Replace, Rope, RopeExt, Search,
         },
         tab::{Tab, TabBar},
     },
     prelude::FluentBuilder as _,
     *,
 };
+use regex::{Regex, RegexBuilder};
 use std::{
     cell::OnceCell,
     collections::HashMap,
@@ -144,6 +147,121 @@ struct LinePrompt {
     _events: Subscription,
 }
 
+/// Find and replace in the active document. The editor's built-in matcher
+/// supplies literal highlights; whole-word and regex modes are computed here
+/// and painted with range decorations.
+pub struct SearchBar {
+    query: Entity<InputState>,
+    replace: Entity<InputState>,
+    replace_mode: bool,
+    case_insensitive: bool,
+    mode: SearchMode,
+    matches: Vec<std::ops::Range<usize>>,
+    current: Option<usize>,
+    /// Restrict matches to this byte range when set.
+    scope: Option<std::ops::Range<usize>>,
+    decorations: Option<RangeDecorationCollection>,
+    regex: Option<Regex>,
+    error: Option<String>,
+    _query_events: Subscription,
+    _replace_events: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchMode {
+    Literal,
+    WholeWord,
+    Regex,
+}
+
+const MAX_SEARCH_MATCHES: usize = 5_000;
+
+/// Build the matcher for every mode. Literal queries are escaped, whole-word
+/// queries add word boundaries, and regex queries are compiled as written.
+fn search_pattern(
+    mode: SearchMode,
+    query: &str,
+    case_insensitive: bool,
+) -> Result<Option<Regex>, String> {
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let pattern;
+    let mut builder = match mode {
+        SearchMode::Literal => RegexBuilder::new(&regex::escape(query)),
+        SearchMode::WholeWord => {
+            pattern = format!(r"\b(?:{})\b", regex::escape(query));
+            RegexBuilder::new(&pattern)
+        }
+        SearchMode::Regex => RegexBuilder::new(query),
+    };
+    builder.case_insensitive(case_insensitive);
+    builder.build().map(Some).map_err(|error| error.to_string())
+}
+
+fn ranges_from_regex(regex: &Regex, text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut matches = Vec::new();
+    for found in regex.find_iter(text) {
+        if found.start() == found.end() {
+            continue;
+        }
+        matches.push(found.start()..found.end());
+        if matches.len() >= MAX_SEARCH_MATCHES {
+            break;
+        }
+    }
+    matches
+}
+
+/// Whole-word and regex matches in UTF-8 byte offsets. Literal mode is handled
+/// by the editor's own matcher, so it returns no ranges here.
+#[cfg(test)]
+fn search_matches_for(
+    text: &str,
+    mode: SearchMode,
+    query: &str,
+    case_insensitive: bool,
+) -> Result<Vec<std::ops::Range<usize>>, String> {
+    Ok(search_pattern(mode, query, case_insensitive)?
+        .map(|regex| ranges_from_regex(&regex, text))
+        .unwrap_or_default())
+}
+
+/// Expand `$1`/`${name}` in Regex mode. Other modes keep the replacement literal.
+fn expand_replacement(
+    regex: Option<&Regex>,
+    text: &str,
+    range: &std::ops::Range<usize>,
+    replacement: &str,
+) -> String {
+    if let Some(regex) = regex
+        && let Some(captures) = regex.captures_at(text, range.start)
+        && captures.get(0).is_some_and(|whole| whole.range() == *range)
+    {
+        let mut expanded = String::new();
+        captures.expand(replacement, &mut expanded);
+        return expanded;
+    }
+    replacement.to_owned()
+}
+
+fn current_selection_range(
+    state: impl std::ops::Deref<Target = EditorState>,
+) -> Option<std::ops::Range<usize>> {
+    let state = state.deref();
+    let selected = state.selected_text().to_string();
+    if selected.is_empty() {
+        return None;
+    }
+    let bytes = selected.len();
+    let cursor = state.cursor();
+    Some(if state.is_selection_reversed() {
+        cursor..cursor + bytes
+    } else {
+        cursor.saturating_sub(bytes)..cursor
+    })
+}
+
 struct DocumentTab {
     document: TextDocument,
     buffer: Entity<EditorState>,
@@ -178,6 +296,7 @@ pub struct Editor {
     pub read_only: bool,
     options: ViewOptions,
     line_prompt: Option<LinePrompt>,
+    pub search: Option<SearchBar>,
 }
 
 impl EventEmitter<DocumentSaved> for Editor {}
@@ -196,6 +315,7 @@ impl Editor {
             read_only: false,
             options,
             line_prompt: None,
+            search: None,
         }
     }
 
@@ -306,6 +426,605 @@ impl Editor {
         self.line_prompt = None;
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Opens the find bar, or the find-and-replace form. The active document's
+    /// built-in matcher highlights the matches; this bar owns only the controls.
+    pub fn open_search(&mut self, replace_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming.is_some() || self.tabs.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let replaceable = tab.buffer.read(cx).is_replaceable();
+        let replace_mode = replace_mode && replaceable;
+        let selected = tab.buffer.read(cx).selected_text().to_string();
+        let had_bar = self.search.is_some();
+
+        if self.search.is_none() {
+            let query =
+                cx.new(|cx| InputState::new(window, cx).placeholder(t("editor.find_placeholder")));
+            if !selected.is_empty() && !selected.contains('\n') {
+                query.update(cx, |input, cx| input.set_value(selected, window, cx));
+            }
+            let replace = cx
+                .new(|cx| InputState::new(window, cx).placeholder(t("editor.replace_placeholder")));
+            let query_events =
+                cx.subscribe_in(&query, window, |this, _, event, window, cx| match event {
+                    InputEvent::Change => this.apply_search(true, cx),
+                    InputEvent::PressEnter { shift, .. } => this.step_search(!shift, window, cx),
+                    _ => {}
+                });
+            let replace_events =
+                cx.subscribe_in(&replace, window, |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => this.replace_all(window, cx),
+                    InputEvent::PressEnter { .. } => this.replace_current(window, cx),
+                    _ => {}
+                });
+            self.search = Some(SearchBar {
+                query,
+                replace,
+                replace_mode,
+                case_insensitive: true,
+                mode: SearchMode::Literal,
+                matches: Vec::new(),
+                current: None,
+                scope: None,
+                decorations: None,
+                regex: None,
+                error: None,
+                _query_events: query_events,
+                _replace_events: replace_events,
+            });
+        } else if let Some(search) = &mut self.search {
+            search.replace_mode = replace_mode;
+        }
+
+        self.apply_search(true, cx);
+        if let Some(search) = &self.search {
+            let focus_replace =
+                replace_mode && had_bar && !search.query.read(cx).value().trim().is_empty();
+            if focus_replace {
+                window.focus(&search.replace.focus_handle(cx), cx);
+            } else {
+                window.focus(&search.query.focus_handle(cx), cx);
+                search
+                    .query
+                    .update(cx, |input, cx| input.select_all(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_search(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let Some((query, case_insensitive, mode, existing, scope, current)) =
+            self.search.as_ref().map(|search| {
+                (
+                    search.query.read(cx).value().to_string(),
+                    search.case_insensitive,
+                    search.mode,
+                    search.decorations.clone(),
+                    search.scope.clone(),
+                    search.current,
+                )
+            })
+        else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let text = tab.buffer.read(cx).text().to_string();
+        let (regex, matches, error) = match search_pattern(mode, &query, case_insensitive) {
+            Ok(Some(regex)) => {
+                let mut matches = ranges_from_regex(&regex, &text);
+                if let Some(scope) = &scope {
+                    matches.retain(|range| range.start >= scope.start && range.end <= scope.end);
+                }
+                (Some(regex), matches, None)
+            }
+            Ok(None) => (None, Vec::new(), None),
+            Err(reason) => (
+                None,
+                Vec::new(),
+                Some(tf("editor.regex_invalid", &[("reason", &reason)])),
+            ),
+        };
+        let collection = existing.unwrap_or_else(|| {
+            tab.buffer.update(cx, |state, cx| {
+                state.create_range_decorations_collection(Vec::new(), cx)
+            })
+        });
+        let decorations = matches
+            .iter()
+            .map(|range| {
+                RangeDecoration::new(range.clone())
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(cx.theme().yellow.opacity(0.35))
+            })
+            .collect();
+        collection.set(decorations, cx);
+        let next_current = if matches.is_empty() {
+            None
+        } else if reveal {
+            Some(0)
+        } else {
+            Some(current.unwrap_or(0).min(matches.len() - 1))
+        };
+        if reveal && let Some(range) = matches.first() {
+            let range = range.clone();
+            tab.buffer
+                .update(cx, |state, cx| state.set_selected_range(range, cx));
+        }
+        if let Some(search) = &mut self.search {
+            search.matches = matches;
+            search.current = next_current;
+            search.decorations = Some(collection);
+            search.regex = if mode == SearchMode::Regex {
+                regex
+            } else {
+                None
+            };
+            search.error = error;
+        }
+        cx.notify();
+    }
+
+    fn step_search(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((len, current)) = self
+            .search
+            .as_ref()
+            .map(|search| (search.matches.len(), search.current))
+        else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let next = if forward {
+            current.map_or(0, |index| (index + 1) % len)
+        } else {
+            current.map_or(len - 1, |index| (index + len - 1) % len)
+        };
+        let range = self
+            .search
+            .as_ref()
+            .and_then(|search| search.matches.get(next).cloned());
+        if let Some(range) = range {
+            tab.buffer
+                .update(cx, |state, cx| state.set_selected_range(range, cx));
+            if let Some(search) = &mut self.search {
+                search.current = Some(next);
+            }
+        }
+        if let Some(search) = &self.search {
+            window.focus(&search.query.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((replace_mode, replacement, current, matches, regex)) =
+            self.search.as_ref().map(|search| {
+                (
+                    search.replace_mode,
+                    search.replace.read(cx).value().to_string(),
+                    search.current,
+                    search.matches.clone(),
+                    search.regex.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if !replace_mode {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let index = current.unwrap_or(0);
+        let Some(range) = matches.get(index).cloned() else {
+            return;
+        };
+        let text = tab.buffer.read(cx).text().to_string();
+        let expanded = expand_replacement(regex.as_ref(), &text, &range, &replacement);
+        tab.buffer.update(cx, |state, cx| {
+            state.set_selected_range(range, cx);
+            state.replace(expanded, window, cx);
+        });
+        self.apply_search(false, cx);
+        if let Some(search) = &self.search {
+            window.focus(&search.replace.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((replace_mode, replacement, matches, regex)) =
+            self.search.as_ref().map(|search| {
+                (
+                    search.replace_mode,
+                    search.replace.read(cx).value().to_string(),
+                    search.matches.clone(),
+                    search.regex.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if !replace_mode {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if matches.is_empty() {
+            return;
+        }
+        let text = tab.buffer.read(cx).text().to_string();
+        let mut replaced = String::with_capacity(text.len());
+        let mut last = 0;
+        for range in &matches {
+            replaced.push_str(&text[last..range.start]);
+            replaced.push_str(&expand_replacement(
+                regex.as_ref(),
+                &text,
+                range,
+                &replacement,
+            ));
+            last = range.end;
+        }
+        replaced.push_str(&text[last..]);
+        tab.buffer.update(cx, |state, cx| {
+            state.set_selected_range(0..text.len(), cx);
+            state.replace(replaced, window, cx);
+        });
+        self.apply_search(false, cx);
+        if let Some(search) = &self.search {
+            window.focus(&search.replace.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_case(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &mut self.search {
+            search.case_insensitive = !search.case_insensitive;
+        }
+        self.apply_search(true, cx);
+        if let Some(search) = &self.search {
+            window.focus(&search.query.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn set_search_mode(&mut self, mode: SearchMode, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &mut self.search {
+            search.mode = if search.mode == mode {
+                SearchMode::Literal
+            } else {
+                mode
+            };
+        }
+        self.apply_search(true, cx);
+        if let Some(search) = &self.search {
+            window.focus(&search.query.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_search_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.search.as_ref().and_then(|search| search.scope.clone());
+        let scope = if current.is_some() {
+            None
+        } else {
+            match self.tabs.get(self.active) {
+                Some(tab) => current_selection_range(tab.buffer.read(cx)),
+                None => None,
+            }
+        };
+        if current.is_none() && scope.is_none() {
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.scope = scope;
+        }
+        self.apply_search(true, cx);
+        if let Some(search) = &self.search {
+            window.focus(&search.query.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn select_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(matches) = self.search.as_ref().map(|search| search.matches.clone()) else {
+            return;
+        };
+        if matches.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        tab.buffer.update(cx, |state, cx| {
+            state.set_selected_range(matches[0].clone(), cx);
+            for range in &matches[1..] {
+                state.add_selection(range.clone(), cx);
+            }
+        });
+        window.focus(&tab.buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn toggle_replace_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let replaceable = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.buffer.read(cx).is_replaceable());
+        if !replaceable {
+            return;
+        }
+        let mut replace_mode = false;
+        if let Some(search) = &mut self.search {
+            search.replace_mode = !search.replace_mode;
+            replace_mode = search.replace_mode;
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.buffer.update(cx, |state, cx| {
+                state.set_search_replace_mode(replace_mode, cx)
+            });
+        }
+        if let Some(search) = &self.search {
+            let focus = if replace_mode {
+                search.replace.focus_handle(cx)
+            } else {
+                search.query.focus_handle(cx)
+            };
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(collection) = self
+            .search
+            .as_mut()
+            .and_then(|search| search.decorations.take())
+        {
+            collection.clear(cx);
+        }
+        self.search = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_matches(&self, _cx: &App) -> usize {
+        self.search
+            .as_ref()
+            .map(|search| search.matches.len())
+            .unwrap_or(0)
+    }
+
+    fn search_bar(&self, search: &SearchBar, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let query_empty = search.query.read(cx).value().trim().is_empty();
+        let selection_available = search.scope.is_some()
+            || self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| !tab.buffer.read(cx).selected_text().to_string().is_empty());
+        let (has_matches, label, replaceable) = if let Some(tab) = self.tabs.get(self.active) {
+            let count = search.matches.len();
+            (
+                count > 0,
+                if query_empty || count == 0 {
+                    String::new()
+                } else {
+                    format!("{}/{}", search.current.map_or(1, |index| index + 1), count)
+                },
+                tab.buffer.read(cx).is_replaceable(),
+            )
+        } else {
+            (false, String::new(), false)
+        };
+        div()
+            .id("editor-find-bar")
+            .debug_selector(|| "editor-find-bar".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_search(window, cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" && event.keystroke.modifiers.alt {
+                    this.select_all_matches(window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "l" && event.keystroke.modifiers.control {
+                    this.toggle_search_selection(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .child(
+                        Input::new(&search.query)
+                            .id("editor-find-input")
+                            .aria_label(t("editor.find"))
+                            .small()
+                            .w(px(220.)),
+                    )
+                    .child(
+                        div()
+                            .id("editor-search-count")
+                            .debug_selector(|| "editor-search-count".into())
+                            .flex_none()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .min_w(px(40.))
+                            .child(label),
+                    )
+                    .when_some(search.error.as_ref(), |row, error| {
+                        row.child(
+                            div()
+                                .id("editor-search-error")
+                                .debug_selector(|| "editor-search-error".into())
+                                .flex_none()
+                                .text_sm()
+                                .text_color(theme.danger)
+                                .child(error.clone()),
+                        )
+                    })
+                    .child(
+                        Button::new("editor-find-prev")
+                            .compact()
+                            .ghost()
+                            .icon(Icon::new(IconName::ChevronUp))
+                            .tooltip(t("editor.find_prev"))
+                            .disabled(!has_matches)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.step_search(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-next")
+                            .compact()
+                            .ghost()
+                            .icon(Icon::new(IconName::ChevronDown))
+                            .tooltip(t("editor.find_next"))
+                            .disabled(!has_matches)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.step_search(true, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-case")
+                            .compact()
+                            .ghost()
+                            .icon(Icon::new(IconName::CaseSensitive))
+                            .tooltip(t("editor.match_case"))
+                            .selected(!search.case_insensitive)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_case(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("editor-find-word")
+                            .compact()
+                            .ghost()
+                            .icon(Icon::new(IconName::WholeWord))
+                            .tooltip(t("editor.whole_word"))
+                            .selected(search.mode == SearchMode::WholeWord)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_search_mode(SearchMode::WholeWord, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-regex")
+                            .compact()
+                            .ghost()
+                            .icon(Icon::new(IconName::Regex))
+                            .tooltip(t("editor.regex"))
+                            .selected(search.mode == SearchMode::Regex)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_search_mode(SearchMode::Regex, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-selection")
+                            .compact()
+                            .ghost()
+                            .icon(Icon::new(IconName::SquareDashed))
+                            .tooltip(t("editor.find_in_selection"))
+                            .selected(search.scope.is_some())
+                            .disabled(!selection_available)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_search_selection(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-select-all-matches")
+                            .compact()
+                            .ghost()
+                            .icon(Icon::new(IconName::ListChecks))
+                            .tooltip(t("editor.select_all_matches"))
+                            .disabled(!has_matches)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_all_matches(window, cx)
+                            })),
+                    )
+                    .when(replaceable, |row| {
+                        row.child(
+                            Button::new("editor-find-replace-toggle")
+                                .compact()
+                                .ghost()
+                                .icon(Icon::new(IconName::Replace))
+                                .tooltip(t("editor.replace"))
+                                .selected(search.replace_mode)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_replace_mode(window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("editor-find-close")
+                            .compact()
+                            .ghost()
+                            .icon(Icon::new(IconName::Close))
+                            .tooltip(t("editor.close_search"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_search(window, cx)),
+                            ),
+                    ),
+            )
+            .when(search.replace_mode && replaceable, |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .pb(px(6.))
+                        .child(
+                            Input::new(&search.replace)
+                                .id("editor-replace-input")
+                                .aria_label(t("editor.replace"))
+                                .small()
+                                .w(px(220.)),
+                        )
+                        .child(
+                            Button::new("editor-replace-one")
+                                .compact()
+                                .label(t("editor.replace"))
+                                .disabled(!has_matches)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.replace_current(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("editor-replace-all")
+                                .compact()
+                                .label(t("editor.replace_all"))
+                                .disabled(!has_matches)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.replace_all(window, cx)),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -439,6 +1158,7 @@ impl Editor {
             let mut state = EditorState::new(window, cx)
                 .language(language)
                 .line_number(true)
+                .searchable(false)
                 .soft_wrap(self.options.soft_wrap)
                 .show_whitespaces(self.options.whitespace)
                 .default_value(initial);
@@ -454,6 +1174,17 @@ impl Editor {
                     tab.committed_dirty = dirty;
                     cx.notify();
                 }
+            }
+            if this
+                .search
+                .as_ref()
+                .is_some_and(|search| search.mode != SearchMode::Literal)
+                && this
+                    .tabs
+                    .get(this.active)
+                    .is_some_and(|tab| tab.buffer == buffer)
+            {
+                this.apply_search(false, cx);
             }
         });
         let caret = cx.observe(&buffer, |_, _, cx| cx.notify());
@@ -521,9 +1252,24 @@ impl Editor {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index != self.active {
+            if let Some(collection) = self
+                .search
+                .as_mut()
+                .and_then(|search| search.decorations.take())
+            {
+                collection.clear(cx);
+            }
+            if let Some(search) = &mut self.search {
+                search.scope = None;
+            }
+        }
         self.active = index;
         self.confirming = None;
         self.tab_scroll.scroll_to_item(index);
+        if self.search.is_some() {
+            self.apply_search(false, cx);
+        }
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -604,6 +1350,7 @@ impl Editor {
             self.activate(self.active.min(self.tabs.len() - 1), window, cx);
         } else {
             self.active = 0;
+            self.search = None;
             cx.notify();
         }
     }
@@ -684,6 +1431,12 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.request_close(window, cx)))
             .on_action(
                 cx.listener(|this, _: &GoToLine, window, cx| this.open_line_prompt(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &Search, window, cx| this.open_search(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &Replace, window, cx| this.open_search(true, window, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)),
@@ -831,6 +1584,9 @@ impl Render for Editor {
                 )
         };
         root.child(tabs)
+            .when_some(self.search.as_ref(), |root, search| {
+                root.child(self.search_bar(search, cx))
+            })
             .child(
                 div()
                     .flex_1()
@@ -913,8 +1669,8 @@ impl Render for Editor {
 mod tests {
     use super::{DocumentSaved, Editor};
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Entity, EntityInputHandler, TestAppContext, WindowOptions,
-        test::TestWindowExt,
+        AnyWindowHandle, AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext,
+        WindowOptions, test::TestWindowExt,
     };
     use std::{cell::RefCell, fs, path::Path, rc::Rc};
     use vice_core::Project;
@@ -967,6 +1723,199 @@ mod tests {
             }
         }
         assert_eq!(super::document_language(Path::new("notes.txt")), "text");
+    }
+
+    #[test]
+    fn whole_word_and_regex_ranges_follow_the_mode() {
+        use super::{SearchMode, search_matches_for};
+
+        let text = "cat scatter cat";
+        assert_eq!(
+            search_matches_for(text, SearchMode::WholeWord, "cat", false)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            search_matches_for(text, SearchMode::Regex, r"\bcat\b", false)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            search_matches_for(text, SearchMode::Regex, "c.t", false)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            search_matches_for(text, SearchMode::WholeWord, "CAT", false)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            search_matches_for(text, SearchMode::WholeWord, "CAT", true)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(search_matches_for(text, SearchMode::Regex, "[", false).is_err());
+    }
+
+    #[test]
+    fn regex_replacements_expand_capture_groups() {
+        use super::{SearchMode, expand_replacement, search_pattern};
+
+        let regex = search_pattern(SearchMode::Regex, r"(\w+) (\w+)", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            expand_replacement(Some(&regex), "first last", &(0..10), "$2 $1"),
+            "last first"
+        );
+        assert_eq!(
+            expand_replacement(None, "first last", &(0..10), "$2 $1"),
+            "$2 $1"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn regex_replace_all_expands_capture_groups(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("notes.txt");
+        fs::write(project.root.join(relative), "first last\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.press("ctrl-f", cx));
+        view.update(|window, cx| window.input(r"(\w+) (\w+)", cx));
+        view.update(|window, cx| window.click("editor-find-regex", cx));
+        view.update(|window, cx| window.press("ctrl-h", cx));
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.input("$2 $1", cx));
+        view.update(|window, cx| window.click("editor-replace-all", cx));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                editor.read(cx).tabs[0].buffer.read(cx).text().to_string(),
+                "last first\n"
+            )
+        });
+    }
+
+    #[gpui_kit::test]
+    fn whole_word_and_regex_modes_filter_and_replace(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("notes.txt");
+        fs::write(project.root.join(relative), "cat scatter cat\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.press("ctrl-f", cx));
+        view.update(|window, cx| window.input("cat", cx));
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 3));
+
+        view.update(|window, cx| window.click("editor-find-word", cx));
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 2));
+        view.update(|window, cx| window.click("editor-find-regex", cx));
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 3));
+        view.update(|window, cx| window.click("editor-find-word", cx));
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 2));
+
+        view.update(|window, cx| window.press("ctrl-h", cx));
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.input("dog", cx));
+        view.update(|window, cx| window.click("editor-replace-all", cx));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                editor.read(cx).tabs[0].buffer.read(cx).text().to_string(),
+                "dog scatter dog\n"
+            )
+        });
+
+        view.update(|window, cx| window.click("editor-find-regex", cx));
+        view.update(|window, cx| {
+            window.press("ctrl-a", cx);
+            window.input("[", cx);
+            window.render_frame(cx);
+        });
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 0));
+        assert!(view.debug_bounds("editor-search-error").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn search_in_selection_and_select_all_matches(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("notes.txt");
+        fs::write(project.root.join(relative), "alpha beta alpha\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        editor.update(cx, |editor, cx| {
+            editor.tabs[0]
+                .buffer
+                .update(cx, |state, cx| state.set_selected_range(0..5, cx));
+        });
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.press("ctrl-f", cx));
+        view.update(|window, cx| window.input("alpha", cx));
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 2));
+
+        view.update(|window, cx| window.click("editor-find-selection", cx));
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 1));
+        view.update(|window, cx| window.click("editor-find-selection", cx));
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 2));
+
+        view.update(|window, cx| {
+            editor.update(cx, |editor, cx| editor.select_all_matches(window, cx));
+            window.input("X", cx);
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                editor.read(cx).tabs[0].buffer.read(cx).text().to_string(),
+                "X beta X\n"
+            )
+        });
+    }
+
+    #[gpui_kit::test]
+    fn find_and_replace_updates_the_active_document(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("notes.txt");
+        fs::write(project.root.join(relative), "alpha beta alpha\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.press("ctrl-f", cx));
+        view.update(|window, cx| window.render_frame(cx));
+        assert!(view.debug_bounds("editor-find-bar").is_some());
+
+        view.update(|window, cx| window.input("alpha", cx));
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(editor.read(cx).search_matches(cx), 2));
+
+        view.update(|window, cx| window.press("ctrl-h", cx));
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.input("gamma", cx));
+        view.update(|window, cx| window.click("editor-replace-all", cx));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                editor.read(cx).tabs[0].buffer.read(cx).text().to_string(),
+                "gamma beta gamma\n"
+            )
+        });
+
+        view.update(|window, cx| window.press("escape", cx));
+        cx.read(|cx| assert!(editor.read(cx).search.is_none()));
     }
 
     #[gpui_kit::test]
