@@ -395,6 +395,8 @@
   "rpf.extract_unsupported": "This entry can’t be extracted yet.",
   "rpf.extract_failed": "Couldn’t extract this file. {reason}",
   "rpf.extract_all": "Extract All",
+  "rpf.extract_selected": "Extract Selected ({count})",
+  "rpf.selected": "{count} selected",
   "rpf.extracting": "Extracting…",
   "rpf.extract_all_done": "Extracted {written} of {total} files; skipped {skipped}.",
   "rpf.extract_all_cancelled": "Extraction stopped after {written} of {total} files; skipped {skipped}.",

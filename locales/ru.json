@@ -395,6 +395,8 @@
   "rpf.extract_unsupported": "Эту запись пока нельзя извлечь.",
   "rpf.extract_failed": "Не удалось извлечь файл. {reason}",
   "rpf.extract_all": "Извлечь всё",
+  "rpf.extract_selected": "Извлечь выбранное ({count})",
+  "rpf.selected": "Выбрано: {count}",
   "rpf.extracting": "Извлечение…",
   "rpf.extract_all_done": "Извлечено {written} из {total} файлов; пропущено {skipped}.",
   "rpf.extract_all_cancelled": "Извлечение остановлено: извлечено {written} из {total} файлов; пропущено {skipped}.",

@@ -1337,6 +1337,105 @@ fn archive_extracts_every_file_in_the_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn archive_extracts_only_the_selected_rows(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    let control = ClickOptions::new().with_modifiers(Modifiers {
+        control: true,
+        ..Default::default()
+    });
+    let shift = ClickOptions::new().with_modifiers(Modifiers {
+        shift: true,
+        ..Default::default()
+    });
+    view.update(|window, cx| {
+        window.click(("rpf-row", 1usize), cx);
+        window.click_with_options(("rpf-row", 2usize), shift, cx);
+    });
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.rpf.as_ref().unwrap().selection.len()),
+        2
+    );
+    view.update(|window, cx| {
+        window.click_with_options(("rpf-row", 2usize), control, cx);
+    });
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.rpf.as_ref().unwrap().selection.len()),
+        1
+    );
+    view.update(|window, cx| {
+        window.click_with_options(("rpf-row", 2usize), control, cx);
+    });
+    view.update(|window, cx| window.click("rpf-extract-selected", cx));
+    cx.run_until_parked();
+
+    let root = temp.path().join("demo");
+    assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello");
+    assert!(!root.join("folder/inner.bin").exists());
+    assert!(!root.join("tex.ytd").exists());
+    assert!(!cx.read(|cx| shell.read(cx).extract_all_running));
+}
+
+#[gpui_kit::test]
+fn archive_extracts_the_subtree_of_a_selected_folder(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    let control = ClickOptions::new().with_modifiers(Modifiers {
+        control: true,
+        ..Default::default()
+    });
+    view.update(|window, cx| {
+        window.click_with_options(("rpf-row", 0usize), control, cx);
+    });
+    view.update(|window, cx| window.click("rpf-extract-selected", cx));
+    cx.run_until_parked();
+
+    let root = temp.path().join("demo");
+    assert_eq!(
+        fs::read(root.join("folder/inner.bin")).unwrap(),
+        b"compressed data"
+    );
+    assert!(!root.join("hello.txt").exists());
+    assert!(cx.read(|cx| shell.read(cx).rpf.is_some()));
+}
+
+#[gpui_kit::test]
 fn selecting_a_gta_iv_rpf_opens_its_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

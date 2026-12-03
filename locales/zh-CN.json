@@ -395,6 +395,8 @@
   "rpf.extract_unsupported": "暂不支持提取此条目。",
   "rpf.extract_failed": "无法提取此文件。{reason}",
   "rpf.extract_all": "全部提取",
+  "rpf.extract_selected": "提取选中项（{count}）",
+  "rpf.selected": "已选 {count} 项",
   "rpf.extracting": "正在提取…",
   "rpf.extract_all_done": "已提取 {written} / {total} 个文件，跳过 {skipped} 个。",
   "rpf.extract_all_cancelled": "提取已停止：已提取 {written} / {total} 个文件，跳过 {skipped} 个。",

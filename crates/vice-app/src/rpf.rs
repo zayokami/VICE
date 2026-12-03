@@ -750,10 +750,103 @@ pub struct RpfSurface {
     pub query: String,
     /// Child entry indices, folders first then names.
     pub visible: Vec<usize>,
-    /// Index into `visible`.
+    /// Index into `visible` for the lead row.
     pub selected: Option<usize>,
+    /// Archive entry indices selected together, including the lead.
+    pub selection: Vec<usize>,
+    /// Archive entry index where a Shift range starts.
+    pub anchor: Option<usize>,
     pub focus: FocusHandle,
     pub scroll: UniformListScrollHandle,
+}
+
+impl RpfSurface {
+    pub fn lead_entry(&self) -> Option<usize> {
+        self.selected
+            .and_then(|index| self.visible.get(index).copied())
+    }
+
+    fn visible_position(&self, entry: usize) -> Option<usize> {
+        self.visible.iter().position(|item| *item == entry)
+    }
+
+    /// Selects one visible row and clears any extra selection.
+    pub fn select(&mut self, index: usize) {
+        let Some(&entry) = self.visible.get(index) else {
+            return;
+        };
+        self.selected = Some(index);
+        self.selection = vec![entry];
+        self.anchor = Some(entry);
+    }
+
+    /// Ctrl+click: adds or removes one row from the selection.
+    pub fn toggle(&mut self, index: usize) {
+        let Some(&entry) = self.visible.get(index) else {
+            return;
+        };
+        if let Some(position) = self.selection.iter().position(|item| *item == entry) {
+            if self.selection.len() == 1 {
+                return;
+            }
+            self.selection.remove(position);
+            if self.lead_entry() == Some(entry) {
+                let lead = *self.selection.last().expect("one row remains");
+                self.selected = self.visible_position(lead);
+            }
+        } else {
+            self.selection.push(entry);
+            self.selected = Some(index);
+        }
+        self.anchor = Some(entry);
+    }
+
+    /// Shift+click or Shift+Up/Down: selects the visible range from the anchor.
+    pub fn extend(&mut self, index: usize) {
+        if index >= self.visible.len() {
+            return;
+        }
+        let anchor = self.anchor.or_else(|| self.lead_entry());
+        let Some(anchor_position) = anchor.and_then(|anchor| self.visible_position(anchor)) else {
+            self.select(index);
+            return;
+        };
+        let (start, end) = if anchor_position <= index {
+            (anchor_position, index)
+        } else {
+            (index, anchor_position)
+        };
+        self.selection = self.visible[start..=end].to_vec();
+        self.selected = Some(index);
+    }
+
+    /// Ctrl+A in the archive list: every visible row.
+    pub fn select_all(&mut self) {
+        if self.visible.is_empty() {
+            return;
+        }
+        if self.selected.is_none() {
+            self.selected = Some(0);
+        }
+        self.selection = self.visible.clone();
+        self.anchor = self.lead_entry();
+    }
+
+    /// Drops selected rows hidden by a filter or folder change.
+    pub fn prune_selection(&mut self) {
+        self.selection.retain(|entry| self.visible.contains(entry));
+        if let Some(lead) = self.lead_entry()
+            && !self.selection.contains(&lead)
+        {
+            self.selection.push(lead);
+        }
+        if self
+            .anchor
+            .is_some_and(|anchor| !self.visible.contains(&anchor))
+        {
+            self.anchor = self.lead_entry();
+        }
+    }
 }
 
 /// The children of a directory, folders first and then by name.

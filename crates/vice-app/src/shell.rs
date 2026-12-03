@@ -3713,6 +3713,7 @@ impl Shell {
         surface.query = query.to_owned();
         surface.visible = visible;
         surface.selected = selected;
+        surface.prune_selection();
         surface.scroll = UniformListScrollHandle::new();
         cx.notify();
     }
@@ -4611,6 +4612,8 @@ impl Shell {
             query: String::new(),
             visible: Vec::new(),
             selected: None,
+            selection: Vec::new(),
+            anchor: None,
             focus: focus.clone(),
             scroll: UniformListScrollHandle::new(),
         });
@@ -4657,9 +4660,12 @@ impl Shell {
                             }
                             None => (0, rpf::sorted_children(&archive, 0), None),
                         };
+                        let lead = selected.and_then(|index| visible.get(index).copied());
                         surface.current = current;
                         surface.visible = visible;
                         surface.selected = selected;
+                        surface.selection = lead.into_iter().collect();
+                        surface.anchor = lead;
                         surface.error = None;
                         surface.archive = Some(archive);
                     }
@@ -4687,16 +4693,42 @@ impl Shell {
             surface.current = entry_index;
             surface.visible = children;
             surface.selected = None;
+            surface.selection.clear();
+            surface.anchor = None;
             surface.scroll = UniformListScrollHandle::new();
         } else {
-            surface.selected = Some(index);
+            surface.select(index);
         }
         cx.notify();
     }
 
     pub fn archive_select(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(surface) = &mut self.rpf {
-            surface.selected = Some(index);
+            surface.select(index);
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+click: adds or removes one archive row.
+    pub fn archive_toggle(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(surface) = &mut self.rpf {
+            surface.toggle(index);
+            cx.notify();
+        }
+    }
+
+    /// Shift+click: extends the archive selection from the anchor.
+    pub fn archive_extend(&mut self, index: usize, cx: &mut Context<Self>) -> Option<usize> {
+        let surface = self.rpf.as_mut()?;
+        surface.extend(index);
+        cx.notify();
+        Some(index)
+    }
+
+    /// Ctrl+A in the archive list: every visible entry.
+    pub fn archive_select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(surface) = &mut self.rpf {
+            surface.select_all();
             cx.notify();
         }
     }
@@ -4711,7 +4743,23 @@ impl Shell {
             Some(index) if down => (index + 1).min(surface.visible.len() - 1),
             Some(index) => index.saturating_sub(1),
         };
-        surface.selected = Some(next);
+        surface.select(next);
+        cx.notify();
+        Some(next)
+    }
+
+    /// Shift+Up/Down: moves the lead while the range stays anchored.
+    pub fn archive_shift_step(&mut self, down: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let surface = self.rpf.as_mut()?;
+        if surface.visible.is_empty() {
+            return None;
+        }
+        let next = match surface.selected {
+            None => 0,
+            Some(index) if down => (index + 1).min(surface.visible.len() - 1),
+            Some(index) => index.saturating_sub(1),
+        };
+        surface.extend(next);
         cx.notify();
         Some(next)
     }
@@ -4733,6 +4781,8 @@ impl Shell {
         surface.current = parent;
         surface.visible = children;
         surface.selected = selected;
+        surface.selection = selected.map(|_| vec![previous]).unwrap_or_default();
+        surface.anchor = selected.map(|_| previous);
         surface.scroll = UniformListScrollHandle::new();
         cx.notify();
     }
@@ -4898,6 +4948,85 @@ impl Shell {
                 pending.push((spec, relative));
             }
         }
+        self.extract_archive_entries(project, source, version, pending, skipped, cx);
+    }
+
+    /// Extracts only the selected archive entries. Selected folders include
+    /// their whole subtree.
+    pub fn extract_archive_selected(&mut self, cx: &mut Context<Self>) {
+        if self.extract_all_running {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let prepared = {
+            let Some(surface) = &self.rpf else {
+                return;
+            };
+            let Some(archive) = &surface.archive else {
+                return;
+            };
+            if surface.selection.is_empty() {
+                return;
+            }
+            let version = archive.header.version;
+            let encryption = archive.header.encryption;
+            let mut pending = Vec::new();
+            let mut skipped = 0usize;
+            let mut stack = surface.selection.clone();
+            while let Some(index) = stack.pop() {
+                let Some(entry) = archive.entries.get(index) else {
+                    skipped += 1;
+                    continue;
+                };
+                if let rpf::RpfEntryKind::Directory { first, count } = entry.kind {
+                    stack.extend(first..first + count);
+                    continue;
+                }
+                let Some(spec) = entry.extract_spec() else {
+                    skipped += 1;
+                    continue;
+                };
+                let Some(relative) = archive_entry_path(archive, index) else {
+                    skipped += 1;
+                    continue;
+                };
+                let encrypted = spec.encrypted
+                    || (version == rpf::RPF7_MAGIC
+                        && spec.resource
+                        && encryption == rpf::ENCRYPTION_AES
+                        && entry.name.to_ascii_lowercase().ends_with(".ysc"));
+                if encrypted
+                    || u64::from(spec.stored_size) > rpf::MAX_EXTRACT_BYTES
+                    || u64::from(spec.output_size) > rpf::MAX_EXTRACT_BYTES
+                {
+                    skipped += 1;
+                    continue;
+                }
+                if project.root.join(&relative).symlink_metadata().is_ok() {
+                    skipped += 1;
+                    continue;
+                }
+                pending.push((spec, relative));
+            }
+            (surface.path.clone(), version, pending, skipped)
+        };
+        let (source, version, pending, skipped) = prepared;
+        self.extract_archive_entries(project, source, version, pending, skipped, cx);
+    }
+
+    /// Runs one batch extraction with the shared summary and cancellation
+    /// reporting used by Extract All and Extract Selected.
+    fn extract_archive_entries(
+        &mut self,
+        project: Project,
+        source: PathBuf,
+        version: u32,
+        pending: Vec<(rpf::RpfExtractSpec, PathBuf)>,
+        skipped: usize,
+        cx: &mut Context<Self>,
+    ) {
         if pending.is_empty() {
             self.feedback = if skipped > 0 {
                 Feedback::Text(tf(

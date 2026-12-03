@@ -2101,7 +2101,7 @@ impl Shell {
             return div().into_any_element();
         };
         let entry = &archive.entries[entry_index];
-        let selected = surface.selected == Some(index);
+        let selected = surface.selection.contains(&entry_index);
         let glyph = match entry.kind {
             rpf::RpfEntryKind::Directory { .. } => IconName::Folder,
             rpf::RpfEntryKind::Binary { .. } => IconName::File,
@@ -2143,8 +2143,13 @@ impl Shell {
                     .child(name),
             )
             .child(meta(size).w(px(SIZE_COLUMN)).flex_none().text_right())
-            .on_click(cx.listener(move |shell, _, window, cx| {
-                if is_dir {
+            .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
+                let modifiers = event.modifiers();
+                if modifiers.control {
+                    shell.archive_toggle(index, cx);
+                } else if modifiers.shift {
+                    shell.archive_extend(index, cx);
+                } else if is_dir {
                     shell.archive_enter(index, cx);
                 } else {
                     shell.archive_select(index, cx);
@@ -2206,7 +2211,13 @@ impl Shell {
                         )
                     }),
             )
-            .child(div().child(tf("rpf.encryption", &[("encryption", encryption.as_str())])));
+            .child(div().child(tf("rpf.encryption", &[("encryption", encryption.as_str())])))
+            .when(surface.selection.len() > 1, |row| {
+                row.child(tf(
+                    "rpf.selected",
+                    &[("count", &surface.selection.len().to_string())],
+                ))
+            });
         let rows = (!surface.visible.is_empty()).then(|| {
             uniform_list(
                 "rpf-rows",
@@ -2371,6 +2382,21 @@ impl Shell {
                             .h(px(size::BUTTON))
                             .px(px(8.)),
                         )
+                        .child(
+                            action(
+                                "rpf-extract-selected",
+                                tf(
+                                    "rpf.extract_selected",
+                                    &[("count", &surface.selection.len().to_string())],
+                                ),
+                                cx,
+                                |shell, _, cx| shell.extract_archive_selected(cx),
+                            )
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.))
+                            .disabled(surface.selection.is_empty()),
+                        )
                         .child(meta(inner.clone()).min_w_0().truncate()),
                 )
                 .when(surface.visible.is_empty(), |body| {
@@ -2463,14 +2489,22 @@ impl Shell {
                     .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                         match event.keystroke.key.as_str() {
                             "up" | "down" => {
-                                if let Some(index) =
-                                    shell.archive_step(event.keystroke.key == "down", cx)
+                                let down = event.keystroke.key == "down";
+                                let index = if event.keystroke.modifiers.shift {
+                                    shell.archive_shift_step(down, cx)
+                                } else {
+                                    shell.archive_step(down, cx)
+                                };
+                                if let Some(index) = index
                                     && let Some(surface) = &shell.rpf
                                 {
                                     surface
                                         .scroll
                                         .scroll_to_item(index, ScrollStrategy::Nearest);
                                 }
+                            }
+                            "a" if event.keystroke.modifiers.control => {
+                                shell.archive_select_all(cx);
                             }
                             "enter" => {
                                 if let Some(index) =
