@@ -627,6 +627,8 @@ fn ytd_error_text(error: YtdLoadError) -> String {
 
 pub struct Shell {
     pub page: Page,
+    /// Draw the red debug frame and label over the whole window.
+    pub ui_debug: bool,
     pub focus: FocusHandle,
     pub selected_game: Option<Game>,
     pub project: Option<Project>,
@@ -828,6 +830,7 @@ impl Shell {
         );
         let mut shell = Self {
             page: Page::Home,
+            ui_debug: false,
             focus: cx.focus_handle(),
             selected_game: None,
             project: None,
@@ -2381,6 +2384,13 @@ impl Shell {
             crate::style::apply_theme(dark, window, cx);
             self.save_prefs(cx);
         }
+    }
+
+    /// Toggles the red UI debug frame. This is session-only; `--ui-debug`
+    /// starts with it on.
+    pub fn toggle_ui_debug(&mut self, cx: &mut Context<Self>) {
+        self.ui_debug = !self.ui_debug;
+        cx.notify();
     }
 
     fn sync_editor_lock(&mut self, cx: &mut Context<Self>) {

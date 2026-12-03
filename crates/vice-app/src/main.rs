@@ -45,7 +45,8 @@ gpui_kit::actions!(
         OpenProject,
         FilterAssets,
         SearchProject,
-        HashGenerator
+        HashGenerator,
+        ToggleUiDebug
     ]
 );
 
@@ -56,6 +57,7 @@ fn bind_project_keys(cx: &mut App) {
         KeyBinding::new("ctrl-f", FilterAssets, Some("AssetBrowser")),
         KeyBinding::new("ctrl-shift-f", SearchProject, Some("Vice")),
         KeyBinding::new("ctrl-shift-h", HashGenerator, Some("Vice")),
+        KeyBinding::new("ctrl-shift-d", ToggleUiDebug, Some("Vice")),
     ]);
 }
 
@@ -138,6 +140,7 @@ fn main() -> ExitCode {
         );
     };
     let startup_failure = Rc::new(Cell::new(None));
+    let ui_debug = std::env::args().any(|argument| argument == "--ui-debug");
     crash::install(data.join("VICE"));
     let window_failure = Rc::clone(&startup_failure);
     application().with_assets(assets::AllAssets).run(move |cx| {
@@ -165,7 +168,8 @@ fn main() -> ExitCode {
         };
         if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
             let shell = cx.new(|cx| {
-                let shell = Shell::new(SettingsStore(data.join("VICE")), cx);
+                let mut shell = Shell::new(SettingsStore(data.join("VICE")), cx);
+                shell.ui_debug = ui_debug;
                 let owner = cx.weak_entity();
                 window.on_window_should_close(cx, move |window, cx| {
                     owner

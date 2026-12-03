@@ -142,6 +142,10 @@ VICE only ends its own process; it never stops, suspends, or blocks the game or 
 | `crates/vice-app` | The window, navigation, workspace views, and text editor (GPUI-Kit 0.11). |
 | `crates/vice-core` | Project manifests, directory listing, file access, SHA-256, preferences, and recent projects. Independent of the UI. |
 
+### UI debug mode
+
+Press **Ctrl+Shift+D** to overlay four red corner frames and a **UI DEBUG MODE** label on any page. The overlay paints above the interface but registers no input, so controls underneath keep working. Start VICE with `--ui-debug` to enable it immediately, including on Home and Settings. The state lasts for the session and is not saved.
+
 ### Translations
 
 Interface text lives in `locales/<code>.json`, one flat JSON object per language (`en`, `zh-CN`, `zh-TW`, `ru`). Placeholders such as `{name}` are filled at runtime. The build copies the folder next to the executable, and VICE reads it from there at startup; English is also compiled in, so a missing or damaged file falls back to English with a notice. A test checks that every language has every English key with the same placeholders.

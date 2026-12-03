@@ -1,5 +1,5 @@
 use crate::{
-    FilterAssets, HashGenerator, NewProject, OpenProject, SearchProject,
+    FilterAssets, HashGenerator, NewProject, OpenProject, SearchProject, ToggleUiDebug,
     i18n::{self, Language, t, tf},
     shell::{Feedback, Page, Recovery, Shell},
     sponsor,
@@ -2646,6 +2646,55 @@ fn preference_row(label: impl IntoElement, control: impl IntoElement, ink: Ink) 
         .child(control)
 }
 
+impl Shell {
+    /// A loud, decorative frame for checking layout and UI states. None of its
+    /// elements register a hitbox, so every control underneath stays clickable.
+    fn ui_debug_overlay(&self, ink: Ink) -> impl IntoElement {
+        let red = ink.error;
+        let corner = |top: bool, left: bool| {
+            div()
+                .absolute()
+                .w(px(40.))
+                .h(px(40.))
+                .border_2()
+                .border_color(red)
+                .when(top, |corner| corner.top(px(8.)))
+                .when(!top, |corner| corner.bottom(px(8.)))
+                .when(left, |corner| corner.left(px(8.)))
+                .when(!left, |corner| corner.right(px(8.)))
+        };
+        div()
+            .id("ui-debug")
+            .debug_selector(|| "ui-debug".into())
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .id("ui-debug-label")
+                    .debug_selector(|| "ui-debug-label".into())
+                    .mt(px(10.))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(red)
+                    .bg(ink.chrome)
+                    .font(meta_font())
+                    .text_size(px(size::META))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(red)
+                    .child("UI DEBUG MODE"),
+            )
+            .child(corner(true, true))
+            .child(corner(true, false))
+            .child(corner(false, true))
+            .child(corner(false, false))
+    }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
@@ -2705,6 +2754,7 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &HashGenerator, window, cx| {
                 shell.open_hash_generator(window, cx)
             }))
+            .on_action(cx.listener(|shell, _: &ToggleUiDebug, _, cx| shell.toggle_ui_debug(cx)))
             .on_action(
                 cx.listener(|shell, _: &NewProject, window, cx| shell.pick(true, window, cx)),
             )
@@ -2739,5 +2789,6 @@ impl Render for Shell {
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
             .children(self.new_project_window(ink, cx))
+            .when(self.ui_debug, |root| root.child(self.ui_debug_overlay(ink)))
     }
 }

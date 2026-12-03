@@ -3184,6 +3184,24 @@ fn the_leak_scan_runs_only_for_gta_vi_projects(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn ui_debug_mode_draws_corner_frames_and_a_label(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, _shell) = open_shell(cx, temp.path());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("ui-debug").is_none());
+
+    view.update(|window, cx| window.press("ctrl-shift-d", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("ui-debug").is_some());
+    assert!(view.debug_bounds("ui-debug-label").is_some());
+
+    view.update(|window, cx| window.press("ctrl-shift-d", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("ui-debug").is_none());
+}
+
+#[gpui_kit::test]
 fn recovered_drafts_open_as_dirty_tabs(cx: &mut TestAppContext) {
     use crate::recovery::{self, Draft};
 
