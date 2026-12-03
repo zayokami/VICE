@@ -2307,6 +2307,8 @@ impl Shell {
                 _events: events,
                 scope: SearchScope::Files,
                 hits: Vec::new(),
+                content_searching: false,
+                content_truncated: false,
                 selected: None,
                 results_focus: cx.focus_handle().tab_stop(true),
                 scroll: UniformListScrollHandle::new(),
@@ -2653,10 +2655,63 @@ impl Shell {
         {
             hits.extend(crate::search::archive_matches(index, &query));
         }
+        let content = scope.includes_contents() && !query.trim().is_empty();
+        if content {
+            self.ensure_search_index(cx);
+        }
+        let entries = if content {
+            match &self.search_index {
+                Some(SearchIndex::Ready(walk)) => Some(walk.entries.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let project = self.project.clone();
+        let epoch = self.navigation_epoch;
         let search = self.search.as_mut().expect("checked above");
         search.hits = hits;
+        search.content_searching = content && entries.is_some();
+        search.content_truncated = false;
         search.selected = (!search.hits.is_empty()).then_some(0);
         search.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if let (Some(entries), Some(project)) = (entries, project) {
+            let query_key = query.trim().to_owned();
+            let task = self.scheduler.submit(
+                Priority::Low,
+                Some("content-search".into()),
+                move |cancel| {
+                    crate::search::content_matches(&project, &entries, &query, || {
+                        cancel.is_cancelled()
+                    })
+                },
+            );
+            cx.spawn(async move |this, cx| {
+                let Ok((hits, truncated)) = task.await else {
+                    return;
+                };
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.navigation_epoch != epoch {
+                        return;
+                    }
+                    let Some(search) = shell.search.as_mut() else {
+                        return;
+                    };
+                    if search.scope != SearchScope::Contents
+                        || search.input.read(cx).value().trim() != query_key
+                    {
+                        return;
+                    }
+                    search.hits = hits;
+                    search.content_truncated = truncated;
+                    search.content_searching = false;
+                    search.selected = (!search.hits.is_empty()).then_some(0);
+                    search.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -2664,7 +2719,7 @@ impl Shell {
         if let Some(search) = &mut self.search {
             search.scope = scope;
         }
-        if scope.includes_files() {
+        if scope.includes_files() || scope.includes_contents() {
             self.ensure_search_index(cx);
         }
         if scope.includes_archives() {
@@ -2738,6 +2793,12 @@ impl Shell {
                 };
                 let target = (listing.path.clone(), item.inner.clone(), item.is_dir);
                 self.reveal_archive_entry(target.0, target.1, target.2, window, cx);
+            }
+            SearchHit::Content {
+                path, line, column, ..
+            } => {
+                self.search = None;
+                self.open_text_at(path, Some((line, column)), window, cx);
             }
         }
     }
@@ -5456,6 +5517,18 @@ impl Shell {
     }
 
     pub fn open_text(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_text_at(path, None, window, cx);
+    }
+
+    /// Opens a text file and optionally puts the caret at a zero-based
+    /// (line, UTF-16 column) position.
+    pub fn open_text_at(
+        &mut self,
+        path: PathBuf,
+        position: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project) = self.project.clone() else {
             return;
         };
@@ -5470,6 +5543,9 @@ impl Shell {
         if let Some(editor) = &self.editor
             && editor.update(cx, |editor, cx| editor.activate_existing(&path, window, cx))
         {
+            if let Some((line, column)) = position {
+                editor.update(cx, |editor, cx| editor.jump_to(line, column, window, cx));
+            }
             self.show_editor = true;
             self.compact_pane = CompactPane::Content;
             self.feedback = Feedback::Idle;
@@ -5508,6 +5584,10 @@ impl Shell {
                         editor.update(cx, |editor, cx| editor.open(document, window, cx));
                         let locked = shell.prefs.edit_locked;
                         editor.update(cx, |editor, cx| editor.set_read_only(locked, cx));
+                        if let Some((line, column)) = position {
+                            editor
+                                .update(cx, |editor, cx| editor.jump_to(line, column, window, cx));
+                        }
                         shell.show_editor = true;
                         shell.compact_pane = CompactPane::Content;
                         shell.feedback = Feedback::Idle;

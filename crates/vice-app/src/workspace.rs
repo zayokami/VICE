@@ -1524,6 +1524,18 @@ impl Shell {
                     format!("{archive_name} › {}", item.display),
                 )
             }
+            SearchHit::Content {
+                path,
+                line,
+                column,
+                preview,
+            } => (
+                name(path),
+                preview.clone(),
+                IconName::FileText,
+                format!("{}:{}", line + 1, column + 1),
+                format!("{}:{} · {}", path.display(), line + 1, preview),
+            ),
         };
         let selected = search.selected == Some(index);
         let fill = if focused {
@@ -1601,14 +1613,24 @@ impl Shell {
                 self.search_index,
                 Some(SearchIndex::Ready(_) | SearchIndex::Failed(_))
             );
+        let contents_loading = scope.includes_contents()
+            && (search.content_searching
+                || !matches!(
+                    self.search_index,
+                    Some(SearchIndex::Ready(_) | SearchIndex::Failed(_))
+                ));
         let archives_loading = scope.includes_archives()
             && !matches!(
                 self.archive_index,
                 Some(ArchiveIndex::Ready(_) | ArchiveIndex::Failed(_))
             );
-        let loading = files_loading || archives_loading;
+        let loading = files_loading || archives_loading || contents_loading;
         let summary_text = if query_empty {
-            t("search.hint")
+            if scope.includes_contents() {
+                t("search.contents_hint")
+            } else {
+                t("search.hint")
+            }
         } else if count == 0 && loading {
             t("search.searching")
         } else if count == 0 {
@@ -1624,7 +1646,7 @@ impl Shell {
             )
         };
         let mut chips: Vec<AnyElement> = Vec::new();
-        if scope.includes_files() {
+        if scope.includes_files() || scope.includes_contents() {
             match &self.search_index {
                 None | Some(SearchIndex::Loading(_)) => chips.push(
                     div()
@@ -1745,6 +1767,31 @@ impl Shell {
                 }
             }
         }
+        if scope.includes_contents() {
+            if search.content_searching {
+                chips.push(
+                    div()
+                        .text_color(ink.quiet)
+                        .child(t("search.contents_searching"))
+                        .into_any_element(),
+                );
+            }
+            if search.content_truncated {
+                chips.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_color(ink.warning)
+                        .child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning))
+                        .child(tf(
+                            "search.contents_truncated",
+                            &[("count", &count.to_string())],
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
         let summary = div()
             .flex()
             .flex_none()
@@ -1797,6 +1844,14 @@ impl Shell {
                 Rc::new(
                     |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
                         shell.set_search_scope(SearchScope::Archives, cx)
+                    },
+                ) as MenuAction,
+            ),
+            (
+                t("search.scope_contents"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_search_scope(SearchScope::Contents, cx)
                     },
                 ) as MenuAction,
             ),

@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use vice_core::{Entry, ProjectWalk};
+use vice_core::{Entry, EntryKind, ProjectWalk};
 
 /// The listing the search filters. A new listing replaces it after Refresh.
 pub enum SearchIndex {
@@ -22,6 +22,7 @@ pub enum SearchIndex {
 pub enum SearchScope {
     Files,
     Archives,
+    Contents,
     Everything,
 }
 
@@ -34,10 +35,16 @@ impl SearchScope {
         matches!(self, Self::Archives | Self::Everything)
     }
 
+    /// Text content search runs on its own because it reads file bodies.
+    pub fn includes_contents(self) -> bool {
+        matches!(self, Self::Contents)
+    }
+
     pub fn label_key(self) -> &'static str {
         match self {
             Self::Files => "search.scope_files",
             Self::Archives => "search.scope_archives",
+            Self::Contents => "search.scope_contents",
             Self::Everything => "search.scope_everything",
         }
     }
@@ -50,6 +57,125 @@ pub enum SearchHit {
     File(usize),
     /// Indices into the archive listing and its entries.
     Archive { archive: usize, entry: usize },
+    /// One matching line inside a text file.
+    Content {
+        path: PathBuf,
+        /// Zero-based line and UTF-16 column for the editor.
+        line: usize,
+        column: usize,
+        /// The matching line, trimmed for display.
+        preview: String,
+    },
+}
+
+/// Text files larger than this are not searched.
+pub const MAX_CONTENT_BYTES: u64 = 2 * 1024 * 1024;
+/// A single search stops at this many lines.
+pub const MAX_CONTENT_HITS: usize = 1_000;
+/// Lines shown in a result row are cut to this many characters.
+const PREVIEW_CHARS: usize = 180;
+
+/// Whether a project file is eligible for text content search.
+pub fn is_text_extension(path: &std::path::Path) -> bool {
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        // Extensionless files such as README are searched when they decode as UTF-8.
+        return true;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "lua"
+            | "txt"
+            | "json"
+            | "xml"
+            | "meta"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "cfg"
+            | "html"
+            | "htm"
+            | "css"
+            | "js"
+            | "cs"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "md"
+            | "sql"
+            | "sh"
+            | "bat"
+            | "ps1"
+    )
+}
+
+/// Finds the first matching line in each text file below the project listing.
+/// Matching ignores ASCII case. Large, binary, and unreadable files are skipped.
+/// The second value is true when the hit cap stopped the search early.
+pub fn content_matches(
+    project: &vice_core::Project,
+    entries: &[Entry],
+    query: &str,
+    cancelled: impl Fn() -> bool,
+) -> (Vec<SearchHit>, bool) {
+    let query = query.trim();
+    if query.is_empty() {
+        return (Vec::new(), false);
+    }
+    let needle = query.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    for entry in entries {
+        if cancelled() {
+            break;
+        }
+        if entry.kind != EntryKind::File
+            || !is_text_extension(&entry.relative)
+            || entry.bytes.is_some_and(|bytes| bytes > MAX_CONTENT_BYTES)
+        {
+            continue;
+        }
+        let Ok(range) = project.read_asset_range(&entry.relative, 0, MAX_CONTENT_BYTES as usize)
+        else {
+            continue;
+        };
+        if range.len > MAX_CONTENT_BYTES {
+            continue;
+        }
+        let bytes = range
+            .bytes
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(&range.bytes);
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        for (line_index, line) in text.lines().enumerate() {
+            let haystack = line.to_ascii_lowercase();
+            let Some(byte) = haystack.find(&needle) else {
+                continue;
+            };
+            let column = line[..byte].encode_utf16().count();
+            hits.push(SearchHit::Content {
+                path: entry.relative.clone(),
+                line: line_index,
+                column,
+                preview: preview(line),
+            });
+            if hits.len() >= MAX_CONTENT_HITS {
+                return (hits, true);
+            }
+        }
+    }
+    (hits, false)
+}
+
+fn preview(line: &str) -> String {
+    let trimmed = line.trim();
+    let mut preview: String = trimmed.chars().take(PREVIEW_CHARS).collect();
+    if preview.len() < trimmed.len() {
+        preview.push('…');
+    }
+    preview
 }
 
 pub struct ArchiveSearchEntry {
@@ -92,6 +218,10 @@ pub struct ProjectSearch {
     pub _events: Subscription,
     pub scope: SearchScope,
     pub hits: Vec<SearchHit>,
+    /// Reading text files for a content search.
+    pub content_searching: bool,
+    /// The content search stopped at the hit cap.
+    pub content_truncated: bool,
     /// Index into `hits`.
     pub selected: Option<usize>,
     pub results_focus: FocusHandle,
@@ -151,7 +281,7 @@ pub fn archive_matches(index: &ArchiveSearchIndex, query: &str) -> Vec<SearchHit
 
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::{SearchHit, matches};
     use std::path::PathBuf;
     use vice_core::{Entry, EntryKind};
 
@@ -202,6 +332,72 @@ mod tests {
         assert_eq!(matches(&list, r"stream\models"), [1]);
         assert_eq!(matches(&list, ""), Vec::<usize>::new());
         assert_eq!(matches(&list, "   "), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn content_search_finds_matching_lines_in_text_files_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = vice_core::Project::create(&temp.path().join("demo")).unwrap();
+        std::fs::write(
+            project.root.join("script.lua"),
+            "-- Harbor wall\nlocal harbor = 1\nharbor\n",
+        )
+        .unwrap();
+        std::fs::write(project.root.join("data.bin"), b"harbor\0").unwrap();
+        std::fs::write(project.root.join("notes.txt"), [0xff, 0xfe, b'h']).unwrap();
+        std::fs::write(project.root.join("README"), "Harbor notes\n").unwrap();
+        let entries = project.walk(|| false).unwrap().entries;
+        let (hits, truncated) = super::content_matches(&project, &entries, "HARBOR", || false);
+        assert!(!truncated);
+        let lines: Vec<_> = hits
+            .into_iter()
+            .map(|hit| match hit {
+                SearchHit::Content {
+                    path,
+                    line,
+                    column,
+                    preview,
+                } => (path, line, column, preview),
+                _ => panic!("content search only returns line hits"),
+            })
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[0],
+            (PathBuf::from("README"), 0, 0, "Harbor notes".to_owned())
+        );
+        assert_eq!(lines[1].0, PathBuf::from("script.lua"));
+        assert_eq!(lines[1].1, 0);
+        assert_eq!(lines[1].2, 3);
+        assert_eq!(lines[2].1, 1);
+        assert_eq!(lines[2].2, 6);
+        assert_eq!(lines[3].1, 2);
+        assert_eq!(lines[3].2, 0);
+    }
+
+    #[test]
+    fn content_search_stops_at_the_hit_cap_and_honours_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = vice_core::Project::create(&temp.path().join("demo")).unwrap();
+        std::fs::write(
+            project.root.join("many.txt"),
+            "hit\n".repeat(super::MAX_CONTENT_HITS + 5),
+        )
+        .unwrap();
+        let entries = project.walk(|| false).unwrap().entries;
+        let (hits, truncated) = super::content_matches(&project, &entries, "hit", || false);
+        assert!(truncated);
+        assert_eq!(hits.len(), super::MAX_CONTENT_HITS);
+        assert!(
+            super::content_matches(&project, &entries, "hit", || true)
+                .0
+                .is_empty()
+        );
+        assert!(
+            super::content_matches(&project, &entries, "  ", || false)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]

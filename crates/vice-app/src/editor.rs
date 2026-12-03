@@ -1310,6 +1310,34 @@ impl Editor {
         cx.notify();
     }
 
+    /// Moves the caret to a zero-based line and UTF-16 column in the active tab.
+    pub fn jump_to(
+        &mut self,
+        line: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        tab.buffer.update(cx, |state, cx| {
+            let last = state.text().lines_len().saturating_sub(1);
+            let position = lsp_types::Position::new(line.min(last) as u32, column as u32);
+            state.set_cursor_position(position, window, cx);
+        });
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// The active tab's caret position, for callers that jump between surfaces.
+    #[cfg(test)]
+    pub fn cursor_position(&self, cx: &App) -> Option<lsp_types::Position> {
+        self.tabs
+            .get(self.active)
+            .map(|tab| tab.buffer.read(cx).cursor_position())
+    }
+
     pub fn has_tabs(&self) -> bool {
         !self.tabs.is_empty()
     }

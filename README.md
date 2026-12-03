@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="VICE_Ver_Banner.png" alt="VICE — VI Command and Edit" width="100%"/>
+</p>
+
 # VICE — VI Command and Edit
 
 **A mod and asset tool for RAGE engine games.**
@@ -51,7 +55,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Double-click a folder in the list, or press **Enter**, to open it. **Backspace** goes up one level.
 - Click **Name**, **Type**, **Size**, or **Modified** to sort. Click the same heading again to reverse the order. Folders stay first, and entries with unreadable metadata stay last.
 - Press **Ctrl+F** to filter the current folder by filename or extension, such as `.dds`. Matching ignores case. **Enter** moves to the results, and **Esc** clears the filter.
-- Press **Ctrl+Shift+F**, or click the folder-search button in the toolbar, to search the whole project. Type part of a file or folder name, or a path such as `stream/textures`. **Files** searches the project folders, **Archive contents** searches inside every readable `.rpf`, and **Everything** searches both. Archive results show the archive and inner folder; opening one takes you to that entry in the archive. Encrypted archives are read with a key from your local game files when available; archives that cannot be opened are counted as skipped. Results show each match with its folder and size. Press **Enter** to move to the results, then **Enter** again, or double-click a result, to open it. **Esc** returns to the list. VICE reads the project once per search session; **Refresh** reads it again. Links are listed but not followed, and folders that cannot be read are skipped with a notice.
+- Press **Ctrl+Shift+F**, or click the folder-search button in the toolbar, to search the whole project. Type part of a file or folder name, or a path such as `stream/textures`. **Files** searches the project folders, **Archive contents** searches inside every readable `.rpf`, and **Everything** searches files and archives. **Text contents** searches inside scripts and other text assets (Lua, meta, XML, JSON, TOML, YAML, and similar) and lists each matching line with its file, line, and column; opening a result jumps the editor to that line. Content matching ignores ASCII case, skips files over 2 MiB and non-UTF-8 data, and stops at 1,000 matching lines. Archive results show the archive and inner folder; opening one takes you to that entry in the archive. Encrypted archives are read with a key from your local game files when available; archives that cannot be opened are counted as skipped. Results show each match with its folder and size. Press **Enter** to move to the results, then **Enter** again, or double-click a result, to open it. **Esc** returns to the list. VICE reads the project once per search session; **Refresh** reads it again. Links are listed but not followed, and folders that cannot be read are skipped with a notice.
 - Hide **Folders** or **Properties** from their pane headers, and bring them back from the file-list toolbar. In a narrow window, **Properties** temporarily replaces the list and returns you to the same row.
 
 ### Verify

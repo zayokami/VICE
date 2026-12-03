@@ -1,3 +1,4 @@
+use crate::search::{SearchHit, SearchScope};
 use crate::shell::{Feedback, Page, Shell};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, ElementId, Entity, Focusable, Modifiers, MouseButton,
@@ -1741,6 +1742,67 @@ fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut Test
         assert!(shell.read(cx).list_focus.is_focused(window));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn content_search_finds_lines_and_opens_the_editor_at_the_match(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/script.lua"),
+        "first line\nlocal harbor = 1\n",
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.press("ctrl-shift-f", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.set_search_scope(SearchScope::Contents, cx)
+        });
+        window.input("HARBOR", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let hits = &shell.read(cx).search.as_ref().unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        match &hits[0] {
+            SearchHit::Content {
+                path,
+                line,
+                column,
+                preview,
+            } => {
+                assert_eq!(path, Path::new("assets/script.lua"));
+                assert_eq!((*line, *column), (1, 6));
+                assert!(preview.contains("harbor"));
+            }
+            other => panic!("expected a content hit, got {other:?}"),
+        }
+    });
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_search_hit(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.search.is_none());
+        assert!(shell.show_editor);
+        let editor = shell.editor.as_ref().unwrap().read(cx);
+        assert_eq!(
+            editor.active_text(cx).as_deref(),
+            Some("first line\nlocal harbor = 1\n")
+        );
+        assert_eq!(
+            editor.cursor_position(cx),
+            Some(lsp_types::Position::new(1, 6))
+        );
+    });
 }
 
 #[gpui_kit::test]
