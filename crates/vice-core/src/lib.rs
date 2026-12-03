@@ -1,4 +1,5 @@
 mod asset;
+mod entry;
 mod problem;
 mod project;
 mod resource;

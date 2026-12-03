@@ -2,7 +2,7 @@ use crate::{
     FilterAssets, HashGenerator, NewProject, OpenProject, SearchProject, ToggleDebugMenu,
     ToggleUiDebug,
     i18n::{self, Language, t, tf},
-    shell::{DebugTarget, Feedback, Page, Recovery, Shell},
+    shell::{DebugTarget, Feedback, FilePromptKind, Page, Recovery, Shell},
     sponsor,
     style::{Ink, meta_font, size, ui_font},
 };
@@ -11,7 +11,7 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        input::Input,
+        input::{Escape, Input},
         menu::{DropdownMenu as _, PopupMenuItem},
         switch::Switch,
     },
@@ -2484,6 +2484,197 @@ impl Shell {
         )
     }
 
+    /// The rename or new-folder name prompt.
+    fn file_prompt_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let prompt = self.file_prompt.as_ref()?;
+        let (title, confirm) = match prompt.kind {
+            FilePromptKind::Rename => (t("fileops.rename_title"), t("fileops.rename_button")),
+            FilePromptKind::NewFolder => (t("fileops.new_folder_title"), t("fileops.create")),
+        };
+        Some(
+            div()
+                .id("file-prompt-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_action(
+                    cx.listener(|shell, _: &Escape, window, cx| {
+                        shell.cancel_file_prompt(window, cx)
+                    }),
+                )
+                .child(crate::motion::reveal(
+                    "file-prompt",
+                    div()
+                        .id("file-prompt")
+                        .debug_selector(|| "file-prompt".into())
+                        .role(Role::Alert)
+                        .w(px(420.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(size::TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            Input::new(&prompt.input)
+                                .id("file-prompt-input")
+                                .small()
+                                .w_full(),
+                        )
+                        .children(prompt.error.as_ref().map(|error| {
+                            div()
+                                .id("file-prompt-error")
+                                .role(Role::Alert)
+                                .text_color(ink.error)
+                                .whitespace_normal()
+                                .child(error.clone())
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    action(
+                                        "file-prompt-cancel",
+                                        t("fileops.cancel"),
+                                        cx,
+                                        |shell, window, cx| shell.cancel_file_prompt(window, cx),
+                                    )
+                                    .small()
+                                    .h(px(size::BUTTON)),
+                                )
+                                .child(
+                                    action(
+                                        "file-prompt-confirm",
+                                        confirm,
+                                        cx,
+                                        |shell, window, cx| shell.submit_file_prompt(window, cx),
+                                    )
+                                    .primary()
+                                    .small()
+                                    .h(px(size::BUTTON)),
+                                ),
+                        ),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// The Recycle Bin confirmation for one asset entry.
+    fn delete_prompt_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let prompt = self.delete_prompt.as_ref()?;
+        let name = prompt
+            .relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| prompt.relative.display().to_string());
+        let body = t(if prompt.is_dir {
+            "fileops.delete_folder_body"
+        } else {
+            "fileops.delete_file_body"
+        });
+        Some(
+            div()
+                .id("delete-prompt-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_action(cx.listener(|shell, _: &Escape, _, cx| shell.cancel_delete(cx)))
+                .child(crate::motion::reveal(
+                    "delete-prompt",
+                    div()
+                        .id("delete-prompt")
+                        .debug_selector(|| "delete-prompt".into())
+                        .role(Role::Alert)
+                        .w(px(440.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(size::TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_normal()
+                                .child(tf("fileops.delete_title", &[("name", &name)])),
+                        )
+                        .child(div().text_color(ink.quiet).whitespace_normal().child(body))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    action(
+                                        "delete-cancel",
+                                        t("fileops.cancel"),
+                                        cx,
+                                        |shell, _, cx| shell.cancel_delete(cx),
+                                    )
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .tab_stop(true),
+                                )
+                                .child(
+                                    action(
+                                        "delete-confirm",
+                                        t("fileops.delete_button"),
+                                        cx,
+                                        |shell, _, cx| shell.confirm_delete(cx),
+                                    )
+                                    .danger()
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .tab_stop(true),
+                                ),
+                        ),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// A blocking notice for known illegal GTA VI leak files.
     fn busted_window(
         &self,
@@ -3294,6 +3485,8 @@ impl Render for Shell {
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
             .children(self.new_project_window(ink, cx))
+            .children(self.file_prompt_window(ink, window, cx))
+            .children(self.delete_prompt_window(ink, window, cx))
             .children(self.debug_menu_window(ink, window, cx))
             .when(self.ui_debug, |root| {
                 root.child(self.ui_debug_overlay(width, height, scale, cx))

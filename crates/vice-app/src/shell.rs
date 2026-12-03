@@ -343,6 +343,30 @@ pub enum CompactPane {
     Inspector,
 }
 
+/// The rename or new-folder name prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilePromptKind {
+    Rename,
+    NewFolder,
+}
+
+pub(crate) struct FilePrompt {
+    pub kind: FilePromptKind,
+    /// The entry being renamed, if any.
+    pub target: Option<PathBuf>,
+    /// Folder that receives a new folder.
+    pub parent: PathBuf,
+    pub input: Entity<InputState>,
+    pub error: Option<String>,
+    _events: Subscription,
+}
+
+/// A delete confirmation for one asset entry.
+pub(crate) struct DeleteEntryPrompt {
+    pub relative: PathBuf,
+    pub is_dir: bool,
+}
+
 pub struct AssetFilterInput {
     pub input: Entity<InputState>,
     _events: Subscription,
@@ -944,6 +968,8 @@ pub struct Shell {
     pub sha_reference: Option<ReferenceInput>,
     pub search: Option<ProjectSearch>,
     pub search_index: Option<SearchIndex>,
+    pub(crate) file_prompt: Option<FilePrompt>,
+    pub(crate) delete_prompt: Option<DeleteEntryPrompt>,
     pub archive_index: Option<search::ArchiveIndex>,
     pub hashgen: Option<HashGenerator>,
     pub hex: Option<HexView>,
@@ -1066,6 +1092,42 @@ fn dds_export_name(raw: &str, fallback: &str) -> String {
         name.to_owned()
     } else {
         format!("{name}.dds")
+    }
+}
+
+/// Moves one file or folder to the Windows Recycle Bin.
+#[cfg(windows)]
+fn recycle_entry(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut operation = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: from.as_mut_ptr() as *const u16,
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        ..Default::default()
+    };
+    // SAFETY: the operation and its path buffer live through this synchronous call.
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    if operation.fAnyOperationsAborted != 0 {
+        return Err(io::Error::other("The Recycle Bin operation was cancelled."));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle_entry(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
     }
 }
 
@@ -1212,6 +1274,8 @@ impl Shell {
             sha_reference: None,
             search: None,
             search_index: None,
+            file_prompt: None,
+            delete_prompt: None,
             archive_index: None,
             hashgen: None,
             hex: None,
@@ -3927,6 +3991,187 @@ impl Shell {
     pub fn select_all_assets(&mut self, cx: &mut Context<Self>) {
         self.browser.select_all_visible();
         self.read_file_headers(cx);
+    }
+
+    /// Opens the rename prompt for the selected asset row.
+    pub fn open_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browser.selected_count() != 1 {
+            return;
+        }
+        let Some((relative, kind)) = self
+            .browser
+            .selection()
+            .map(|entry| (entry.relative.clone(), entry.kind))
+        else {
+            return;
+        };
+        if !matches!(kind, EntryKind::File | EntryKind::Directory) {
+            return;
+        }
+        let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let name = name.to_owned();
+        let parent = relative
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_owned();
+        self.open_file_prompt(
+            FilePromptKind::Rename,
+            Some(relative),
+            parent,
+            &name,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the new-folder prompt inside `parent` (empty for the project root).
+    pub fn open_new_folder_prompt(
+        &mut self,
+        parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_prompt(FilePromptKind::NewFolder, None, parent, "", window, cx);
+    }
+
+    fn open_file_prompt(
+        &mut self,
+        kind: FilePromptKind,
+        target: Option<PathBuf>,
+        parent: PathBuf,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("fileops.name_placeholder")));
+        input.update(cx, |state, cx| state.set_value(initial, window, cx));
+        let events = cx.subscribe_in(&input, window, |shell, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => shell.submit_file_prompt(window, cx),
+            InputEvent::Change => {
+                if let Some(prompt) = &mut shell.file_prompt {
+                    prompt.error = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        self.file_prompt = Some(FilePrompt {
+            kind,
+            target,
+            parent,
+            input: input.clone(),
+            error: None,
+            _events: events,
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        input.update(cx, |state, cx| state.select_all(window, cx));
+        cx.notify();
+    }
+
+    pub fn cancel_file_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_prompt.take().is_some() {
+            window.focus(&self.list_focus, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn submit_file_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.file_prompt.as_ref() else {
+            return;
+        };
+        let name = prompt.input.read(cx).value().to_string();
+        let kind = prompt.kind;
+        let target = prompt.target.clone();
+        let parent = prompt.parent.clone();
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let result = match (kind, target) {
+            (FilePromptKind::Rename, Some(target)) => project.rename_entry(&target, &name),
+            (FilePromptKind::Rename, None) => return,
+            (FilePromptKind::NewFolder, _) => project.create_folder(&parent, &name),
+        };
+        match result {
+            Ok(relative) => {
+                self.file_prompt = None;
+                self.refresh(cx);
+                if let Some(index) = self.browser.select_path(relative.clone()) {
+                    self.list_scroll
+                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                    self.read_file_headers(cx);
+                }
+                self.feedback = Feedback::Text(tf(
+                    if kind == FilePromptKind::Rename {
+                        "status.renamed"
+                    } else {
+                        "status.folder_created"
+                    },
+                    &[("path", &relative.display().to_string())],
+                ));
+                window.focus(&self.list_focus, cx);
+            }
+            Err(error) => {
+                if let Some(prompt) = &mut self.file_prompt {
+                    prompt.error = Some(read_reason(&error));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Asks for confirmation before moving the selected entry to the Recycle Bin.
+    pub fn open_delete_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.browser.selected_count() != 1 {
+            return;
+        }
+        let Some(entry) = self.browser.selection() else {
+            return;
+        };
+        if !matches!(entry.kind, EntryKind::File | EntryKind::Directory) {
+            return;
+        }
+        self.delete_prompt = Some(DeleteEntryPrompt {
+            relative: entry.relative.clone(),
+            is_dir: entry.kind == EntryKind::Directory,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        if self.delete_prompt.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.delete_prompt.take() else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let result = project
+            .entry_path(&prompt.relative)
+            .and_then(|path| recycle_entry(&path));
+        match result {
+            Ok(()) => {
+                self.feedback = Feedback::Text(tf(
+                    "status.deleted",
+                    &[("path", &prompt.relative.display().to_string())],
+                ));
+                self.refresh(cx);
+            }
+            Err(error) => {
+                self.feedback = Feedback::error(tf(
+                    "error.delete_failed",
+                    &[("reason", &read_reason(&error))],
+                ));
+            }
+        }
+        cx.notify();
     }
 
     /// Copies every selected relative path, one per line.

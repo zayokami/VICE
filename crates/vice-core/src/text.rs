@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 #[cfg(windows)]
 #[path = "text/windows.rs"]
-mod platform;
+pub(crate) mod platform;
 #[cfg(unix)]
 #[path = "text/unix.rs"]
-mod platform;
+pub(crate) mod platform;
 
 const MAX_BYTES: usize = 1024 * 1024;
 const BOM: &[u8] = b"\xef\xbb\xbf";
@@ -258,7 +258,7 @@ impl Project {
         Ok(())
     }
 
-    fn text_root(&self) -> io::Result<PathBuf> {
+    pub(crate) fn text_root(&self) -> io::Result<PathBuf> {
         if self.root.as_os_str().is_empty() {
             std::env::current_dir()
         } else {

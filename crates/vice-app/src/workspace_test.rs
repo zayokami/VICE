@@ -3716,6 +3716,64 @@ fn exporting_selected_assets_writes_them_under_the_chosen_folder(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn f2_renames_the_selected_asset_and_enter_commits(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(ElementId::Path(Path::new("assets/shot-00.dat").into()), cx);
+        window.press("f2", cx);
+        window.render_frame(cx);
+        window.input("renamed.dat", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(temp.path().join("demo/assets/renamed.dat").is_file());
+    assert!(!temp.path().join("demo/assets/shot-00.dat").exists());
+    assert!(cx.read(|cx| shell.read(cx).file_prompt.is_none()));
+}
+
+#[gpui_kit::test]
+fn new_folder_creates_a_folder_in_the_current_directory(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-folder", cx);
+        window.render_frame(cx);
+        window.input("textures", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(temp.path().join("demo/assets/textures").is_dir());
+    assert!(cx.read(|cx| shell.read(cx).file_prompt.is_none()));
+}
+
+#[gpui_kit::test]
+fn delete_moves_the_selected_asset_to_the_recycle_bin(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let file = temp.path().join("demo/assets/shot-00.dat");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(ElementId::Path(Path::new("assets/shot-00.dat").into()), cx);
+        window.press("delete", cx);
+    })
+    .unwrap();
+    assert!(cx.read(|cx| shell.read(cx).delete_prompt.is_some()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("delete-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!file.exists());
+    assert!(cx.read(|cx| shell.read(cx).delete_prompt.is_none()));
+}
+
+#[gpui_kit::test]
 fn checksum_selected_hashes_only_the_selected_files(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 3);

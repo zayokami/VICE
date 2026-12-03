@@ -33,7 +33,7 @@ use windows_sys::{
 
 // A native, volume-relative name has no DOS device/parent aliases. Exclude
 // Win32 aliases as well, so the editor and the explorer agree on each name.
-fn check_name(name: &OsStr) -> io::Result<()> {
+pub(crate) fn check_name(name: &OsStr) -> io::Result<()> {
     let name = name.to_string_lossy();
     let stem = name
         .split('.')

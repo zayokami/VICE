@@ -8,6 +8,18 @@ use std::{
     path::{Component, Path},
 };
 
+pub(crate) fn check_name(name: &std::ffi::OsStr) -> io::Result<()> {
+    let name = name.to_string_lossy();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        return Err(problem(
+            io::ErrorKind::InvalidInput,
+            "core.device_name",
+            "Choose a regular filename. Device names, aliases, and alternate data streams are unsupported.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn open(root: &Path, relative: &Path, write: bool) -> io::Result<File> {
     let path = root.join(relative);
     let mut dir = File::open("/")?;

@@ -109,7 +109,28 @@ fn entry_context_menu(
             },
         ));
         let count = owner.read_with(cx, |shell, _| shell.browser.selected_count());
-        if count > 1 {
+        if count == 1 {
+            let folder_target = path.clone();
+            let menu = menu
+                .separator()
+                .item(PopupMenuItem::new(t("fileops.rename")).on_click(
+                    window.listener_for(&owner, |shell, _, window, cx| {
+                        shell.open_rename_prompt(window, cx)
+                    }),
+                ))
+                .item(PopupMenuItem::new(t("fileops.delete")).on_click(
+                    window.listener_for(&owner, |shell, _, _, cx| shell.open_delete_prompt(cx)),
+                ));
+            if kind == EntryKind::Directory {
+                menu.item(PopupMenuItem::new(t("fileops.new_folder")).on_click(
+                    window.listener_for(&owner, move |shell, _, window, cx| {
+                        shell.open_new_folder_prompt(folder_target.clone(), window, cx)
+                    }),
+                ))
+            } else {
+                menu
+            }
+        } else if count > 1 {
             let label = |key: &str| tf(key, &[("count", &count.to_string())]);
             menu.separator()
                 .item(PopupMenuItem::new(label("assets.copy_paths")).on_click(
@@ -845,6 +866,16 @@ impl Shell {
                         |shell, window, cx| shell.focus_asset_filter(window, cx),
                     ))
                     .child(utility(
+                        "new-folder",
+                        IconName::FolderPlus,
+                        t("fileops.new_folder"),
+                        cx,
+                        |shell, window, cx| {
+                            let parent = shell.browser.current.clone();
+                            shell.open_new_folder_prompt(parent, window, cx);
+                        },
+                    ))
+                    .child(utility(
                         "hash-generator",
                         IconName::Hash,
                         t("hashgen.open"),
@@ -1050,6 +1081,8 @@ impl Shell {
                         "a" if event.keystroke.modifiers.control => {
                             shell.select_all_assets(cx);
                         }
+                        "f2" => shell.open_rename_prompt(window, cx),
+                        "delete" => shell.open_delete_prompt(cx),
                         "enter" => {
                             if let Some(entry) = shell.browser.selection() {
                                 if entry.kind == EntryKind::Directory {
