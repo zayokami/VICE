@@ -1,6 +1,7 @@
 mod feedback;
 use crate::battle_eye::{self, BattlEyeState};
 use crate::browser::{Browser, Checksum, Directory};
+use crate::dead_hand;
 use crate::editor::Editor;
 use crate::game_keys;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
@@ -23,6 +24,7 @@ use gpui_kit::{
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use vice_core::{
     EntryKind, Game, Preferences, Project, Recent, ResourceHeader, SettingsStore,
     parse_resource_header,
@@ -434,6 +436,12 @@ pub struct Shell {
     pub battle_eye: BattlEyeState,
     pub battle_eye_dismissed: bool,
     battle_eye_request: u64,
+    /// A CyberLeek file was found; VICE warns and closes itself.
+    pub wanted_level: Option<dead_hand::WantedFile>,
+    pub busted_seconds: u32,
+    apb_serial: u64,
+    /// Independent, non-resettable tripwire for the watchdog.
+    six_stars: Arc<AtomicBool>,
     pub store: SettingsStore,
     pub prefs_writable: bool,
     history_writable: bool,
@@ -581,6 +589,10 @@ impl Shell {
             battle_eye: BattlEyeState::Unknown,
             battle_eye_dismissed: false,
             battle_eye_request: 0,
+            wanted_level: None,
+            busted_seconds: 0,
+            apb_serial: 0,
+            six_stars: Arc::new(AtomicBool::new(false)),
             generation: 0,
             open_request: 0,
             navigation_epoch: 0,
@@ -1116,6 +1128,7 @@ impl Shell {
                         }
                         this.expand(PathBuf::new(), cx);
                         this.check_battle_eye(cx);
+                        this.run_plate_check(cx);
                     }
                     Err((path, err)) => {
                         this.feedback = Feedback::project(&path, new_game.is_some(), &err)
@@ -1206,6 +1219,13 @@ impl Shell {
         paths.insert(self.browser.current.clone());
         for path in paths {
             self.expand(path, cx);
+        }
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| project.game == Game::GtaVi)
+        {
+            self.run_plate_check(cx);
         }
         cx.notify();
     }
@@ -1303,9 +1323,117 @@ impl Shell {
         cx.notify();
     }
 
+    fn clear_warrant(&mut self) {
+        self.apb_serial += 1;
+        self.scheduler.cancel_key("apb");
+        // A confirmed hit is not dismissible by switching projects.
+        if self.wanted_level.is_none() {
+            self.busted_seconds = 0;
+        }
+    }
+
+    /// Runs the plate check for a GTA VI project against the most-wanted list.
+    pub fn run_plate_check(&mut self, cx: &mut Context<Self>) {
+        self.apb_serial += 1;
+        let apb_ticket = self.apb_serial;
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        if project.game != Game::GtaVi || self.wanted_level.is_some() {
+            return;
+        }
+        let jurisdiction_id = project.id;
+        let scheduler = self.scheduler.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let jurisdiction = project.clone();
+                let patrol = scheduler.submit(Priority::High, Some("apb".into()), move |cancel| {
+                    dead_hand::run_plates(&jurisdiction, || cancel.is_cancelled())
+                });
+                match patrol.await {
+                    Ok(None) => return,
+                    Ok(Some(suspect)) => {
+                        let _ = this.update(cx, |shell, cx| {
+                            if shell.apb_serial == apb_ticket
+                                && shell
+                                    .project
+                                    .as_ref()
+                                    .is_some_and(|project| project.id == jurisdiction_id)
+                            {
+                                shell.call_busted(suspect, cx);
+                            }
+                        });
+                        return;
+                    }
+                    Err(_) => {
+                        let still_on_patrol = this
+                            .update(cx, |shell, _| {
+                                shell.apb_serial == apb_ticket
+                                    && shell
+                                        .project
+                                        .as_ref()
+                                        .is_some_and(|project| project.id == jurisdiction_id)
+                            })
+                            .unwrap_or(false);
+                        if !still_on_patrol {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn call_busted(&mut self, suspect: dead_hand::WantedFile, cx: &mut Context<Self>) {
+        if self.wanted_level.is_some() {
+            return;
+        }
+        self.wanted_level = Some(suspect);
+        self.six_stars.store(true, Ordering::Relaxed);
+        self.busted_seconds = 10;
+        cx.notify();
+        let six_stars = self.six_stars.clone();
+        cx.spawn(async move |this, cx| {
+            // Countdown display.
+            for seconds_left in (0..10).rev() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let quit = this
+                    .update(cx, |shell, cx| {
+                        if shell.wanted_level.is_none() {
+                            return false;
+                        }
+                        shell.busted_seconds = seconds_left;
+                        cx.notify();
+                        seconds_left == 0
+                    })
+                    .unwrap_or(false);
+                if quit {
+                    let _ = this.update(cx, |_, cx| cx.quit());
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            // Independent watchdog: the process leaves even if the countdown,
+            // its UI, or the project state is interfered with.
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(10))
+                .await;
+            if six_stars.load(Ordering::Relaxed) {
+                let _ = this.update(cx, |_, cx| cx.quit());
+            }
+        })
+        .detach();
+    }
+
     fn reset_browser(&mut self) {
         self.cancel_surface_jobs();
         self.reset_battle_eye();
+        self.clear_warrant();
         self.text_request += 1;
         self.editor = None;
         self.show_editor = false;

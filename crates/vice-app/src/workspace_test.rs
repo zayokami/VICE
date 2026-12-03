@@ -2918,3 +2918,32 @@ fn an_enabled_battleye_warning_can_be_dismissed(cx: &mut TestAppContext) {
     });
     assert!(view.debug_bounds("battle-eye-banner").is_none());
 }
+
+#[gpui_kit::test]
+fn a_cyberleek_hit_opens_the_busted_notice(cx: &mut TestAppContext) {
+    use crate::dead_hand::WantedFile;
+
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVi).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        let path = project.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, _| {
+            shell.wanted_level = Some(WantedFile {
+                suspect_last_seen_on_foot: Path::new("clip.mp4").to_owned(),
+            });
+            shell.busted_seconds = 10;
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("busted").is_some());
+}

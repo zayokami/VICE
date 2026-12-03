@@ -2393,6 +2393,76 @@ impl Shell {
         )
     }
 
+    /// A blocking notice for known illegal GTA VI leak files.
+    fn busted_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.wanted_level.as_ref()?;
+        Some(
+            div()
+                .id("busted-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .child(crate::motion::reveal(
+                    "busted",
+                    div()
+                        .id("busted")
+                        .debug_selector(|| "busted".into())
+                        .role(Role::Alert)
+                        .w(px(500.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(size::TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink.warning)
+                                .child(t("busted.title")),
+                        )
+                        .child(
+                            div()
+                                .text_color(ink.quiet)
+                                .whitespace_normal()
+                                .child(t("busted.body")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(size::META))
+                                .text_color(ink.warning)
+                                .child(tf(
+                                    "busted.countdown",
+                                    &[("seconds", &self.busted_seconds.to_string())],
+                                )),
+                        )
+                        .child(
+                            action("busted-quit", t("busted.quit"), cx, |_, _, cx| cx.quit())
+                                .small()
+                                .h(px(size::BUTTON))
+                                .px(px(10.)),
+                        ),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// A blocking notice shown when a monitored game or multiplayer client starts.
     fn game_block_window(
         &self,
@@ -2580,6 +2650,7 @@ impl Render for Shell {
             .child(self.status_bar(ink))
             .children(self.sponsor_window(ink, window, cx))
             .children(self.game_block_window(ink, window, cx))
+            .children(self.busted_window(ink, window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
             .children(self.new_project_window(ink, cx))
