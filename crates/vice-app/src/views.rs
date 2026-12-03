@@ -2679,9 +2679,17 @@ impl Shell {
             )
             .child(
                 div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgba(0xFFFF_FFE6))
+                    .whitespace_normal()
+                    .child(t("busted.crime_body")),
+            )
+            .child(
+                div()
                     .text_size(px(size::META))
                     .line_height(px(size::META_LINE))
-                    .text_color(rgba(0xFFFF_FFD9))
+                    .text_color(rgba(0xFFFF_FF99))
                     .whitespace_normal()
                     .child(t("busted.crime_note")),
             );
@@ -2698,7 +2706,7 @@ impl Shell {
                         .absolute()
                         .left(px(16.))
                         .top(px(top))
-                        .w(px(300.))
+                        .w(px(320.))
                         .child(crate::motion::reveal(
                             "crime-report-note",
                             note,
