@@ -1437,6 +1437,65 @@ fn archive_extracts_the_subtree_of_a_selected_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn replacing_an_archive_entry_keeps_a_backup_and_can_be_restored(cx: &mut TestAppContext) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 1usize), cx));
+
+    let replacement = b"replacement payload".to_vec();
+    let replacement_file = temp.path().join("replacement.bin");
+    fs::write(&replacement_file, &replacement).unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement_file.clone()]));
+    cx.run_until_parked();
+
+    let archive_path = temp.path().join("demo/assets/pack.rpf");
+    let backup = archive_path.with_file_name("pack.rpf.vice.bak");
+    assert!(backup.is_file());
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    assert_eq!(archive.entries[2].name, "hello.txt");
+    assert_eq!(archive.entries[2].size(), Some(replacement.len() as u32));
+    let spec = archive.entries[2].extract_spec().unwrap();
+    let mut file = fs::File::open(&archive_path).unwrap();
+    file.seek(SeekFrom::Start(spec.offset)).unwrap();
+    let mut stored = vec![0u8; spec.stored_size as usize];
+    file.read_exact(&mut stored).unwrap();
+    assert_eq!(stored, replacement);
+
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.restore_archive_backup(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(&archive_path).unwrap(),
+        crate::rpf::tests::sample_rpf()
+    );
+    assert!(!backup.exists());
+}
+
+#[gpui_kit::test]
 fn selecting_a_gta_iv_rpf_opens_its_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

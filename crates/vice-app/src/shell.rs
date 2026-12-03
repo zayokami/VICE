@@ -1095,6 +1095,73 @@ fn dds_export_name(raw: &str, fallback: &str) -> String {
     }
 }
 
+/// The one-step backup kept beside an archive that VICE rewrote.
+fn archive_backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".vice.bak");
+    path.with_file_name(name)
+}
+
+pub(crate) fn archive_has_backup(path: &Path) -> bool {
+    archive_backup_path(path).is_file()
+}
+
+/// Rewrites the archive beside itself, verifies the result, and swaps it in
+/// after keeping the original as `<archive>.vice.bak`.
+fn replace_archive_on_disk(
+    path: &Path,
+    entry_index: usize,
+    expected_name: &str,
+    replacement: &Path,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    let metadata = std::fs::metadata(replacement).map_err(|error| error.to_string())?;
+    if metadata.len() > rpf::MAX_EXTRACT_BYTES {
+        return Err("the replacement file is too large".into());
+    }
+    let bytes = std::fs::read(replacement).map_err(|error| error.to_string())?;
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let archive = rpf::parse_file(path)?;
+    let entry = archive
+        .entries
+        .get(entry_index)
+        .ok_or_else(|| "the entry index is out of range".to_owned())?;
+    if entry.name != expected_name {
+        return Err("the archive changed while replacing".into());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = tempfile::Builder::new()
+        .prefix(".vice-rpf-")
+        .tempfile_in(parent)
+        .map_err(|error| error.to_string())?;
+    rpf::replace_rpf7_entry(path, temp.path(), &archive, entry_index, &bytes)?;
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let verified = rpf::parse_file(temp.path())?;
+    let check = verified
+        .entries
+        .get(entry_index)
+        .ok_or_else(|| "the rewritten entry is missing".to_owned())?;
+    if check.name != expected_name || check.size() != Some(bytes.len() as u32) {
+        return Err("the rewritten archive did not verify".into());
+    }
+    let backup = archive_backup_path(path);
+    if backup.is_file() {
+        std::fs::remove_file(&backup).map_err(|error| error.to_string())?;
+    }
+    std::fs::rename(path, &backup).map_err(|error| error.to_string())?;
+    match temp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::rename(&backup, path);
+            Err(error.error.to_string())
+        }
+    }
+}
+
 /// Moves one file or folder to the Windows Recycle Bin.
 #[cfg(windows)]
 fn recycle_entry(path: &Path) -> io::Result<()> {
@@ -5420,6 +5487,164 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Replaces the selected binary archive entry with a file from disk. The
+    /// original archive is kept beside it as `.vice.bak`.
+    pub fn replace_archive_entry(&mut self, cx: &mut Context<Self>) {
+        let Some(surface) = &self.rpf else {
+            return;
+        };
+        let Some(archive) = &surface.archive else {
+            return;
+        };
+        let Some(entry_index) = surface
+            .selected
+            .and_then(|index| surface.visible.get(index).copied())
+        else {
+            return;
+        };
+        let Some(entry) = archive.entries.get(entry_index) else {
+            return;
+        };
+        let supported = archive.header.version == rpf::RPF7_MAGIC
+            && rpf::is_readable(&archive.header)
+            && matches!(
+                entry.kind,
+                rpf::RpfEntryKind::Binary {
+                    encrypted: false,
+                    ..
+                }
+            );
+        if !supported {
+            self.feedback = Feedback::error(t("rpf.replace_unsupported"));
+            cx.notify();
+            return;
+        }
+        let name = entry.name.clone();
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("rpf.replace_choose").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match dialog.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.feedback = Feedback::error(tf(
+                            "error.open_picker",
+                            &[("reason", &error.to_string())],
+                        ));
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(_) => None,
+            };
+            let Some(replacement) = chosen else {
+                return;
+            };
+            let prepared = this
+                .update(cx, |shell, _| {
+                    let project = shell.project.clone()?;
+                    let surface = shell.rpf.as_ref()?;
+                    let path = surface.path.clone();
+                    let restore_target = if surface.current == 0 {
+                        None
+                    } else {
+                        surface
+                            .archive
+                            .as_ref()
+                            .and_then(|archive| archive_entry_path(archive, surface.current))
+                            .map(|inner| (inner, true))
+                    };
+                    let scheduler = shell.scheduler.clone();
+                    let job_path = project.root.join(&path);
+                    let job_name = name.clone();
+                    let job = scheduler.submit(
+                        Priority::Critical,
+                        Some(format!("archive-write:{}", path.display())),
+                        move |cancel| {
+                            replace_archive_on_disk(
+                                &job_path,
+                                entry_index,
+                                &job_name,
+                                &replacement,
+                                &cancel,
+                            )
+                        },
+                    );
+                    Some((project, path, restore_target, job))
+                })
+                .ok()
+                .flatten();
+            let Some((project, path, restore_target, job)) = prepared else {
+                return;
+            };
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(()) => {
+                    shell.feedback = Feedback::Text(tf(
+                        "rpf.replace_done",
+                        &[("name", &name), ("archive", &path.display().to_string())],
+                    ));
+                    shell.start_archive(project, path, restore_target, window, cx);
+                }
+                Err(reason) => {
+                    shell.feedback =
+                        Feedback::error(tf("rpf.replace_failed", &[("reason", &reason)]));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Restores the `.vice.bak` archive and recycles the rewritten one.
+    pub fn restore_archive_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(surface) = &self.rpf else {
+            return;
+        };
+        let path = surface.path.clone();
+        let restore_target = if surface.current == 0 {
+            None
+        } else {
+            surface
+                .archive
+                .as_ref()
+                .and_then(|archive| archive_entry_path(archive, surface.current))
+                .map(|inner| (inner, true))
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let disk_path = project.root.join(&path);
+        let backup = archive_backup_path(&disk_path);
+        if !backup.is_file() {
+            return;
+        }
+        match recycle_entry(&disk_path).and_then(|()| std::fs::rename(&backup, &disk_path)) {
+            Ok(()) => {
+                self.feedback = Feedback::Text(tf(
+                    "rpf.restore_done",
+                    &[("path", &path.display().to_string())],
+                ));
+                self.start_archive(project, path, restore_target, window, cx);
+            }
+            Err(error) => {
+                self.feedback = Feedback::error(tf(
+                    "rpf.restore_failed",
+                    &[("reason", &read_reason(&error))],
+                ));
+                cx.notify();
+            }
+        }
     }
 
     /// Opens the selected `.wtd` as a GTA IV texture dictionary.

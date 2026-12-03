@@ -7,7 +7,7 @@ use crate::{
     report::CompareStatus,
     rpf,
     search::{ArchiveIndex, SearchHit, SearchIndex, SearchScope},
-    shell::{CompactPane, Shell},
+    shell::{CompactPane, Shell, archive_has_backup},
     style::{Ink, meta_font, row_height, size, ui_font},
     texture::DdsHeader,
     views::{MenuAction, action, dropdown, game_label},
@@ -2401,6 +2401,25 @@ impl Shell {
                     .px(px(8.))
                     .disabled(encrypted),
                 );
+                let replaceable = archive.is_some_and(|archive| {
+                    archive.header.version == rpf::RPF7_MAGIC && rpf::is_readable(&archive.header)
+                }) && matches!(
+                    entry.kind,
+                    rpf::RpfEntryKind::Binary {
+                        encrypted: false,
+                        ..
+                    }
+                );
+                if replaceable {
+                    panel = panel.child(
+                        action("rpf-replace", t("rpf.replace"), cx, |shell, _, cx| {
+                            shell.replace_archive_entry(cx)
+                        })
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.)),
+                    );
+                }
             }
             panel
         });
@@ -2484,6 +2503,30 @@ impl Shell {
                             .h(px(size::BUTTON))
                             .px(px(8.))
                             .disabled(surface.selection.is_empty()),
+                        )
+                        .when(
+                            self.project.as_ref().is_some_and(|project| {
+                                archive_has_backup(&project.root.join(&surface.path))
+                            }),
+                            |bar| {
+                                bar.child(
+                                    action(
+                                        "rpf-restore-backup",
+                                        t("rpf.restore_backup"),
+                                        cx,
+                                        |shell, window, cx| {
+                                            shell.restore_archive_backup(window, cx)
+                                        },
+                                    )
+                                    .icon(
+                                        Icon::new(IconName::RotateCcw)
+                                            .with_size(px(size::ICON_SMALL)),
+                                    )
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .px(px(8.)),
+                                )
+                            },
                         )
                         .child(meta(inner.clone()).min_w_0().truncate()),
                 )

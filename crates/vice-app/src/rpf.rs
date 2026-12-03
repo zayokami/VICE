@@ -1,12 +1,13 @@
-//! Read-only RPF parsing for GTA V (RPF7), GTA IV (RPF2/RPF3), and Red Dead
-//! Redemption (RPF6) archives whose table of contents is not encrypted. Entry
-//! data is not read here; the browser only needs names, sizes, and offsets.
+//! RPF parsing for GTA V (RPF7), GTA IV (RPF2/RPF3), and Red Dead Redemption
+//! (RPF6) archives whose table of contents is not encrypted, plus RPF7 binary
+//! entry replacement. The browser only needs names, sizes, and offsets; the
+//! writer rebuilds the table of contents and copies untouched data verbatim.
 
 use flate2::read::DeflateDecoder;
 use gpui_kit::{FocusHandle, UniformListScrollHandle};
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use vice_core::resource_size_from_flags;
 
 pub const RPF0_MAGIC: u32 = 0x3046_5052;
@@ -711,6 +712,226 @@ fn be_u32_at(data: &[u8], offset: usize) -> u32 {
 
 /// Jenkins one-at-a-time, the 32-bit hash RAGE uses for names. The default
 /// form ignores ASCII case, as the game's own lookups do.
+/// Reads an RPF7 header and table of contents from disk and parses it. Used to
+/// verify a rewritten archive before it replaces the original.
+pub fn parse_file(path: &Path) -> Result<RpfArchive, String> {
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head)
+        .map_err(|error| error.to_string())?;
+    let header = parse_header(&head).ok_or_else(|| "not an RPF archive".to_owned())?;
+    if header.version != RPF7_MAGIC {
+        return Err("only RPF7 archives are supported".into());
+    }
+    let length = toc_length(&header).ok_or_else(|| "unsupported archive".to_owned())?;
+    let length =
+        usize::try_from(length).map_err(|_| "the table of contents is too large".to_owned())?;
+    let mut toc = vec![0u8; length];
+    toc[..16].copy_from_slice(&head);
+    file.read_exact(&mut toc[16..])
+        .map_err(|error| error.to_string())?;
+    parse(&toc).map_err(|error| error.to_string())
+}
+
+fn align_512(value: u64) -> u64 {
+    (value + 511) & !511
+}
+
+/// Rebuilds an unencrypted RPF7 archive into `destination`, replacing one
+/// binary entry with `bytes`. All other entry data is copied byte-for-byte.
+/// The new entry is stored uncompressed, so no codec is needed.
+pub fn replace_rpf7_entry(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    entry_index: usize,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+
+    if archive.header.version != RPF7_MAGIC {
+        return Err("only RPF7 archives can be rewritten yet".into());
+    }
+    if !matches!(archive.header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
+        return Err("the archive table of contents is encrypted".into());
+    }
+    if bytes.len() > u32::MAX as usize {
+        return Err("the replacement file is too large".into());
+    }
+    let target = archive
+        .entries
+        .get(entry_index)
+        .ok_or_else(|| "the entry index is out of range".to_owned())?;
+    match target.kind {
+        RpfEntryKind::Binary { encrypted, .. } if !encrypted => {}
+        RpfEntryKind::Binary { .. } => return Err("encrypted entries cannot be replaced".into()),
+        _ => return Err("only binary entries can be replaced yet".into()),
+    }
+
+    let entries_len = usize::try_from(archive.header.entries)
+        .ok()
+        .and_then(|count| count.checked_mul(16))
+        .ok_or_else(|| "the entry table is too large".to_owned())?;
+    if archive.entries.len() != archive.header.entries as usize {
+        return Err("the parsed entry count does not match the header".into());
+    }
+    let names_start = 16usize
+        .checked_add(entries_len)
+        .ok_or_else(|| "the entry table is too large".to_owned())?;
+    let names_end = names_start
+        .checked_add(archive.header.size as usize)
+        .ok_or_else(|| "the name table is too large".to_owned())?;
+    let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let source_len = source_file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .len();
+    if source_len < names_end as u64 {
+        return Err("the archive table of contents is incomplete".into());
+    }
+    let mut toc = vec![0u8; names_end];
+    source_file
+        .read_exact(&mut toc)
+        .map_err(|error| error.to_string())?;
+    let mut records = toc[16..names_start].to_vec();
+
+    struct DataRange {
+        offset: u64,
+        stored: u64,
+        old_offset: Option<u64>,
+    }
+    let mut ranges = Vec::with_capacity(archive.entries.len());
+    let mut position = align_512(names_end as u64);
+    for (index, entry) in archive.entries.iter().enumerate() {
+        let stored = match entry.kind {
+            RpfEntryKind::Directory { .. } => {
+                ranges.push(DataRange {
+                    offset: 0,
+                    stored: 0,
+                    old_offset: None,
+                });
+                continue;
+            }
+            RpfEntryKind::Binary {
+                packed_size,
+                unpacked_size,
+                ..
+            } => u64::from(if packed_size == 0 {
+                unpacked_size
+            } else {
+                packed_size
+            }),
+            RpfEntryKind::Resource {
+                packed_size, size, ..
+            } => u64::from(if packed_size == 0 { size } else { packed_size }),
+        };
+        let offset = position;
+        if !offset.is_multiple_of(512) {
+            return Err("an entry offset is not block aligned".into());
+        }
+        let blocks = offset / 512;
+        let record = &mut records[index * 16..index * 16 + 16];
+        match entry.kind {
+            RpfEntryKind::Binary { .. } => {
+                if blocks > 0x00FF_FFFF {
+                    return Err("the archive is too large for 24-bit entry offsets".into());
+                }
+                let name_offset = u64::from(u16::from_le_bytes([record[0], record[1]]));
+                if index == entry_index {
+                    let packed = name_offset | (blocks << 40);
+                    record[0..8].copy_from_slice(&packed.to_le_bytes());
+                    record[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    record[12..16].copy_from_slice(&0u32.to_le_bytes());
+                } else {
+                    let packed = u64::from_le_bytes(record[0..8].try_into().unwrap());
+                    let packed_size = (packed >> 16) & 0x00FF_FFFF;
+                    let packed = name_offset | (packed_size << 16) | (blocks << 40);
+                    record[0..8].copy_from_slice(&packed.to_le_bytes());
+                }
+            }
+            RpfEntryKind::Resource { .. } => {
+                if blocks > 0x7F_FFFF {
+                    return Err("the archive is too large for 23-bit resource offsets".into());
+                }
+                record[5] = blocks as u8;
+                record[6] = (blocks >> 8) as u8;
+                record[7] = (record[7] & 0x80) | ((blocks >> 16) as u8 & 0x7F);
+            }
+            RpfEntryKind::Directory { .. } => unreachable!(),
+        }
+        let old_offset = match entry.kind {
+            RpfEntryKind::Binary { offset, .. } | RpfEntryKind::Resource { offset, .. } => offset,
+            RpfEntryKind::Directory { .. } => unreachable!(),
+        };
+        ranges.push(DataRange {
+            offset,
+            stored,
+            old_offset: (index != entry_index).then_some(old_offset),
+        });
+        position = align_512(offset.saturating_add(stored));
+    }
+
+    let file = std::fs::File::create(destination).map_err(|error| error.to_string())?;
+    let mut out = BufWriter::new(file);
+    out.write_all(&toc[..16])
+        .map_err(|error| error.to_string())?;
+    out.write_all(&records).map_err(|error| error.to_string())?;
+    out.write_all(&toc[names_start..names_end])
+        .map_err(|error| error.to_string())?;
+    let data_start = align_512(names_end as u64);
+    let mut written = names_end as u64;
+    let padding = data_start - written;
+    if padding > 0 {
+        out.write_all(&vec![0u8; padding as usize])
+            .map_err(|error| error.to_string())?;
+        written = data_start;
+    }
+    let mut buffer = vec![0u8; 64 * 1024];
+    for (index, range) in ranges.iter().enumerate() {
+        if matches!(archive.entries[index].kind, RpfEntryKind::Directory { .. }) {
+            continue;
+        }
+        if range.offset > written {
+            let padding = range.offset - written;
+            out.write_all(&vec![0u8; padding as usize])
+                .map_err(|error| error.to_string())?;
+            written = range.offset;
+        }
+        if index == entry_index {
+            out.write_all(bytes).map_err(|error| error.to_string())?;
+        } else {
+            let old_offset = range
+                .old_offset
+                .ok_or_else(|| "a source range is missing".to_owned())?;
+            if old_offset.saturating_add(range.stored) > source_len {
+                return Err("an entry points past the end of the archive".into());
+            }
+            source_file
+                .seek(SeekFrom::Start(old_offset))
+                .map_err(|error| error.to_string())?;
+            let mut remaining = range.stored;
+            while remaining > 0 {
+                let chunk = remaining.min(buffer.len() as u64) as usize;
+                source_file
+                    .read_exact(&mut buffer[..chunk])
+                    .map_err(|error| error.to_string())?;
+                out.write_all(&buffer[..chunk])
+                    .map_err(|error| error.to_string())?;
+                remaining -= chunk as u64;
+            }
+        }
+        written = written.saturating_add(if index == entry_index {
+            bytes.len() as u64
+        } else {
+            range.stored
+        });
+    }
+    out.flush().map_err(|error| error.to_string())?;
+    let file = out.into_inner().map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub fn joaat(text: &str) -> u32 {
     joaat_with(text, false)
 }
@@ -1330,5 +1551,73 @@ pub(crate) mod tests {
     fn rejects_a_truncated_table() {
         let file = sample_rpf();
         assert!(matches!(parse(&file[..40]), Err(RpfError::Incomplete)));
+    }
+
+    #[test]
+    fn rewrites_rpf7_replacing_one_binary_entry() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let original = parse(&sample_rpf()).unwrap();
+        let replacement = b"a longer replacement payload".to_vec();
+        let destination = dir.path().join("out.rpf");
+        replace_rpf7_entry(&source, &destination, &original, 2, &replacement).unwrap();
+
+        let bytes = std::fs::read(&destination).unwrap();
+        let rewritten = parse(&bytes).unwrap();
+        assert_eq!(rewritten.entries[2].name, "hello.txt");
+        assert_eq!(rewritten.entries[2].size(), Some(replacement.len() as u32));
+        assert_eq!(sorted_children(&rewritten, 0), vec![1, 2, 3]);
+        assert_eq!(sorted_children(&rewritten, 1), vec![4]);
+
+        let mut file = std::fs::File::open(&destination).unwrap();
+        let spec = rewritten.entries[2].extract_spec().unwrap();
+        let mut stored = vec![0u8; spec.stored_size as usize];
+        file.seek(SeekFrom::Start(spec.offset)).unwrap();
+        file.read_exact(&mut stored).unwrap();
+        assert_eq!(
+            prepare_extracted(&spec, &stored, rewritten.header.version).unwrap(),
+            replacement
+        );
+
+        let spec = rewritten.entries[4].extract_spec().unwrap();
+        let mut stored = vec![0u8; spec.stored_size as usize];
+        file.seek(SeekFrom::Start(spec.offset)).unwrap();
+        file.read_exact(&mut stored).unwrap();
+        assert_eq!(
+            prepare_extracted(&spec, &stored, rewritten.header.version).unwrap(),
+            b"compressed data"
+        );
+        for entry in &rewritten.entries {
+            if let RpfEntryKind::Binary { offset, .. } | RpfEntryKind::Resource { offset, .. } =
+                entry.kind
+            {
+                assert_eq!(offset % 512, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rewriting_refuses_resources_encryption_and_bad_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let destination = dir.path().join("out.rpf");
+        let mut archive = parse(&sample_rpf()).unwrap();
+
+        assert!(
+            replace_rpf7_entry(&source, &destination, &archive, 3, b"x")
+                .unwrap_err()
+                .contains("binary")
+        );
+        assert!(replace_rpf7_entry(&source, &destination, &archive, 99, b"x").is_err());
+        archive.header.encryption = ENCRYPTION_AES;
+        assert!(
+            replace_rpf7_entry(&source, &destination, &archive, 2, b"x")
+                .unwrap_err()
+                .contains("encrypted")
+        );
     }
 }
