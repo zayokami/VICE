@@ -7684,9 +7684,11 @@ dependencies = [
  "gpui-kit",
  "image_dds",
  "lsp-types",
+ "serde",
  "serde_json",
  "tempfile",
  "unicode-ident",
+ "uuid",
  "vice-core",
  "windows-sys 0.61.2",
 ]

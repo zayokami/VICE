@@ -152,6 +152,9 @@ impl SettingsStore {
 
     fn write<T: Serialize>(&self, name: &str, value: T) -> io::Result<()> {
         fs::create_dir_all(&self.0)?;
+        // Keep the previous good copy before replacing it. A corrupted file is
+        // never allowed to overwrite the last copy that still parses.
+        self.back_up(name);
         let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
         serde_json::to_writer_pretty(
             &mut file,
@@ -165,18 +168,75 @@ impl SettingsStore {
         Ok(())
     }
 
+    /// Copy the current file to `<name>.bak` when it is still a readable
+    /// version-1 record. Backup failures must not block the save itself.
+    fn back_up(&self, name: &str) {
+        let Ok(bytes) = fs::read(self.0.join(name)) else {
+            return;
+        };
+        let Ok(record) = serde_json::from_slice::<Versioned<serde_json::Value>>(&bytes) else {
+            return;
+        };
+        if record.version != 1 {
+            return;
+        }
+        let Ok(mut file) = tempfile::NamedTempFile::new_in(&self.0) else {
+            return;
+        };
+        use io::Write as _;
+        if file.write_all(&bytes).is_err() || file.as_file().sync_all().is_err() {
+            return;
+        }
+        let _ = file.persist(self.0.join(format!("{name}.bak")));
+    }
+
+    /// Load the primary file, falling back to its last good backup only when
+    /// the primary exists but is damaged. A missing primary stays missing.
+    fn read_recovering<T: Default + DeserializeOwned>(&self, name: &str) -> io::Result<(T, bool)> {
+        match self.read(name) {
+            Ok(value) => Ok((value, false)),
+            Err(primary)
+                if matches!(
+                    primary.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                let backup = format!("{name}.bak");
+                // A missing backup is not an empty default: keep the primary
+                // error and report the file the user actually has.
+                if !self.0.join(&backup).is_file() {
+                    return Err(primary);
+                }
+                match self.read(&backup) {
+                    Ok(value) => Ok((value, true)),
+                    Err(_) => Err(primary),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn preferences(&self) -> io::Result<Preferences> {
-        let mut prefs: Preferences = self.read("settings.json")?;
+        self.preferences_recovering().map(|(prefs, _)| prefs)
+    }
+
+    /// Preferences plus whether they came from the last good backup.
+    pub fn preferences_recovering(&self) -> io::Result<(Preferences, bool)> {
+        let (mut prefs, recovered) = self.read_recovering::<Preferences>("settings.json")?;
         prefs.explorer_width = prefs.explorer_width.clamp(180., 480.);
         prefs.inspector_width = prefs.inspector_width.clamp(220., 420.);
         prefs.background_jobs = prefs.background_jobs.map(|jobs| jobs.clamp(2, 4));
-        Ok(prefs)
+        Ok((prefs, recovered))
     }
     pub fn save_preferences(&self, value: &Preferences) -> io::Result<()> {
         self.write("settings.json", value)
     }
     pub fn history(&self) -> io::Result<Vec<Recent>> {
-        self.read("history.json")
+        self.history_recovering().map(|(history, _)| history)
+    }
+    /// Recent projects plus whether they came from the last good backup.
+    pub fn history_recovering(&self) -> io::Result<(Vec<Recent>, bool)> {
+        self.read_recovering("history.json")
     }
     pub fn save_history(&self, value: &[Recent]) -> io::Result<()> {
         self.write("history.json", value)

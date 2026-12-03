@@ -679,3 +679,47 @@ fn settings_and_history_errors_identify_the_failure_and_preserve_the_file() {
         }
     }
 }
+
+#[test]
+fn a_damaged_storage_file_falls_back_to_the_last_good_backup() {
+    let home = tempdir().unwrap();
+    let store = SettingsStore(home.path().to_owned());
+    let first = Preferences {
+        compact: true,
+        ..Default::default()
+    };
+    let second = Preferences {
+        dark: false,
+        ..Default::default()
+    };
+    store.save_preferences(&first).unwrap();
+    assert!(!store.0.join("settings.json.bak").exists());
+    store.save_preferences(&second).unwrap();
+    assert!(store.0.join("settings.json.bak").exists());
+
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    let mut history = Vec::new();
+    Recent::record(&mut history, &project, true);
+    store.save_history(&history).unwrap();
+    history.clear();
+    store.save_history(&history).unwrap();
+
+    fs::write(store.0.join("settings.json"), "{bad").unwrap();
+    let (prefs, recovered) = store.preferences_recovering().unwrap();
+    assert!(recovered);
+    assert!(prefs.compact);
+    // The damaged primary is preserved until the next save replaces it.
+    assert_eq!(fs::read(store.0.join("settings.json")).unwrap(), b"{bad");
+
+    fs::write(store.0.join("history.json"), "broken").unwrap();
+    let (history, recovered) = store.history_recovering().unwrap();
+    assert!(recovered);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, project.id);
+
+    // A missing primary starts fresh instead of resurrecting an old backup.
+    fs::remove_file(store.0.join("settings.json")).unwrap();
+    let (prefs, recovered) = store.preferences_recovering().unwrap();
+    assert!(!recovered);
+    assert!(!prefs.compact);
+}

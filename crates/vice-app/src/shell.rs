@@ -7,6 +7,7 @@ use crate::game_keys;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
+use crate::recovery;
 use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, parse_manifest};
 use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
 use crate::scheduler::{CancelToken, Priority, Scheduler, SchedulerConfig, auto_max_running};
@@ -442,6 +443,10 @@ pub struct Shell {
     apb_serial: u64,
     /// Independent, non-resettable tripwire for the watchdog.
     six_stars: Arc<AtomicBool>,
+    /// Unsaved drafts found after an unexpected close, waiting for a choice.
+    pub recovery: Option<recovery::Snapshot>,
+    /// Set after a checkpoint write fails; the next success clears it.
+    recovery_write_failed: bool,
     pub store: SettingsStore,
     pub prefs_writable: bool,
     history_writable: bool,
@@ -485,12 +490,14 @@ impl Shell {
     }
 
     pub fn new(store: SettingsStore, cx: &mut Context<Self>) -> Self {
-        let prefs = store.preferences();
-        let history = store.history();
+        let prefs = store.preferences_recovering();
+        let history = store.history_recovering();
+        let crash_report = crate::crash::take_pending(&store.0);
         // Words the startup messages below in the saved or system language.
         let language = prefs
             .as_ref()
             .ok()
+            .map(|(prefs, _)| prefs)
             .and_then(|prefs| prefs.language.as_deref())
             .and_then(Language::from_code)
             .unwrap_or_else(Language::system);
@@ -518,9 +525,44 @@ impl Shell {
                 )
             })
         })
+        .chain(
+            [
+                (
+                    "settings.json",
+                    prefs.as_ref().is_ok_and(|(_, recovered)| *recovered),
+                ),
+                (
+                    "history.json",
+                    history.as_ref().is_ok_and(|(_, recovered)| *recovered),
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, recovered)| *recovered)
+            .map(|(file, _)| {
+                tf(
+                    "error.storage_recovered",
+                    &[
+                        ("path", &store.0.join(file).display().to_string()),
+                        (
+                            "backup",
+                            &store.0.join(format!("{file}.bak")).display().to_string(),
+                        ),
+                    ],
+                )
+            }),
+        )
+        .chain(crash_report.map(|path| {
+            tf(
+                "error.crash_report",
+                &[("path", &path.display().to_string())],
+            )
+        }))
         .chain(locale_error)
         .collect::<Vec<_>>();
-        let background_jobs = prefs.as_ref().ok().and_then(|prefs| prefs.background_jobs);
+        let background_jobs = prefs
+            .as_ref()
+            .ok()
+            .and_then(|(prefs, _)| prefs.background_jobs);
         let mut scheduler_config = SchedulerConfig::default();
         if let Some(jobs) = background_jobs {
             scheduler_config.max_running = jobs;
@@ -577,8 +619,8 @@ impl Shell {
             hide_tree: false,
             prefs_writable: prefs.is_ok(),
             history_writable: history.is_ok(),
-            prefs: prefs.unwrap_or_default(),
-            history: history.unwrap_or_default(),
+            prefs: prefs.map(|(prefs, _)| prefs).unwrap_or_default(),
+            history: history.map(|(history, _)| history).unwrap_or_default(),
             store,
             feedback: if errors.is_empty() {
                 Feedback::Idle
@@ -593,6 +635,8 @@ impl Shell {
             busted_seconds: 0,
             apb_serial: 0,
             six_stars: Arc::new(AtomicBool::new(false)),
+            recovery: None,
+            recovery_write_failed: false,
             generation: 0,
             open_request: 0,
             navigation_epoch: 0,
@@ -604,7 +648,83 @@ impl Shell {
             let path = recent.path.clone();
             shell.load(path, None, cx);
         }
+        shell.start_recovery_autosave(cx);
         shell
+    }
+
+    fn start_recovery_autosave(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                let prepared = this.update(cx, |shell, cx| {
+                    if shell.recovery.is_some() {
+                        return None;
+                    }
+                    let project = shell.project.clone()?;
+                    let (drafts, workspace) = shell
+                        .editor
+                        .as_ref()
+                        .map(|editor| {
+                            let editor = editor.read(cx);
+                            (editor.drafts(cx), editor.workspace())
+                        })
+                        .unwrap_or_default();
+                    Some((
+                        project.id,
+                        shell.store.0.clone(),
+                        shell.scheduler.clone(),
+                        drafts,
+                        workspace,
+                    ))
+                });
+                let Ok(prepared) = prepared else {
+                    return;
+                };
+                let Some((project, store, scheduler, drafts, workspace)) = prepared else {
+                    continue;
+                };
+                let checkpoint_folder = store.join("recovery");
+                let write = scheduler.submit(
+                    Priority::Low,
+                    Some(format!("recovery:{project}")),
+                    move |_| {
+                        if drafts.is_empty() {
+                            recovery::clear(&store, project)
+                        } else {
+                            recovery::save(&store, project, &drafts, &workspace)
+                        }
+                    },
+                );
+                match write.await {
+                    // Preemption or cancellation is retried on the next tick.
+                    Err(_) => {}
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |shell, _| shell.recovery_write_failed = false);
+                    }
+                    Ok(Err(error)) => {
+                        let _ = this.update(cx, |shell, cx| {
+                            if !shell.recovery_write_failed {
+                                shell.recovery_write_failed = true;
+                                shell.feedback = Feedback::Error {
+                                    message: tf(
+                                        "error.recovery_write",
+                                        &[
+                                            ("path", &checkpoint_folder.display().to_string()),
+                                            ("reason", &read_reason(&error)),
+                                        ],
+                                    ),
+                                    recovery: Recovery::Dismiss,
+                                };
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn save_prefs(&mut self, cx: &mut Context<Self>) {
@@ -1117,11 +1237,14 @@ impl Shell {
                         if this.keep_unsaved_project(cx) {
                             return;
                         }
+                        this.clear_recovery_checkpoint(cx);
                         Recent::record(&mut this.history, &project, new_game.is_some());
                         this.feedback = this.persist_history(Feedback::Idle);
+                        let recovered = recovery::load(&this.store.0, project.id);
                         this.selected_game = Some(project.game);
                         this.project = Some(project);
                         this.reset_browser();
+                        this.recovery = recovered;
                         this.browser.set_expanded(Path::new(""), true);
                         if this.navigation_epoch == navigation_epoch {
                             this.page = Page::Workspace;
@@ -1434,6 +1557,7 @@ impl Shell {
         self.cancel_surface_jobs();
         self.reset_battle_eye();
         self.clear_warrant();
+        self.recovery = None;
         self.text_request += 1;
         self.editor = None;
         self.show_editor = false;
@@ -2388,6 +2512,7 @@ impl Shell {
         if self.keep_unsaved_project(cx) {
             return;
         }
+        self.clear_recovery_checkpoint(cx);
         self.open_request += 1;
         self.reset_browser();
         self.project = None;
@@ -2415,6 +2540,7 @@ impl Shell {
 
     pub fn confirm_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.has_unsaved(cx) {
+            self.clear_recovery_checkpoint(cx);
             return true;
         }
         if self.close_prompt_pending {
@@ -2438,6 +2564,7 @@ impl Shell {
             let _ = owner.update_in(cx, |shell, window, cx| {
                 shell.close_prompt_pending = false;
                 if discard {
+                    shell.forget_recovery_checkpoint();
                     window.remove_window();
                 } else {
                     shell.page = Page::Workspace;
@@ -3307,22 +3434,24 @@ impl Shell {
                 if cancel.is_cancelled() {
                     return Err(ExtractError::Failed("the extraction was cancelled".into()));
                 }
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).map_err(ExtractError::Write)?;
-                }
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                    .map_err(|error| {
-                        if error.kind() == std::io::ErrorKind::AlreadyExists {
-                            ExtractError::Exists
-                        } else {
-                            ExtractError::Write(error)
-                        }
-                    })?;
+                // Write beside the target and move it into place only after the
+                // bytes are on disk, so a crash never leaves a truncated file
+                // that looks like a finished extraction.
+                let parent = target.parent().unwrap_or_else(|| Path::new("."));
+                std::fs::create_dir_all(parent).map_err(ExtractError::Write)?;
+                let mut file = tempfile::Builder::new()
+                    .prefix(".vice-extract-")
+                    .tempfile_in(parent)
+                    .map_err(ExtractError::Write)?;
                 file.write_all(&data).map_err(ExtractError::Write)?;
-                Ok(())
+                file.as_file().sync_all().map_err(ExtractError::Write)?;
+                match file.persist_noclobber(&target) {
+                    Ok(_) => Ok(()),
+                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Err(ExtractError::Exists)
+                    }
+                    Err(error) => Err(ExtractError::Write(error.error)),
+                }
             });
         cx.spawn(async move |this, cx| {
             let result = match extract.await {
@@ -3638,6 +3767,56 @@ impl Shell {
         .detach();
     }
 
+    fn ensure_editor(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Editor> {
+        let soft_wrap = self.prefs.editor_soft_wrap;
+        let whitespace = self.prefs.editor_whitespace;
+        self.editor
+            .get_or_insert_with(|| {
+                let options = crate::editor::ViewOptions {
+                    soft_wrap,
+                    whitespace,
+                };
+                let editor = cx.new(|cx| Editor::new(project, options, cx));
+                cx.subscribe(
+                    &editor,
+                    |shell, _, event: &crate::editor::ViewOptionsChanged, cx| {
+                        shell.prefs.editor_soft_wrap = event.0.soft_wrap;
+                        shell.prefs.editor_whitespace = event.0.whitespace;
+                        shell.save_prefs(cx);
+                    },
+                )
+                .detach();
+                cx.subscribe(
+                    &editor,
+                    |shell, _, event: &crate::editor::DocumentSaved, cx| {
+                        if let Some(dir) = event.0.parent()
+                            && shell.browser.folders.contains_key(dir)
+                        {
+                            shell.refresh(cx);
+                        }
+                    },
+                )
+                .detach();
+                cx.observe_in(&editor, window, |shell, editor, window, cx| {
+                    if !editor.read(cx).has_tabs() && shell.show_editor {
+                        shell.show_editor = false;
+                        if shell.page == Page::Workspace {
+                            window.focus(&shell.list_focus, cx);
+                        }
+                    }
+                    cx.notify();
+                })
+                .detach();
+                editor
+            })
+            .clone()
+    }
+
     pub fn open_text(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
             return;
@@ -3687,44 +3866,7 @@ impl Shell {
                 }
                 match result {
                     Ok((project, document)) => {
-                        let editor = shell.editor.get_or_insert_with(|| {
-                            let options = crate::editor::ViewOptions {
-                                soft_wrap: shell.prefs.editor_soft_wrap,
-                                whitespace: shell.prefs.editor_whitespace,
-                            };
-                            let editor = cx.new(|cx| Editor::new(project, options, cx));
-                            cx.subscribe(
-                                &editor,
-                                |shell, _, event: &crate::editor::ViewOptionsChanged, cx| {
-                                    shell.prefs.editor_soft_wrap = event.0.soft_wrap;
-                                    shell.prefs.editor_whitespace = event.0.whitespace;
-                                    shell.save_prefs(cx);
-                                },
-                            )
-                            .detach();
-                            cx.subscribe(
-                                &editor,
-                                |shell, _, event: &crate::editor::DocumentSaved, cx| {
-                                    if let Some(dir) = event.0.parent()
-                                        && shell.browser.folders.contains_key(dir)
-                                    {
-                                        shell.refresh(cx);
-                                    }
-                                },
-                            )
-                            .detach();
-                            cx.observe_in(&editor, window, |shell, editor, window, cx| {
-                                if !editor.read(cx).has_tabs() && shell.show_editor {
-                                    shell.show_editor = false;
-                                    if shell.page == Page::Workspace {
-                                        window.focus(&shell.list_focus, cx);
-                                    }
-                                }
-                                cx.notify();
-                            })
-                            .detach();
-                            editor
-                        });
+                        let editor = shell.ensure_editor(project, window, cx);
                         editor.update(cx, |editor, cx| editor.open(document, window, cx));
                         let locked = shell.prefs.edit_locked;
                         editor.update(cx, |editor, cx| editor.set_read_only(locked, cx));
@@ -3749,6 +3891,90 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    pub fn restore_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.recovery.take() else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let recovery::Snapshot {
+            mut drafts,
+            workspace,
+        } = snapshot;
+        drafts.sort_by_key(|draft| draft.active);
+        let mut restored = 0;
+        for draft in &drafts {
+            let Ok(document) = project.open_text(&draft.relative) else {
+                continue;
+            };
+            let editor = self.ensure_editor(project.clone(), window, cx);
+            editor.update(cx, |editor, cx| {
+                editor.open_recovered(document, draft.text.clone(), window, cx);
+            });
+            restored += 1;
+        }
+        if restored == 0 {
+            self.recovery = Some(recovery::Snapshot { drafts, workspace });
+            self.feedback = Feedback::error(t("error.recovery_restore"));
+            cx.notify();
+            return;
+        }
+        // Reopen the clean tabs that were beside the drafts. Draft tabs are
+        // already open, so they keep their recovered text instead of reloading.
+        for relative in &workspace.open {
+            if self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.read(cx).has_tab(relative))
+            {
+                continue;
+            }
+            let Ok(document) = project.open_text(relative) else {
+                continue;
+            };
+            let editor = self.ensure_editor(project.clone(), window, cx);
+            editor.update(cx, |editor, cx| editor.open(document, window, cx));
+        }
+        if let Some(active) = &workspace.active
+            && let Some(editor) = &self.editor
+        {
+            editor.update(cx, |editor, cx| {
+                editor.activate_existing(active, window, cx);
+            });
+        }
+        if let Some(editor) = &self.editor {
+            let locked = self.prefs.edit_locked;
+            editor.update(cx, |editor, cx| editor.set_read_only(locked, cx));
+        }
+        self.show_editor = true;
+        self.compact_pane = CompactPane::Content;
+        self.feedback = Feedback::Status("status.recovery_restored");
+        cx.notify();
+    }
+
+    pub fn discard_recovery(&mut self, cx: &mut Context<Self>) {
+        self.forget_recovery_checkpoint();
+        self.recovery = None;
+        self.feedback = Feedback::Status("status.recovery_discarded");
+        cx.notify();
+    }
+
+    fn forget_recovery_checkpoint(&self) {
+        if let Some(project) = &self.project {
+            let _ = recovery::clear(&self.store.0, project.id);
+        }
+    }
+
+    /// Remove a stale checkpoint once every draft is safely on disk, so the
+    /// next launch does not claim a recovery that no longer differs from it.
+    fn clear_recovery_checkpoint(&self, cx: &App) {
+        if self.recovery.is_some() || self.has_unsaved(cx) {
+            return;
+        }
+        self.forget_recovery_checkpoint();
     }
 
     fn clear_asset_error(&mut self) {

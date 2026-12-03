@@ -2947,3 +2947,136 @@ fn a_cyberleek_hit_opens_the_busted_notice(cx: &mut TestAppContext) {
     view.update(|window, cx| window.render_frame(cx));
     assert!(view.debug_bounds("busted").is_some());
 }
+
+#[gpui_kit::test]
+fn recovered_drafts_open_as_dirty_tabs(cx: &mut TestAppContext) {
+    use crate::recovery::{self, Draft};
+
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+    fs::write(project.root.join("draft.txt"), b"disk").unwrap();
+    recovery::save(
+        &temp.path().join("settings"),
+        project.id,
+        &[Draft {
+            relative: Path::new("draft.txt").to_owned(),
+            text: "recovered".into(),
+            active: true,
+        }],
+        &crate::recovery::Workspace::default(),
+    )
+    .unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        let path = project.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("recovery-banner").is_some());
+    view.update(|window, cx| window.click("recovery-restore", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.recovery.is_none());
+        assert!(shell.show_editor);
+        let editor = shell.editor.as_ref().unwrap();
+        assert_eq!(
+            editor.read(cx).active_text(cx).as_deref(),
+            Some("recovered")
+        );
+    });
+    assert_eq!(fs::read(project.root.join("draft.txt")).unwrap(), b"disk");
+}
+
+#[gpui_kit::test]
+fn recovery_reopens_the_tabs_that_were_open(cx: &mut TestAppContext) {
+    use crate::recovery::{self, Draft, Workspace};
+
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+    fs::write(project.root.join("clean.txt"), b"clean").unwrap();
+    fs::write(project.root.join("draft.txt"), b"disk").unwrap();
+    recovery::save(
+        &temp.path().join("settings"),
+        project.id,
+        &[Draft {
+            relative: Path::new("draft.txt").to_owned(),
+            text: "recovered".into(),
+            active: false,
+        }],
+        &Workspace {
+            open: vec![
+                Path::new("clean.txt").to_owned(),
+                Path::new("draft.txt").to_owned(),
+            ],
+            active: Some(Path::new("clean.txt").to_owned()),
+        },
+    )
+    .unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        let path = project.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("recovery-restore", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        let editor = shell.editor.as_ref().unwrap().read(cx);
+        assert_eq!(
+            editor.workspace().open,
+            [
+                Path::new("draft.txt").to_owned(),
+                Path::new("clean.txt").to_owned()
+            ]
+        );
+        assert_eq!(
+            editor.workspace().active.as_deref(),
+            Some(Path::new("clean.txt"))
+        );
+        assert_eq!(editor.active_text(cx).as_deref(), Some("clean"));
+        assert!(editor.is_dirty(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn leaving_a_clean_project_removes_its_recovery_checkpoint(cx: &mut TestAppContext) {
+    use crate::recovery::{self, Draft};
+
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+    fs::write(project.root.join("draft.txt"), b"disk").unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        let path = project.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let settings = temp.path().join("settings");
+    let checkpoint = settings
+        .join("recovery")
+        .join(format!("{}.json", project.id));
+    recovery::save(
+        &settings,
+        project.id,
+        &[Draft {
+            relative: Path::new("draft.txt").to_owned(),
+            text: "saved already".into(),
+            active: true,
+        }],
+        &crate::recovery::Workspace::default(),
+    )
+    .unwrap();
+    assert!(checkpoint.is_file());
+    shell.update(cx, |shell, cx| shell.close(cx));
+    assert!(!checkpoint.exists());
+}

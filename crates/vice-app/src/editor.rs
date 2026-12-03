@@ -405,9 +405,35 @@ impl Editor {
     }
 
     pub fn open(&mut self, document: TextDocument, window: &mut Window, cx: &mut Context<Self>) {
+        let text = document.text.clone();
+        self.open_tab(document, text.clone(), text, window, cx);
+    }
+
+    /// Opens a recovered draft on top of the file's saved bytes, so the tab is
+    /// dirty and saving writes the draft back to the document.
+    pub fn open_recovered(
+        &mut self,
+        document: TextDocument,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = document.text.clone();
+        self.open_tab(document, text, saved, window, cx);
+    }
+
+    fn open_tab(
+        &mut self,
+        document: TextDocument,
+        initial: String,
+        saved: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.activate_existing(&document.relative, window, cx) {
             return;
         }
+        let dirty = initial != saved;
         let language = document_language(&document.relative);
         let buffer = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -415,7 +441,7 @@ impl Editor {
                 .line_number(true)
                 .soft_wrap(self.options.soft_wrap)
                 .show_whitespaces(self.options.whitespace)
-                .default_value(document.text.clone());
+                .default_value(initial);
             completion::configure(&mut state, language);
             state
         });
@@ -433,15 +459,50 @@ impl Editor {
         let caret = cx.observe(&buffer, |_, _, cx| cx.notify());
         self.tabs.push(DocumentTab {
             document,
-            saved: buffer.read(cx).text().clone(),
+            saved: Rope::from(saved),
             buffer,
-            committed_dirty: false,
+            committed_dirty: dirty,
             error: None,
             _edits: edits,
             _caret: caret,
         });
         self.tab_titles.take();
         self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Dirty tabs with their current text, for crash recovery.
+    pub fn drafts(&self, cx: &App) -> Vec<crate::recovery::Draft> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.dirty(cx))
+            .map(|(index, tab)| crate::recovery::Draft {
+                relative: tab.document.relative.clone(),
+                text: tab.buffer.read(cx).text().to_string(),
+                active: index == self.active,
+            })
+            .collect()
+    }
+
+    /// Every open tab in order plus the active one, for crash recovery.
+    pub fn workspace(&self) -> crate::recovery::Workspace {
+        crate::recovery::Workspace {
+            open: self
+                .tabs
+                .iter()
+                .map(|tab| tab.document.relative.clone())
+                .collect(),
+            active: self
+                .tabs
+                .get(self.active)
+                .map(|tab| tab.document.relative.clone()),
+        }
+    }
+
+    pub fn has_tab(&self, relative: &Path) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.document.relative == relative)
     }
 
     fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {

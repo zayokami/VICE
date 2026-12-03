@@ -1248,6 +1248,82 @@ impl Shell {
         )
     }
 
+    fn recovery_banner(&self, ink: Ink, cx: &Context<Self>) -> Option<AnyElement> {
+        let recovery = self.recovery.as_ref()?;
+        Some(
+            div()
+                .id("recovery-banner")
+                .debug_selector(|| "recovery-banner".into())
+                .role(Role::Status)
+                .flex_none()
+                .bg(ink.panel)
+                .border_b_1()
+                .border_color(ink.line)
+                .px(px(12.))
+                .py(px(8.))
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    Icon::new(IconName::Info)
+                        .with_size(px(size::ICON))
+                        .text_color(ink.warning)
+                        .mt(px(2.)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink.text)
+                                .child(t("recovery.title")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(size::META))
+                                .text_color(ink.quiet)
+                                .whitespace_normal()
+                                .child(tf(
+                                    "recovery.body",
+                                    &[("count", &recovery.drafts.len().to_string())],
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    action(
+                                        "recovery-restore",
+                                        t("recovery.restore"),
+                                        cx,
+                                        |shell, window, cx| shell.restore_recovery(window, cx),
+                                    )
+                                    .small(),
+                                )
+                                .child(
+                                    action(
+                                        "recovery-discard",
+                                        t("recovery.discard"),
+                                        cx,
+                                        |shell, _, cx| shell.discard_recovery(cx),
+                                    )
+                                    .small()
+                                    .ghost(),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn battle_eye_banner(&self, ink: Ink, cx: &Context<Self>) -> Option<AnyElement> {
         if self.page != Page::Workspace
             || self.battle_eye != crate::battle_eye::BattlEyeState::Enabled
@@ -2637,6 +2713,7 @@ impl Render for Shell {
             .text_color(ink.text)
             .child(self.navigation(width, ink, cx))
             .children(self.battle_eye_banner(ink, cx))
+            .children(self.recovery_banner(ink, cx))
             .child(
                 div()
                     .id("content")

@@ -3,6 +3,7 @@
 mod battle_eye;
 mod browser;
 mod checksum;
+mod crash;
 mod dead_hand;
 mod editor;
 mod game_keys;
@@ -11,6 +12,7 @@ mod hex;
 mod i18n;
 mod motion;
 mod new_project;
+mod recovery;
 mod report;
 mod rpf;
 mod scheduler;
@@ -125,6 +127,7 @@ fn main() -> ExitCode {
         );
     };
     let startup_failure = Rc::new(Cell::new(None));
+    crash::install(data.join("VICE"));
     let window_failure = Rc::clone(&startup_failure);
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
