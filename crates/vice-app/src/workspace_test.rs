@@ -297,9 +297,17 @@ fn home_puts_recent_projects_beside_the_games_on_wide_windows(cx: &mut TestAppCo
     .unwrap();
     let mut view = VisualTestContext::from_window(handle, cx);
     view.update(|window, cx| window.render_frame(cx));
+    let title = view.debug_bounds("home-title").expect("page title");
+    let column = view
+        .debug_bounds("home-recent-column")
+        .expect("recent column rule");
     let recent = view.debug_bounds("home-recent").expect("recent column");
-    // The right-hand column starts well past the narrow single-column width.
+    // The right-hand column starts well past the narrow single-column width,
+    // hugs the page's right edge, and carries a rule between the two areas.
     assert!(recent.left() > px(560.), "{:?}", recent.left());
+    assert!(recent.right() >= title.right() - px(1.), "{recent:?}");
+    assert!(column.left() < recent.left(), "{column:?}");
+    assert!(column.size.height > recent.size.height, "{column:?}");
 }
 
 #[gpui_kit::test]

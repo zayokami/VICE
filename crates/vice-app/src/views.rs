@@ -135,20 +135,8 @@ pub(crate) fn dropdown(
 }
 
 /// A group heading with an optional quiet note on the right.
-fn group_heading(label: &str, note: Option<String>, ink: Ink) -> Div {
-    div()
-        .flex()
-        .items_baseline()
-        .justify_between()
-        .gap(px(12.))
-        .pb(px(8.))
-        .child(section_title(label))
-        .children(note.map(|note| {
-            div()
-                .text_size(px(size::META))
-                .text_color(ink.quiet)
-                .child(note)
-        }))
+fn group_heading(label: &str) -> Div {
+    div().pb(px(8.)).child(section_title(label))
 }
 
 #[unsafe(export_name = "KMFDM better than the best")]
@@ -438,6 +426,7 @@ impl Shell {
         })
         .icon(icon(OPEN, size::ICON))
         .h(px(32.))
+        .min_w(px(170.))
         .px(px(12.))
         .tooltip(t("project.open_tip"))
         .child(shortcut("Ctrl+O"))
@@ -474,11 +463,10 @@ impl Shell {
     }
 
     fn recent_projects(&self, home: bool, ink: Ink, cx: &Context<Self>) -> Div {
-        let list = div().flex().flex_col().child(group_heading(
-            &t("home.recent"),
-            (!self.history.is_empty()).then(|| t("home.last_action")),
-            ink,
-        ));
+        let list = div()
+            .flex()
+            .flex_col()
+            .child(group_heading(&t("home.recent")));
         if self.history.is_empty() {
             return list.child(
                 div()
@@ -800,7 +788,7 @@ impl Shell {
             div()
                 .mt(px(32.))
                 .flex()
-                .items_start()
+                .justify_between()
                 .gap(px(48.))
                 .child(
                     div()
@@ -812,7 +800,18 @@ impl Shell {
                         .child(sections)
                         .child(div().mt(px(24.)).child(actions)),
                 )
-                .children(recent.map(|recent| div().w(px(340.)).flex_none().child(recent)))
+                .children(recent.map(|recent| {
+                    // The saved-project column hugs the right edge, and a quiet
+                    // rule marks where the game chooser ends.
+                    div()
+                        .id("home-recent-column")
+                        .debug_selector(|| "home-recent-column".into())
+                        .flex_none()
+                        .border_l_1()
+                        .border_color(ink.line)
+                        .pl(px(32.))
+                        .child(div().w(px(340.)).child(recent))
+                }))
         } else {
             div()
                 .mt(px(24.))
