@@ -1,9 +1,11 @@
-//! Project-wide search over a one-time listing of the project.
-//! The listing is read once in the background; typing only filters it in memory.
+//! Project-wide search over a one-time listing of the project, optionally
+//! including the entries of every readable RPF archive.
+//! The listings are read in the background; typing only filters them in memory.
 
 use gpui_kit::{
     Entity, FocusHandle, Subscription, UniformListScrollHandle, component::input::InputState,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 use vice_core::{Entry, ProjectWalk};
 
@@ -15,13 +17,82 @@ pub enum SearchIndex {
     Failed(String),
 }
 
-/// The open search surface. Closing it keeps the listing for the next search.
+/// What the search looks through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchScope {
+    Files,
+    Archives,
+    Everything,
+}
+
+impl SearchScope {
+    pub fn includes_files(self) -> bool {
+        matches!(self, Self::Files | Self::Everything)
+    }
+
+    pub fn includes_archives(self) -> bool {
+        matches!(self, Self::Archives | Self::Everything)
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Files => "search.scope_files",
+            Self::Archives => "search.scope_archives",
+            Self::Everything => "search.scope_everything",
+        }
+    }
+}
+
+/// One row in the search results.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchHit {
+    /// Index into the project listing.
+    File(usize),
+    /// Indices into the archive listing and its entries.
+    Archive { archive: usize, entry: usize },
+}
+
+pub struct ArchiveSearchEntry {
+    pub name: String,
+    /// Path inside the archive, with `/` separators and no leading slash.
+    pub inner: PathBuf,
+    /// The same path prefixed with `/`, for display.
+    pub display: String,
+    pub size: Option<u32>,
+    pub is_dir: bool,
+    pub(crate) lower_name: String,
+    pub(crate) lower_path: String,
+}
+
+pub struct ArchiveSearch {
+    /// Project-relative archive path.
+    pub path: PathBuf,
+    pub entries: Vec<ArchiveSearchEntry>,
+}
+
+pub struct ArchiveSearchIndex {
+    pub archives: Vec<ArchiveSearch>,
+    /// Archives that could not be read, were encrypted without a key, or were
+    /// not an RPF at all.
+    pub skipped: usize,
+    /// The entry cap was reached; later archives are not indexed.
+    pub truncated: bool,
+}
+
+pub enum ArchiveIndex {
+    /// Reading the archives. Dropping the ticket cancels the read.
+    Loading(Arc<()>),
+    Ready(Arc<ArchiveSearchIndex>),
+    Failed(String),
+}
+
+/// The open search surface. Closing it keeps the listings for the next search.
 pub struct ProjectSearch {
     pub input: Entity<InputState>,
     pub _events: Subscription,
-    /// Indices into the listing's entries, in listing order.
-    pub matches: Vec<usize>,
-    /// Index into `matches`.
+    pub scope: SearchScope,
+    pub hits: Vec<SearchHit>,
+    /// Index into `hits`.
     pub selected: Option<usize>,
     pub results_focus: FocusHandle,
     pub scroll: UniformListScrollHandle,
@@ -53,6 +124,29 @@ pub fn matches(entries: &[Entry], query: &str) -> Vec<usize> {
         })
         .map(|(index, _)| index)
         .collect()
+}
+
+/// Archive entries that match the same query rules as project files.
+pub fn archive_matches(index: &ArchiveSearchIndex, query: &str) -> Vec<SearchHit> {
+    let query = query.trim().to_lowercase().replace('\\', "/");
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let by_path = query.contains('/');
+    let mut hits = Vec::new();
+    for (archive, listing) in index.archives.iter().enumerate() {
+        for (entry, item) in listing.entries.iter().enumerate() {
+            let text = if by_path {
+                &item.lower_path
+            } else {
+                &item.lower_name
+            };
+            if text.contains(&query) {
+                hits.push(SearchHit::Archive { archive, entry });
+            }
+        }
+    }
+    hits
 }
 
 #[cfg(test)]
@@ -91,5 +185,55 @@ mod tests {
         assert_eq!(matches(&list, r"stream\models"), [1]);
         assert_eq!(matches(&list, ""), Vec::<usize>::new());
         assert_eq!(matches(&list, "   "), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn archives_match_names_and_inner_paths() {
+        use super::{
+            ArchiveSearch, ArchiveSearchEntry, ArchiveSearchIndex, SearchHit, archive_matches,
+        };
+        let entry = |name: &str, inner: &str, is_dir: bool| ArchiveSearchEntry {
+            name: name.to_owned(),
+            inner: PathBuf::from(inner),
+            display: format!("/{inner}"),
+            size: (!is_dir).then_some(1),
+            is_dir,
+            lower_name: name.to_lowercase(),
+            lower_path: format!("/{inner}").to_lowercase(),
+        };
+        let index = ArchiveSearchIndex {
+            archives: vec![ArchiveSearch {
+                path: PathBuf::from("x64.rpf"),
+                entries: vec![
+                    entry("Harbor_Wall.dds", "stream/Harbor_Wall.dds", false),
+                    entry("harbor.ydr", "stream/models/harbor.ydr", false),
+                    entry("textures", "stream/textures", true),
+                ],
+            }],
+            skipped: 0,
+            truncated: false,
+        };
+        assert_eq!(
+            archive_matches(&index, "HARBOR"),
+            [
+                SearchHit::Archive {
+                    archive: 0,
+                    entry: 0
+                },
+                SearchHit::Archive {
+                    archive: 0,
+                    entry: 1
+                }
+            ]
+        );
+        assert_eq!(
+            archive_matches(&index, r"stream\models"),
+            [SearchHit::Archive {
+                archive: 0,
+                entry: 1
+            }]
+        );
+        assert_eq!(archive_matches(&index, "missing"), Vec::<SearchHit>::new());
+        assert_eq!(archive_matches(&index, ""), Vec::<SearchHit>::new());
     }
 }

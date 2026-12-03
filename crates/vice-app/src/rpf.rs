@@ -709,11 +709,26 @@ fn be_u32_at(data: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap())
 }
 
-/// Jenkins one-at-a-time, as used for RPF6 names (case-insensitive).
-fn joaat(text: &str) -> u32 {
+/// Jenkins one-at-a-time, the 32-bit hash RAGE uses for names. The default
+/// form ignores ASCII case, as the game's own lookups do.
+pub fn joaat(text: &str) -> u32 {
+    joaat_with(text, false)
+}
+
+/// Joaat over the exact bytes, including their case.
+pub fn joaat_case_sensitive(text: &str) -> u32 {
+    joaat_with(text, true)
+}
+
+fn joaat_with(text: &str, case_sensitive: bool) -> u32 {
     let mut hash = 0u32;
     for byte in text.bytes() {
-        hash = hash.wrapping_add(u32::from(byte.to_ascii_lowercase()));
+        let byte = if case_sensitive {
+            byte
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        hash = hash.wrapping_add(u32::from(byte));
         hash = hash.wrapping_add(hash << 10);
         hash ^= hash >> 6;
     }
@@ -968,6 +983,16 @@ pub(crate) mod tests {
         }
         file.extend_from_slice(names);
         file
+    }
+
+    #[test]
+    fn joaat_matches_the_game_and_can_ignore_case() {
+        // The game's own vehicle hash for "adder".
+        assert_eq!(joaat("adder"), 0xB779_A091);
+        assert_eq!(joaat("ADDER"), 0xB779_A091);
+        assert_eq!(joaat("hello.txt"), 0x714A_3238);
+        assert_ne!(joaat_case_sensitive("Adder"), joaat("Adder"));
+        assert_ne!(joaat_case_sensitive("Hello.txt"), joaat("Hello.txt"));
     }
 
     #[test]

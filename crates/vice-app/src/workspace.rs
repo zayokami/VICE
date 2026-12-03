@@ -1,15 +1,16 @@
 use crate::{
     browser::{Checksum, Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
     checksum::{Comparison, compare},
+    hashgen::{Algorithm as HashAlgorithm, Format as HashFormat},
     hex::{self, ROW_BYTES, Signature},
     i18n::{t, tf},
     report::CompareStatus,
     rpf,
-    search::SearchIndex,
+    search::{ArchiveIndex, SearchHit, SearchIndex, SearchScope},
     shell::{CompactPane, Shell},
     style::{Ink, meta_font, row_height, size, ui_font},
     texture::DdsHeader,
-    views::{action, game_label},
+    views::{MenuAction, action, dropdown, game_label},
 };
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
@@ -24,7 +25,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use std::{path::Path, time::SystemTime};
+use std::{path::Path, rc::Rc, time::SystemTime};
 use vice_core::{Entry, EntryKind, ResourceHeader};
 
 const TREE_BREAK: f32 = 760.;
@@ -810,6 +811,13 @@ impl Shell {
                         |shell, window, cx| shell.focus_asset_filter(window, cx),
                     ))
                     .child(utility(
+                        "hash-generator",
+                        IconName::Hash,
+                        t("hashgen.open"),
+                        cx,
+                        |shell, window, cx| shell.open_hash_generator(window, cx),
+                    ))
+                    .child(utility(
                         "search-project",
                         IconName::FolderSearch,
                         t("search.open"),
@@ -1410,19 +1418,70 @@ impl Shell {
     }
 
     fn search_row(&self, index: usize, focused: bool, ink: Ink, cx: &Context<Self>) -> AnyElement {
-        let (Some(search), Some(SearchIndex::Ready(walk))) = (&self.search, &self.search_index)
-        else {
+        let Some(search) = &self.search else {
             return div().into_any_element();
         };
-        let entry = &walk.entries[search.matches[index]];
+        let Some(hit) = search.hits.get(index) else {
+            return div().into_any_element();
+        };
+        let (item_name, folder, glyph, size, aria) = match hit {
+            SearchHit::File(entry_index) => {
+                let Some(SearchIndex::Ready(walk)) = &self.search_index else {
+                    return div().into_any_element();
+                };
+                let Some(entry) = walk.entries.get(*entry_index) else {
+                    return div().into_any_element();
+                };
+                let folder = entry
+                    .relative
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.display().to_string())
+                    .unwrap_or_else(|| t("search.root"));
+                (
+                    name(&entry.relative),
+                    folder,
+                    entry_icon(entry.kind),
+                    bytes(entry.bytes),
+                    entry.relative.display().to_string(),
+                )
+            }
+            SearchHit::Archive { archive, entry } => {
+                let Some(ArchiveIndex::Ready(data)) = &self.archive_index else {
+                    return div().into_any_element();
+                };
+                let Some(listing) = data.archives.get(*archive) else {
+                    return div().into_any_element();
+                };
+                let Some(item) = listing.entries.get(*entry) else {
+                    return div().into_any_element();
+                };
+                let archive_name = listing.path.display().to_string();
+                let inner_folder = item
+                    .inner
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.display().to_string())
+                    .unwrap_or_default();
+                let location = if inner_folder.is_empty() {
+                    archive_name.clone()
+                } else {
+                    format!("{archive_name} › {inner_folder}")
+                };
+                (
+                    item.name.clone(),
+                    location,
+                    if item.is_dir {
+                        IconName::Folder
+                    } else {
+                        IconName::FileArchive
+                    },
+                    bytes(item.size.map(u64::from)),
+                    format!("{archive_name} › {}", item.display),
+                )
+            }
+        };
         let selected = search.selected == Some(index);
-        let path = entry.relative.clone();
-        let folder = entry
-            .relative
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(|parent| parent.display().to_string())
-            .unwrap_or_else(|| t("search.root"));
         let fill = if focused {
             ink.selected
         } else {
@@ -1433,7 +1492,7 @@ impl Shell {
             .test_support()
             .role(Role::ListBoxOption)
             .aria_selected(selected)
-            .aria_label(entry.relative.display().to_string())
+            .aria_label(aria)
             .w_full()
             .h(px(row_height(self.prefs.compact)))
             .flex()
@@ -1453,7 +1512,7 @@ impl Shell {
                     .items_center()
                     .gap(px(8.))
                     .child(icon(
-                        entry_icon(entry.kind),
+                        glyph,
                         size::ICON,
                         if selected && focused {
                             ink.focus
@@ -1467,23 +1526,18 @@ impl Shell {
                             .truncate()
                             .text_color(ink.text)
                             .when(selected, |name| name.font_weight(FontWeight::SEMIBOLD))
-                            .child(name(&entry.relative)),
+                            .child(item_name),
                     ),
             )
             .child(meta(folder).flex_1().min_w_0().truncate())
-            .child(
-                meta(bytes(entry.bytes))
-                    .w(px(SIZE_COLUMN))
-                    .flex_none()
-                    .text_right(),
-            )
+            .child(meta(size).w(px(SIZE_COLUMN)).flex_none().text_right())
             .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
-                if event.click_count() == 2 {
-                    shell.reveal(path.clone(), window, cx);
-                    return;
-                }
                 if let Some(search) = &mut shell.search {
                     search.selected = Some(index);
+                    if event.click_count() == 2 {
+                        shell.open_search_hit(window, cx);
+                        return;
+                    }
                     window.focus(&search.results_focus, cx);
                 }
                 cx.notify();
@@ -1496,64 +1550,71 @@ impl Shell {
             return div();
         };
         let query_empty = search.input.read(cx).value().trim().is_empty();
-        let summary = match &self.search_index {
-            None | Some(SearchIndex::Loading(_)) => notice(ink)
-                .text_color(ink.quiet)
-                .child(t("search.indexing")),
-            Some(SearchIndex::Failed(message)) => notice(ink)
-                .child(
+        let scope = search.scope;
+        let count = search.hits.len();
+        let files_loading = scope.includes_files()
+            && !matches!(
+                self.search_index,
+                Some(SearchIndex::Ready(_) | SearchIndex::Failed(_))
+            );
+        let archives_loading = scope.includes_archives()
+            && !matches!(
+                self.archive_index,
+                Some(ArchiveIndex::Ready(_) | ArchiveIndex::Failed(_))
+            );
+        let loading = files_loading || archives_loading;
+        let summary_text = if query_empty {
+            t("search.hint")
+        } else if count == 0 && loading {
+            t("search.searching")
+        } else if count == 0 {
+            t("search.no_match")
+        } else {
+            tf(
+                if count == 1 {
+                    "search.count_one"
+                } else {
+                    "search.count_many"
+                },
+                &[("count", &count.to_string())],
+            )
+        };
+        let mut chips: Vec<AnyElement> = Vec::new();
+        if scope.includes_files() {
+            match &self.search_index {
+                None | Some(SearchIndex::Loading(_)) => chips.push(
                     div()
-                        .id("search-error")
-                        .role(Role::Alert)
-                        .flex()
-                        .items_start()
-                        .gap(px(8.))
-                        .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
-                        .child(div().min_w_0().child(message.clone())),
-                )
-                .child(div().child(command(
-                    "search-retry",
-                    IconName::RefreshCw,
-                    t("assets.retry"),
-                    cx,
-                    |shell, _, cx| shell.retry_search_index(cx),
-                ))),
-            Some(SearchIndex::Ready(walk)) => {
-                let count = search.matches.len();
-                let skipped = walk.unreadable.len();
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(12.))
-                    .h(px(28.))
-                    .px(px(size::PANE_X))
-                    .border_b_1()
-                    .border_color(ink.line)
-                    .text_size(px(size::META))
-                    .text_color(ink.quiet)
-                    .child(
+                        .text_color(ink.quiet)
+                        .child(t("search.indexing"))
+                        .into_any_element(),
+                ),
+                Some(SearchIndex::Failed(message)) => {
+                    chips.push(
                         div()
-                            .id("search-summary")
-                            .role(Role::Status)
-                            .child(if query_empty {
-                                t("search.hint")
-                            } else if count == 0 {
-                                t("search.no_match")
-                            } else {
-                                tf(
-                                    if count == 1 {
-                                        "search.count_one"
-                                    } else {
-                                        "search.count_many"
-                                    },
-                                    &[("count", &count.to_string())],
-                                )
-                            }),
-                    )
-                    .when(skipped > 0, |row| {
-                        row.child(
+                            .id("search-error")
+                            .role(Role::Alert)
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                            .child(div().min_w_0().child(message.clone()))
+                            .into_any_element(),
+                    );
+                    chips.push(
+                        command(
+                            "search-retry",
+                            IconName::RefreshCw,
+                            t("assets.retry"),
+                            cx,
+                            |shell, _, cx| shell.retry_search_index(cx),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                Some(SearchIndex::Ready(walk)) => {
+                    let skipped = walk.unreadable.len();
+                    if skipped > 0 {
+                        chips.push(
                             div()
                                 .flex()
                                 .items_center()
@@ -1567,15 +1628,102 @@ impl Shell {
                                         "search.unreadable_many"
                                     },
                                     &[("count", &skipped.to_string())],
-                                )),
-                        )
-                    })
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                }
             }
-        };
-        let results = (!search.matches.is_empty()).then(|| {
+        }
+        if scope.includes_archives() {
+            match &self.archive_index {
+                None | Some(ArchiveIndex::Loading(_)) => chips.push(
+                    div()
+                        .text_color(ink.quiet)
+                        .child(t("search.archives_indexing"))
+                        .into_any_element(),
+                ),
+                Some(ArchiveIndex::Failed(message)) => {
+                    chips.push(
+                        div()
+                            .id("search-archives-error")
+                            .role(Role::Alert)
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                            .child(div().min_w_0().child(message.clone()))
+                            .into_any_element(),
+                    );
+                    chips.push(
+                        command(
+                            "search-archives-retry",
+                            IconName::RefreshCw,
+                            t("assets.retry"),
+                            cx,
+                            |shell, _, cx| shell.retry_archive_index(cx),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                Some(ArchiveIndex::Ready(data)) => {
+                    if data.skipped > 0 {
+                        chips.push(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_color(ink.warning)
+                                .child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning))
+                                .child(tf(
+                                    if data.skipped == 1 {
+                                        "search.archives_skipped_one"
+                                    } else {
+                                        "search.archives_skipped_many"
+                                    },
+                                    &[("count", &data.skipped.to_string())],
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                    if data.truncated {
+                        chips.push(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_color(ink.warning)
+                                .child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning))
+                                .child(t("search.archives_truncated"))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+        }
+        let summary = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(28.))
+            .px(px(size::PANE_X))
+            .border_b_1()
+            .border_color(ink.line)
+            .text_size(px(size::META))
+            .text_color(ink.quiet)
+            .child(
+                div()
+                    .id("search-summary")
+                    .role(Role::Status)
+                    .child(summary_text),
+            )
+            .children(chips);
+        let results = (!search.hits.is_empty()).then(|| {
             uniform_list(
                 "search-results",
-                search.matches.len(),
+                search.hits.len(),
                 cx.processor(move |shell, range: std::ops::Range<usize>, window, cx| {
                     let focused = shell
                         .search
@@ -1591,6 +1739,32 @@ impl Shell {
             .flex_1()
             .min_h_0()
         });
+        let scope_menu = vec![
+            (
+                t("search.scope_files"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_search_scope(SearchScope::Files, cx)
+                    },
+                ) as MenuAction,
+            ),
+            (
+                t("search.scope_archives"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_search_scope(SearchScope::Archives, cx)
+                    },
+                ) as MenuAction,
+            ),
+            (
+                t("search.scope_everything"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_search_scope(SearchScope::Everything, cx)
+                    },
+                ) as MenuAction,
+            ),
+        ];
         panel(ink)
             .bg(ink.canvas)
             .child(
@@ -1608,6 +1782,13 @@ impl Shell {
                             .flex_1()
                             .min_w_0(),
                     )
+                    .child(div().w(px(8.)))
+                    .child(dropdown(
+                        "search-scope",
+                        t(scope.label_key()),
+                        scope_menu,
+                        cx,
+                    ))
                     .child(utility(
                         "close-search",
                         IconName::Close,
@@ -1634,11 +1815,7 @@ impl Shell {
                     .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                         match event.keystroke.key.as_str() {
                             "up" | "down" => shell.step_search(event.keystroke.key == "down", cx),
-                            "enter" => {
-                                if let Some(path) = shell.search_selection() {
-                                    shell.reveal(path, window, cx);
-                                }
-                            }
+                            "enter" => shell.open_search_hit(window, cx),
                             "escape" => shell.close_search(window, cx),
                             _ => return,
                         }
@@ -1646,6 +1823,155 @@ impl Shell {
                     }))
                     .children(results),
             )
+    }
+
+    fn hashgen_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(generator) = &self.hashgen else {
+            return div();
+        };
+        let algorithm = t(generator.algorithm.label_key()).to_string();
+        let format = t(generator.format.label_key()).to_string();
+        let result = generator.result.clone();
+        let has_result = result.is_some();
+        let algorithm_menu = vec![
+            (
+                t("hashgen.default"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_hashgen_algorithm(HashAlgorithm::Default, cx)
+                    },
+                ) as MenuAction,
+            ),
+            (
+                t("hashgen.case_sensitive"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_hashgen_algorithm(HashAlgorithm::CaseSensitive, cx)
+                    },
+                ) as MenuAction,
+            ),
+        ];
+        let format_menu = vec![
+            (
+                t("hashgen.hex"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_hashgen_format(HashFormat::Hex, cx)
+                    },
+                ) as MenuAction,
+            ),
+            (
+                t("hashgen.unsigned"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_hashgen_format(HashFormat::Unsigned, cx)
+                    },
+                ) as MenuAction,
+            ),
+            (
+                t("hashgen.signed"),
+                Rc::new(
+                    |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_hashgen_format(HashFormat::Signed, cx)
+                    },
+                ) as MenuAction,
+            ),
+        ];
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .p(px(size::PANE_X))
+            .w_full()
+            .max_w(px(760.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(meta(t("hashgen.algorithm")).flex_none())
+                    .child(dropdown("hashgen-algorithm", algorithm, algorithm_menu, cx))
+                    .child(div().w(px(12.)))
+                    .child(meta(t("hashgen.format")).flex_none())
+                    .child(dropdown("hashgen-format", format, format_menu, cx)),
+            )
+            .child(
+                Input::new(&generator.input)
+                    .id("hashgen-input")
+                    .aria_label(t("hashgen.input"))
+                    .small()
+                    .w_full(),
+            )
+            .child(
+                div()
+                    .id("hashgen-result")
+                    .test_support()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(ink.line)
+                    .bg(ink.raised)
+                    .px(px(12.))
+                    .py(px(12.))
+                    .child(meta(t("hashgen.result")).flex_none())
+                    .child(match &result {
+                        Some(result) => meta(result.clone())
+                            .text_size(px(18.))
+                            .text_color(ink.text)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                        None => div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(size::META))
+                            .text_color(ink.quiet)
+                            .child(t("hashgen.empty")),
+                    })
+                    .when(has_result, |row| {
+                        row.child(command(
+                            "hashgen-copy",
+                            IconName::Copy,
+                            t("hashgen.copy"),
+                            cx,
+                            |shell, _, cx| shell.copy_hashgen(cx),
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(t("hashgen.hint")),
+            );
+        panel(ink)
+            .bg(ink.canvas)
+            .debug_selector(|| "hashgen-view".into())
+            .on_action(cx.listener(|shell, _: &Escape, window, cx| shell.close_hashgen(window, cx)))
+            .child(
+                bar(ink)
+                    .child(icon(IconName::Hash, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(t("hashgen.title")),
+                    )
+                    .child(div().flex_1())
+                    .child(utility(
+                        "hashgen-close",
+                        IconName::Close,
+                        t("hashgen.close"),
+                        cx,
+                        |shell, window, cx| shell.close_hashgen(window, cx),
+                    )),
+            )
+            .child(body)
     }
 
     fn report_row(&self, index: usize, ink: Ink) -> AnyElement {
@@ -4331,6 +4657,10 @@ impl Shell {
             _ if self.report.is_some() => (
                 "centre-report",
                 self.report_view(ink, cx).into_any_element(),
+            ),
+            _ if self.hashgen.is_some() => (
+                "centre-hashgen",
+                self.hashgen_view(ink, cx).into_any_element(),
             ),
             _ => (
                 "centre-assets",

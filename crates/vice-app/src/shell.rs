@@ -4,6 +4,7 @@ use crate::browser::{Browser, Checksum, Directory};
 use crate::dead_hand;
 use crate::editor::Editor;
 use crate::game_keys;
+use crate::hashgen::{Algorithm as HashAlgorithm, Format as HashFormat, HashGenerator};
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
@@ -11,7 +12,7 @@ use crate::recovery;
 use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, parse_manifest};
 use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
 use crate::scheduler::{CancelToken, Priority, Scheduler, SchedulerConfig, auto_max_running};
-use crate::search::{ProjectSearch, SearchIndex};
+use crate::search::{self, ProjectSearch, SearchHit, SearchIndex, SearchScope};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
 use crate::wtd::{self, WtdError, WtdHeader, WtdSurface};
 use crate::ytd::{self, YtdDictionary, YtdError, YtdSurface};
@@ -90,6 +91,15 @@ enum RpfLoadError {
     NoKey,
     Parse(RpfError),
 }
+
+enum ArchiveIndexError {
+    Cancelled,
+    Walk(std::io::Error),
+}
+
+/// Bound the archive search index so a pathological project cannot exhaust
+/// memory. The search view says when the cap was reached.
+const MAX_ARCHIVE_SEARCH_ENTRIES: usize = 500_000;
 
 enum ExtractError {
     Read(std::io::Error),
@@ -250,6 +260,162 @@ fn archive_key_from_local_game(
     Err(RpfLoadError::NoKey)
 }
 
+/// Keys found during one scan, shared by every archive of the same layout so a
+/// large project does not rescan the game executable for each archive. Dropping
+/// the cache wipes the keys from memory.
+#[derive(Default)]
+struct KeyCache {
+    keys: Vec<(u32, [u8; game_keys::KEY_BYTES])>,
+    /// Layouts whose local executable yielded no key; do not rescan for every
+    /// archive of the same layout.
+    missing: Vec<u32>,
+}
+
+impl Drop for KeyCache {
+    fn drop(&mut self) {
+        for (_, key) in &mut self.keys {
+            key.fill(0);
+        }
+    }
+}
+
+/// Reads and, when needed, decrypts one archive. The same path feeds both the
+/// archive surface and the cross-archive search index.
+fn read_archive(
+    project: &Project,
+    path: &Path,
+    last_game: Option<&Path>,
+    allow_keys: bool,
+    cache: &mut KeyCache,
+    cancel: &CancelToken,
+) -> Result<rpf::RpfArchive, RpfLoadError> {
+    let head = project
+        .read_asset_range(path, 0, 64)
+        .map_err(RpfLoadError::Read)?;
+    let header =
+        rpf::parse_header(&head.bytes).ok_or(RpfLoadError::Parse(if head.bytes.len() < 16 {
+            RpfError::Incomplete
+        } else {
+            RpfError::NotRpf7
+        }))?;
+    let need = rpf::toc_length(&header)
+        .ok_or(RpfLoadError::Parse(RpfError::Unsupported(header.version)))?;
+    if need > rpf::MAX_TOC_BYTES {
+        return Err(RpfLoadError::TooLarge);
+    }
+    let toc = project
+        .read_asset_range(path, 0, need as usize)
+        .map_err(RpfLoadError::Read)?;
+    if rpf::is_decryptable(&header) {
+        if !allow_keys {
+            return Err(RpfLoadError::NoKey);
+        }
+        if cache.missing.contains(&header.version) {
+            return Err(RpfLoadError::NoKey);
+        }
+        if let Some((_, key)) = cache
+            .keys
+            .iter()
+            .find(|(version, _)| *version == header.version)
+            && let Ok(archive) = decrypt_rpf(project, path, &header, &toc.bytes, key, cancel)
+        {
+            return Ok(archive);
+        }
+        let key = match archive_key_from_local_game(project, last_game, &header, &toc.bytes, cancel)
+        {
+            Ok(key) => key,
+            Err(error) => {
+                if matches!(error, RpfLoadError::NoKey) {
+                    cache.missing.push(header.version);
+                }
+                return Err(error);
+            }
+        };
+        match decrypt_rpf(project, path, &header, &toc.bytes, &key, cancel) {
+            Ok(archive) => {
+                cache.keys.push((header.version, key));
+                Ok(archive)
+            }
+            Err(error) => {
+                let mut key = key;
+                key.fill(0);
+                Err(error)
+            }
+        }
+    } else if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
+        let debug = project
+            .read_asset_range(path, header.debug_offset, rpf::MAX_RPF6_NAMES as usize)
+            .map_err(RpfLoadError::Read)?;
+        rpf::parse_with_debug(&toc.bytes, Some(&debug.bytes)).map_err(RpfLoadError::Parse)
+    } else {
+        rpf::parse(&toc.bytes).map_err(RpfLoadError::Parse)
+    }
+}
+
+fn decrypt_rpf(
+    project: &Project,
+    path: &Path,
+    header: &RpfHeader,
+    toc_bytes: &[u8],
+    key: &[u8; game_keys::KEY_BYTES],
+    cancel: &CancelToken,
+) -> Result<rpf::RpfArchive, RpfLoadError> {
+    let mut toc = toc_bytes.to_vec();
+    let debug = match header.version {
+        rpf::RPF6_MAGIC => {
+            let body = toc
+                .get_mut(16..)
+                .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+            game_keys::decrypt_archive(body, key, game_keys::KeyLayout::Rpf6);
+            if header.debug_offset != 0 {
+                let mut debug = project
+                    .read_asset_range(path, header.debug_offset, rpf::MAX_RPF6_NAMES as usize)
+                    .map_err(RpfLoadError::Read)?
+                    .bytes;
+                game_keys::decrypt_archive(&mut debug, key, game_keys::KeyLayout::Rpf6);
+                Some(debug)
+            } else {
+                None
+            }
+        }
+        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => {
+            let body = toc
+                .get_mut(0x800..)
+                .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+            game_keys::decrypt_archive(body, key, game_keys::KeyLayout::Rpf2);
+            None
+        }
+        rpf::RPF7_MAGIC => {
+            let entries_start = 16usize;
+            let entries_size = (header.entries as usize)
+                .checked_mul(16)
+                .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+            let names_start = entries_start
+                .checked_add(entries_size)
+                .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+            let names_end = names_start
+                .checked_add(header.size as usize)
+                .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+            let entry_bytes = toc
+                .get_mut(entries_start..names_start)
+                .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+            game_keys::decrypt_archive(entry_bytes, key, game_keys::KeyLayout::Rpf7Aes);
+            let name_bytes = toc
+                .get_mut(names_start..names_end)
+                .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+            game_keys::decrypt_archive(name_bytes, key, game_keys::KeyLayout::Rpf7Aes);
+            None
+        }
+        _ => {
+            return Err(RpfLoadError::Parse(RpfError::Encrypted(header.encryption)));
+        }
+    };
+    if cancel.is_cancelled() {
+        return Err(RpfLoadError::NoKey);
+    }
+    rpf::parse_decrypted(&toc, debug.as_deref()).map_err(RpfLoadError::Parse)
+}
+
 fn read_game_executable(path: &Path, cancel: &CancelToken) -> Option<Vec<u8>> {
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_GAME_EXE_BYTES {
@@ -339,6 +505,38 @@ fn archive_entry_path(archive: &rpf::RpfArchive, index: usize) -> Option<PathBuf
         path.push(part);
     }
     Some(path)
+}
+
+/// Resolves a project search hit inside an archive to a folder to show. Files
+/// open inside their parent folder with the file selected; folders open
+/// directly.
+fn resolve_archive_location(
+    archive: &rpf::RpfArchive,
+    target: &Path,
+    is_dir: bool,
+) -> (usize, Vec<usize>, Option<usize>) {
+    let mut current = 0usize;
+    for component in target.components() {
+        let name = component.as_os_str().to_string_lossy();
+        if name.is_empty() {
+            continue;
+        }
+        let Some(next) = rpf::sorted_children(archive, current)
+            .into_iter()
+            .find(|index| archive.entries[*index].name == name)
+        else {
+            return (0, rpf::sorted_children(archive, 0), None);
+        };
+        current = next;
+    }
+    if is_dir || archive.entries[current].is_dir() {
+        (current, rpf::sorted_children(archive, current), None)
+    } else {
+        let parent = archive.entries[current].parent.unwrap_or(0);
+        let children = rpf::sorted_children(archive, parent);
+        let selected = children.iter().position(|index| *index == current);
+        (parent, children, selected)
+    }
 }
 
 fn game_executable_candidates(
@@ -438,6 +636,8 @@ pub struct Shell {
     pub sha_reference: Option<ReferenceInput>,
     pub search: Option<ProjectSearch>,
     pub search_index: Option<SearchIndex>,
+    pub archive_index: Option<search::ArchiveIndex>,
+    pub hashgen: Option<HashGenerator>,
     pub hex: Option<HexView>,
     hex_id: u64,
     pub report: Option<ChecksumReport>,
@@ -506,7 +706,7 @@ pub struct Shell {
 
 impl Shell {
     /// Cancels work that belongs to a centre surface being replaced.
-    fn cancel_surface_jobs(&self) {
+    fn cancel_surface_jobs(&mut self) {
         self.scheduler.cancel_prefix("ytd-");
         self.scheduler.cancel_prefix("wtd-");
         self.scheduler.cancel_prefix("texture-decode:");
@@ -516,6 +716,7 @@ impl Shell {
         self.scheduler.cancel_key("archive-read");
         self.scheduler.cancel_key("extract-all");
         self.scheduler.cancel_prefix("extract:");
+        self.hashgen = None;
     }
 
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -636,6 +837,8 @@ impl Shell {
             sha_reference: None,
             search: None,
             search_index: None,
+            archive_index: None,
+            hashgen: None,
             hex: None,
             hex_id: 0,
             report: None,
@@ -1387,8 +1590,15 @@ impl Shell {
         self.headers = None;
         // The next search reads the project again; an open search starts now.
         self.search_index = None;
-        if self.search.is_some() {
-            self.ensure_search_index(cx);
+        self.scheduler.cancel_key("archive-search-index");
+        self.archive_index = None;
+        if let Some(scope) = self.search.as_ref().map(|search| search.scope) {
+            if scope.includes_files() {
+                self.ensure_search_index(cx);
+            }
+            if scope.includes_archives() {
+                self.ensure_archive_index(cx);
+            }
         }
         self.browser.clear_directories();
         let mut paths = self.browser.expanded.clone();
@@ -1620,6 +1830,9 @@ impl Shell {
         self.archive_filter = None;
         self.search = None;
         self.search_index = None;
+        self.scheduler.cancel_key("archive-search-index");
+        self.archive_index = None;
+        self.hashgen = None;
         self.hex = None;
         self.report = None;
         self.headers = None;
@@ -1669,6 +1882,7 @@ impl Shell {
         self.ytd = None;
         self.rpf = None;
         self.wtd = None;
+        self.hashgen = None;
         self.compact_pane = CompactPane::Content;
         let search = self.search.get_or_insert_with(|| {
             let input =
@@ -1682,7 +1896,8 @@ impl Shell {
             ProjectSearch {
                 input,
                 _events: events,
-                matches: Vec::new(),
+                scope: SearchScope::Files,
+                hits: Vec::new(),
                 selected: None,
                 results_focus: cx.focus_handle().tab_stop(true),
                 scroll: UniformListScrollHandle::new(),
@@ -1695,6 +1910,91 @@ impl Shell {
 
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    /// Opens the Joaat hash generator in the centre pane.
+    pub fn open_hash_generator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        self.cancel_surface_jobs();
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.report = None;
+        self.texture_preview = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.wtd = None;
+        self.search = None;
+        self.archive_filter = None;
+        self.compact_pane = CompactPane::Content;
+        let generator = self.hashgen.get_or_insert_with(|| {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(t("hashgen.placeholder")));
+            let events = cx.subscribe_in(&input, window, |shell, _, event, _, cx| match event {
+                InputEvent::Change => {
+                    shell.refresh_hashgen(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => shell.copy_hashgen(cx),
+                _ => {}
+            });
+            HashGenerator {
+                input,
+                _events: events,
+                algorithm: HashAlgorithm::Default,
+                format: HashFormat::Hex,
+                result: None,
+            }
+        });
+        window.focus(&generator.input.focus_handle(cx), cx);
+        self.refresh_hashgen(cx);
+        cx.notify();
+    }
+
+    fn refresh_hashgen(&mut self, cx: &App) {
+        let Some(generator) = &mut self.hashgen else {
+            return;
+        };
+        let text = generator.input.read(cx).value().to_string();
+        generator.result =
+            (!text.is_empty()).then(|| generator.format.format(generator.algorithm.hash(&text)));
+    }
+
+    pub fn set_hashgen_algorithm(&mut self, algorithm: HashAlgorithm, cx: &mut Context<Self>) {
+        if let Some(generator) = &mut self.hashgen {
+            generator.algorithm = algorithm;
+        }
+        self.refresh_hashgen(cx);
+        cx.notify();
+    }
+
+    pub fn set_hashgen_format(&mut self, format: HashFormat, cx: &mut Context<Self>) {
+        if let Some(generator) = &mut self.hashgen {
+            generator.format = format;
+        }
+        self.refresh_hashgen(cx);
+        cx.notify();
+    }
+
+    pub fn copy_hashgen(&mut self, cx: &mut Context<Self>) {
+        let Some(result) = self
+            .hashgen
+            .as_ref()
+            .and_then(|generator| generator.result.clone())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(result));
+        self.feedback = Feedback::Status("hashgen.copied");
+        cx.notify();
+    }
+
+    pub fn close_hashgen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hashgen = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
     }
@@ -1760,23 +2060,214 @@ impl Shell {
         cx.notify();
     }
 
+    /// Reads every `.rpf` in the project in the background and keeps the
+    /// entries that cross-archive search filters.
+    pub fn ensure_archive_index(&mut self, cx: &mut Context<Self>) {
+        if self.archive_index.is_some() {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let ticket = Arc::new(());
+        let current = Arc::downgrade(&ticket);
+        let worker = current.clone();
+        self.archive_index = Some(search::ArchiveIndex::Loading(ticket));
+        let scheduler = self.scheduler.clone();
+        let last_game = self.prefs.last_game_directory.clone();
+        let allow_keys = self.prefs.use_local_archive_keys;
+        let job = scheduler.submit(
+            Priority::Low,
+            Some("archive-search-index".into()),
+            move |cancel| {
+                let walk = project
+                    .walk(|| worker.strong_count() == 0 || cancel.is_cancelled())
+                    .map_err(ArchiveIndexError::Walk)?;
+                let mut cache = KeyCache::default();
+                let mut archives = Vec::new();
+                let mut skipped = 0usize;
+                let mut total = 0usize;
+                let mut truncated = false;
+                for entry in walk.entries {
+                    if entry.kind != EntryKind::File {
+                        continue;
+                    }
+                    if !entry
+                        .relative
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("rpf"))
+                    {
+                        continue;
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(ArchiveIndexError::Cancelled);
+                    }
+                    let archive = match read_archive(
+                        &project,
+                        &entry.relative,
+                        last_game.as_deref(),
+                        allow_keys,
+                        &mut cache,
+                        &cancel,
+                    ) {
+                        Ok(archive) => archive,
+                        Err(_) => {
+                            skipped += 1;
+                            continue;
+                        }
+                    };
+                    let mut items = Vec::new();
+                    for index in 1..archive.entries.len() {
+                        if total >= MAX_ARCHIVE_SEARCH_ENTRIES {
+                            truncated = true;
+                            break;
+                        }
+                        let source = &archive.entries[index];
+                        let display = rpf::inner_path(&archive, index);
+                        let inner = PathBuf::from(display.trim_start_matches('/'));
+                        let name = source.name.clone();
+                        items.push(search::ArchiveSearchEntry {
+                            lower_name: name.to_lowercase(),
+                            lower_path: display.to_lowercase(),
+                            name,
+                            inner,
+                            display,
+                            size: source.size(),
+                            is_dir: source.is_dir(),
+                        });
+                        total += 1;
+                    }
+                    if !items.is_empty() {
+                        archives.push(search::ArchiveSearch {
+                            path: entry.relative,
+                            entries: items,
+                        });
+                    }
+                    if truncated {
+                        break;
+                    }
+                }
+                Ok(search::ArchiveSearchIndex {
+                    archives,
+                    skipped,
+                    truncated,
+                })
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        let still_wanted = matches!(
+                            &shell.archive_index,
+                            Some(search::ArchiveIndex::Loading(ticket))
+                                if Arc::as_ptr(ticket) == current.as_ptr()
+                        );
+                        if still_wanted {
+                            shell.archive_index = None;
+                            if shell
+                                .search
+                                .as_ref()
+                                .is_some_and(|search| search.scope.includes_archives())
+                            {
+                                shell.ensure_archive_index(cx);
+                            }
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let still_wanted = matches!(
+                    &shell.archive_index,
+                    Some(search::ArchiveIndex::Loading(ticket)) if Arc::as_ptr(ticket) == current.as_ptr()
+                );
+                if !still_wanted {
+                    return;
+                }
+                match result {
+                    Ok(index) => {
+                        shell.archive_index =
+                            Some(search::ArchiveIndex::Ready(Arc::new(index)));
+                        shell.run_search(cx);
+                    }
+                    Err(ArchiveIndexError::Cancelled) => {
+                        shell.archive_index = None;
+                        if shell
+                            .search
+                            .as_ref()
+                            .is_some_and(|search| search.scope.includes_archives())
+                        {
+                            shell.ensure_archive_index(cx);
+                        }
+                    }
+                    Err(ArchiveIndexError::Walk(error)) => {
+                        shell.archive_index = Some(search::ArchiveIndex::Failed(tf(
+                            "search.archives_failed",
+                            &[("reason", &read_reason(&error))],
+                        )));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn retry_archive_index(&mut self, cx: &mut Context<Self>) {
+        self.scheduler.cancel_key("archive-search-index");
+        self.archive_index = None;
+        self.ensure_archive_index(cx);
+        cx.notify();
+    }
+
     fn run_search(&mut self, cx: &mut Context<Self>) {
-        let Some(search) = &mut self.search else {
+        let Some(search) = &self.search else {
             return;
         };
         let query = search.input.read(cx).value().to_string();
-        search.matches = match &self.search_index {
-            Some(SearchIndex::Ready(walk)) => crate::search::matches(&walk.entries, &query),
-            _ => Vec::new(),
-        };
-        search.selected = (!search.matches.is_empty()).then_some(0);
+        let scope = search.scope;
+        let mut hits = Vec::new();
+        if scope.includes_files()
+            && let Some(SearchIndex::Ready(walk)) = &self.search_index
+        {
+            hits.extend(
+                crate::search::matches(&walk.entries, &query)
+                    .into_iter()
+                    .map(SearchHit::File),
+            );
+        }
+        if scope.includes_archives()
+            && let Some(search::ArchiveIndex::Ready(index)) = &self.archive_index
+        {
+            hits.extend(crate::search::archive_matches(index, &query));
+        }
+        let search = self.search.as_mut().expect("checked above");
+        search.hits = hits;
+        search.selected = (!search.hits.is_empty()).then_some(0);
         search.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    pub fn set_search_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        if let Some(search) = &mut self.search {
+            search.scope = scope;
+        }
+        if scope.includes_files() {
+            self.ensure_search_index(cx);
+        }
+        if scope.includes_archives() {
+            self.ensure_archive_index(cx);
+        }
+        self.run_search(cx);
         cx.notify();
     }
 
     fn focus_search_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(search) = &mut self.search {
-            if search.selected.is_none() && !search.matches.is_empty() {
+            if search.selected.is_none() && !search.hits.is_empty() {
                 search.selected = Some(0);
             }
             window.focus(&search.results_focus, cx);
@@ -1789,7 +2280,7 @@ impl Shell {
         let Some(search) = &mut self.search else {
             return;
         };
-        let Some(last) = search.matches.len().checked_sub(1) else {
+        let Some(last) = search.hits.len().checked_sub(1) else {
             return;
         };
         let next = match (search.selected, down) {
@@ -1803,14 +2294,68 @@ impl Shell {
         cx.notify();
     }
 
-    /// The project-relative path of the selected search result.
-    pub fn search_selection(&self) -> Option<PathBuf> {
+    /// The selected search result.
+    pub fn search_hit(&self) -> Option<SearchHit> {
         let search = self.search.as_ref()?;
-        let Some(SearchIndex::Ready(walk)) = &self.search_index else {
-            return None;
+        search.hits.get(search.selected?).cloned()
+    }
+
+    /// Opens the selected result: a project file is revealed in its folder, an
+    /// archive entry opens its archive at the right inner folder.
+    pub fn open_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.search_hit() else {
+            return;
         };
-        let entry = &walk.entries[*search.matches.get(search.selected?)?];
-        Some(entry.relative.clone())
+        match hit {
+            SearchHit::File(index) => {
+                let Some(SearchIndex::Ready(walk)) = &self.search_index else {
+                    return;
+                };
+                let Some(entry) = walk.entries.get(index) else {
+                    return;
+                };
+                let path = entry.relative.clone();
+                self.reveal(path, window, cx);
+            }
+            SearchHit::Archive { archive, entry } => {
+                let Some(search::ArchiveIndex::Ready(index)) = &self.archive_index else {
+                    return;
+                };
+                let Some(listing) = index.archives.get(archive) else {
+                    return;
+                };
+                let Some(item) = listing.entries.get(entry) else {
+                    return;
+                };
+                let target = (listing.path.clone(), item.inner.clone(), item.is_dir);
+                self.reveal_archive_entry(target.0, target.1, target.2, window, cx);
+            }
+        }
+    }
+
+    fn reveal_archive_entry(
+        &mut self,
+        path: PathBuf,
+        inner: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.search = None;
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.report = None;
+        self.texture_preview = None;
+        self.ytd = None;
+        self.wtd = None;
+        self.hashgen = None;
+        self.archive_filter = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_archive(project, path, Some((inner, is_dir)), window, cx);
     }
 
     /// Closes search, opens the folder that holds `path`, and selects it there.
@@ -3217,13 +3762,14 @@ impl Shell {
         self.ytd = None;
         self.wtd = None;
         self.compact_pane = CompactPane::Content;
-        self.start_archive(project, path, window, cx);
+        self.start_archive(project, path, None, window, cx);
     }
 
     fn start_archive(
         &mut self,
         project: Project,
         path: PathBuf,
+        target: Option<(PathBuf, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3247,119 +3793,19 @@ impl Shell {
         window.focus(&focus, cx);
         cx.notify();
         let last_game = self.prefs.last_game_directory.clone();
+        let allow_keys = self.prefs.use_local_archive_keys;
         let read =
             self.scheduler
                 .submit(Priority::High, Some("archive-read".into()), move |cancel| {
-                    let head = project
-                        .read_asset_range(&path, 0, 64)
-                        .map_err(RpfLoadError::Read)?;
-                    let header = rpf::parse_header(&head.bytes).ok_or(RpfLoadError::Parse(
-                        if head.bytes.len() < 16 {
-                            RpfError::Incomplete
-                        } else {
-                            RpfError::NotRpf7
-                        },
-                    ))?;
-                    let need = rpf::toc_length(&header)
-                        .ok_or(RpfLoadError::Parse(RpfError::Unsupported(header.version)))?;
-                    if need > rpf::MAX_TOC_BYTES {
-                        return Err(RpfLoadError::TooLarge);
-                    }
-                    let mut toc = project
-                        .read_asset_range(&path, 0, need as usize)
-                        .map_err(RpfLoadError::Read)?;
-                    if rpf::is_decryptable(&header) {
-                        let mut key = archive_key_from_local_game(
-                            &project,
-                            last_game.as_deref(),
-                            &header,
-                            &toc.bytes,
-                            &cancel,
-                        )?;
-                        let debug = match header.version {
-                            rpf::RPF6_MAGIC => {
-                                let body = toc
-                                    .bytes
-                                    .get_mut(16..)
-                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                                game_keys::decrypt_archive(body, &key, game_keys::KeyLayout::Rpf6);
-                                if header.debug_offset != 0 {
-                                    let mut debug = project
-                                        .read_asset_range(
-                                            &path,
-                                            header.debug_offset,
-                                            rpf::MAX_RPF6_NAMES as usize,
-                                        )
-                                        .map_err(RpfLoadError::Read)?
-                                        .bytes;
-                                    game_keys::decrypt_archive(
-                                        &mut debug,
-                                        &key,
-                                        game_keys::KeyLayout::Rpf6,
-                                    );
-                                    Some(debug)
-                                } else {
-                                    None
-                                }
-                            }
-                            rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => {
-                                let body = toc
-                                    .bytes
-                                    .get_mut(0x800..)
-                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                                game_keys::decrypt_archive(body, &key, game_keys::KeyLayout::Rpf2);
-                                None
-                            }
-                            rpf::RPF7_MAGIC => {
-                                let entries_start = 16usize;
-                                let entries_size = (header.entries as usize)
-                                    .checked_mul(16)
-                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                                let names_start = entries_start
-                                    .checked_add(entries_size)
-                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                                let names_end = names_start
-                                    .checked_add(header.size as usize)
-                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                                let entry_bytes = toc
-                                    .bytes
-                                    .get_mut(entries_start..names_start)
-                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                                game_keys::decrypt_archive(
-                                    entry_bytes,
-                                    &key,
-                                    game_keys::KeyLayout::Rpf7Aes,
-                                );
-                                let name_bytes = toc
-                                    .bytes
-                                    .get_mut(names_start..names_end)
-                                    .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
-                                game_keys::decrypt_archive(
-                                    name_bytes,
-                                    &key,
-                                    game_keys::KeyLayout::Rpf7Aes,
-                                );
-                                None
-                            }
-                            _ => None,
-                        };
-                        key.fill(0);
-                        return rpf::parse_decrypted(&toc.bytes, debug.as_deref())
-                            .map_err(RpfLoadError::Parse);
-                    }
-                    if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
-                        let debug = project
-                            .read_asset_range(
-                                &path,
-                                header.debug_offset,
-                                rpf::MAX_RPF6_NAMES as usize,
-                            )
-                            .map_err(RpfLoadError::Read)?;
-                        rpf::parse_with_debug(&toc.bytes, Some(&debug.bytes))
-                            .map_err(RpfLoadError::Parse)
-                    } else {
-                        rpf::parse(&toc.bytes).map_err(RpfLoadError::Parse)
-                    }
+                    let mut cache = KeyCache::default();
+                    read_archive(
+                        &project,
+                        &path,
+                        last_game.as_deref(),
+                        allow_keys,
+                        &mut cache,
+                        &cancel,
+                    )
                 });
         cx.spawn(async move |this, cx| {
             let result = match read.await {
@@ -3381,9 +3827,15 @@ impl Shell {
                 };
                 match result {
                     Ok(archive) => {
-                        surface.current = 0;
-                        surface.visible = rpf::sorted_children(&archive, 0);
-                        surface.selected = None;
+                        let (current, visible, selected) = match &target {
+                            Some((inner, is_dir)) => {
+                                resolve_archive_location(&archive, inner, *is_dir)
+                            }
+                            None => (0, rpf::sorted_children(&archive, 0), None),
+                        };
+                        surface.current = current;
+                        surface.visible = visible;
+                        surface.selected = selected;
                         surface.error = None;
                         surface.archive = Some(archive);
                     }

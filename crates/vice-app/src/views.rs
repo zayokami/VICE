@@ -1,5 +1,5 @@
 use crate::{
-    FilterAssets, NewProject, OpenProject, SearchProject,
+    FilterAssets, HashGenerator, NewProject, OpenProject, SearchProject,
     i18n::{self, Language, t, tf},
     shell::{Feedback, Page, Recovery, Shell},
     sponsor,
@@ -95,7 +95,7 @@ pub(crate) type MenuAction = Rc<dyn Fn(&mut Shell, &mut Window, &mut Context<She
 
 /// A select-style button: the current value with a chevron, opening a menu of options.
 /// The current option carries a check in the menu.
-fn dropdown(
+pub(crate) fn dropdown(
     id: &'static str,
     current: String,
     options: Vec<(String, MenuAction)>,
@@ -2702,6 +2702,9 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|shell, _: &SearchProject, window, cx| shell.open_search(window, cx)),
             )
+            .on_action(cx.listener(|shell, _: &HashGenerator, window, cx| {
+                shell.open_hash_generator(window, cx)
+            }))
             .on_action(
                 cx.listener(|shell, _: &NewProject, window, cx| shell.pick(true, window, cx)),
             )

@@ -1132,6 +1132,108 @@ fn archive_extracts_a_selected_file_into_the_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn hash_generator_hashes_with_both_algorithms(cx: &mut TestAppContext) {
+    use crate::hashgen::{Algorithm, Format};
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("hash-generator", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.input("adder", cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        let generator = shell.hashgen.as_ref().expect("the hash generator");
+        assert_eq!(generator.result.as_deref(), Some("0xB779A091"));
+    });
+
+    shell.update(cx, |shell, cx| shell.set_hashgen_format(Format::Signed, cx));
+    cx.read(|cx| {
+        assert_eq!(
+            shell.read(cx).hashgen.as_ref().unwrap().result.as_deref(),
+            Some("-1216765807")
+        );
+    });
+
+    shell.update(cx, |shell, cx| {
+        shell.set_hashgen_format(Format::Hex, cx);
+        shell.set_hashgen_algorithm(Algorithm::CaseSensitive, cx);
+    });
+    view.update(|window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("Adder", cx);
+    });
+    cx.read(|cx| {
+        assert_ne!(
+            shell.read(cx).hashgen.as_ref().unwrap().result.as_deref(),
+            Some("0xB779A091")
+        );
+    });
+    shell.update(cx, |shell, cx| {
+        shell.set_hashgen_algorithm(Algorithm::Default, cx)
+    });
+    cx.read(|cx| {
+        assert_eq!(
+            shell.read(cx).hashgen.as_ref().unwrap().result.as_deref(),
+            Some("0xB779A091")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn search_finds_archive_entries_and_opens_their_archive(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.press("ctrl-shift-f", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.input("hello", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    // Files-only search does not look inside archives.
+    cx.read(|cx| assert!(shell.read(cx).search.as_ref().unwrap().hits.is_empty()));
+
+    choose_dropdown(cx, handle, "search-scope", "Everything");
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let search = shell.read(cx).search.as_ref().expect("open search");
+        assert!(
+            search
+                .hits
+                .iter()
+                .any(|hit| matches!(hit, crate::search::SearchHit::Archive { .. }))
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.search.as_mut().unwrap().selected = Some(0);
+            shell.open_search_hit(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive opened");
+        let archive = surface
+            .archive
+            .as_ref()
+            .expect("the archive finished loading");
+        assert_eq!(surface.current, 0);
+        let selected = surface.selected.expect("the matching entry is selected");
+        assert_eq!(archive.entries[surface.visible[selected]].name, "hello.txt");
+    });
+}
+
+#[gpui_kit::test]
 fn archive_filter_narrows_entries_without_touching_the_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);
@@ -1487,9 +1589,8 @@ fn project_search_finds_files_in_any_folder_and_reveals_the_choice(cx: &mut Test
     cx.update_window(handle, |_, window, cx| window.press("ctrl-shift-f", cx))
         .unwrap();
     cx.run_until_parked();
-    let matches = |cx: &mut TestAppContext| {
-        cx.read(|cx| shell.read(cx).search.as_ref().unwrap().matches.len())
-    };
+    let matches =
+        |cx: &mut TestAppContext| cx.read(|cx| shell.read(cx).search.as_ref().unwrap().hits.len());
     cx.update_window(handle, |_, window, cx| window.input("HARBOR", cx))
         .unwrap();
     assert_eq!(matches(cx), 2);

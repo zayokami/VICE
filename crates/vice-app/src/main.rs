@@ -8,6 +8,7 @@ mod dead_hand;
 mod editor;
 mod game_keys;
 mod game_watch;
+mod hashgen;
 mod hex;
 mod i18n;
 mod motion;
@@ -37,7 +38,16 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use vice_core::SettingsStore;
 
-gpui_kit::actions!(vice, [NewProject, OpenProject, FilterAssets, SearchProject]);
+gpui_kit::actions!(
+    vice,
+    [
+        NewProject,
+        OpenProject,
+        FilterAssets,
+        SearchProject,
+        HashGenerator
+    ]
+);
 
 fn bind_project_keys(cx: &mut App) {
     cx.bind_keys([
@@ -45,6 +55,7 @@ fn bind_project_keys(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenProject, Some("Vice")),
         KeyBinding::new("ctrl-f", FilterAssets, Some("AssetBrowser")),
         KeyBinding::new("ctrl-shift-f", SearchProject, Some("Vice")),
+        KeyBinding::new("ctrl-shift-h", HashGenerator, Some("Vice")),
     ]);
 }
 
