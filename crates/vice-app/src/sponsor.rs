@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 // build.rs strips the white background so the page can supply it and the tint keeps
-// the modules dark. The originals in `sponsor/` stay untouched for the README.
+// the modules dark. The originals in `assets/` stay untouched for the README.
 const BTC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sponsor-btc.svg"));
 const ETH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sponsor-eth.svg"));
 const SOL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sponsor-sol.svg"));

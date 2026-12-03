@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="VICE_Ver_Banner.png" alt="VICE — VI Command and Edit" width="100%"/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/VICE_Ver_Banner_Transparent_Dark.png">
+    <img src="assets/VICE_Ver_Banner_Transparent.png" alt="VICE — VI Command and Edit" width="100%">
+  </picture>
 </p>
 
 # VICE — VI Command and Edit
@@ -195,7 +198,7 @@ VICE is free and open source. If it saves you time, you can support its developm
 
 | BTC | ETH | SOL |
 |---|---|---|
-| ![BTC QR code](sponsor/sponsor-btc.svg) | ![ETH QR code](sponsor/sponsor-eth.svg) | ![SOL QR code](sponsor/sponsor-sol.svg) |
+| ![BTC QR code](assets/sponsor-btc.svg) | ![ETH QR code](assets/sponsor-eth.svg) | ![SOL QR code](assets/sponsor-sol.svg) |
 
 ## Contact
 

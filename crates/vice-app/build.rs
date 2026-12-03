@@ -1,6 +1,6 @@
 //! Build-time asset work:
 //! - copies `locales/*.json` next to the executable, where VICE reads them at startup;
-//! - writes `sponsor/*.svg` copies without their white background, because in-app the
+//! - writes `assets/sponsor-*.svg` copies without their white background, because in-app the
 //!   page supplies the white quiet zone and GPUI tints the whole SVG one colour.
 
 use std::{env, fs, path::PathBuf};
@@ -26,7 +26,7 @@ fn main() {
         }
     }
 
-    let sponsor = manifest.join("../../sponsor");
+    let sponsor = manifest.join("../../assets");
     println!("cargo:rerun-if-changed={}", sponsor.display());
     for name in ["sponsor-btc.svg", "sponsor-eth.svg", "sponsor-sol.svg"] {
         let path = sponsor.join(name);
