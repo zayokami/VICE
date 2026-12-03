@@ -57,13 +57,17 @@ fn entry_context_menu(
     let path = path.to_owned();
     row.context_menu(move |menu, window, cx| {
         // The menu consumes the right-click before the row's own handler runs,
-        // so selecting here is what shows which entry the menu acts on.
+        // so selecting here is what shows which entry the menu acts on. A row
+        // already inside a multi-selection keeps the selection intact.
         if let Some(index) = select_row {
-            let target = path.clone();
-            owner.update(cx, |shell, cx| {
-                shell.select_asset(index, target, cx);
-                cx.notify();
-            });
+            let already_selected = owner.read_with(cx, |shell, _| shell.browser.is_selected(&path));
+            if !already_selected {
+                let target = path.clone();
+                owner.update(cx, |shell, cx| {
+                    shell.select_asset(index, target, cx);
+                    cx.notify();
+                });
+            }
         }
         let target = path.clone();
         let menu = match kind {
@@ -99,11 +103,33 @@ fn entry_context_menu(
             EntryKind::Link | EntryKind::Unavailable => menu,
         };
         let copy = relative_path(&path);
-        menu.item(
-            PopupMenuItem::new(t("assets.copy_path")).on_click(move |_, _, cx| {
+        let menu = menu.item(PopupMenuItem::new(t("assets.copy_path")).on_click(
+            move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-            }),
-        )
+            },
+        ));
+        let count = owner.read_with(cx, |shell, _| shell.browser.selected_count());
+        if count > 1 {
+            let label = |key: &str| tf(key, &[("count", &count.to_string())]);
+            menu.separator()
+                .item(PopupMenuItem::new(label("assets.copy_paths")).on_click(
+                    window.listener_for(&owner, |shell, _, _, cx| shell.copy_selected_paths(cx)),
+                ))
+                .item(
+                    PopupMenuItem::new(label("assets.checksum_selected")).on_click(
+                        window.listener_for(&owner, |shell, _, window, cx| {
+                            shell.report_selected(window, cx)
+                        }),
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(label("assets.export_selected")).on_click(
+                        window.listener_for(&owner, |shell, _, _, cx| shell.export_selected(cx)),
+                    ),
+                )
+        } else {
+            menu
+        }
     })
     .into_any_element()
 }
@@ -423,10 +449,7 @@ impl Shell {
                 "status.scope",
                 &[
                     ("count", &self.asset_count(rows.len())),
-                    (
-                        "selected",
-                        &usize::from(self.browser.selected.is_some()).to_string(),
-                    ),
+                    ("selected", &self.browser.selected_count().to_string()),
                 ],
             ),
             Some(Directory::Failed(_)) => t("status.read_failed"),
@@ -647,14 +670,25 @@ impl Shell {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |shell, _, window, cx| {
-                shell.select_asset(index, select.clone(), cx);
+                if !shell.browser.is_selected(&select) {
+                    shell.select_asset(index, select.clone(), cx);
+                }
                 window.focus(&shell.list_focus, cx);
                 cx.notify();
             }),
         )
         .on_click(cx.listener(move |shell, event: &ClickEvent, window, cx| {
+            let modifiers = event.modifiers();
             if directory && event.click_count() == 2 {
                 shell.navigate(path.clone(), window, cx);
+            } else if modifiers.control {
+                shell.toggle_asset(index, path.clone(), cx);
+                window.focus(&shell.list_focus, cx);
+                cx.notify();
+            } else if modifiers.shift {
+                shell.extend_asset(index, cx);
+                window.focus(&shell.list_focus, cx);
+                cx.notify();
             } else {
                 shell.select_asset(index, path.clone(), cx);
                 if file && event.click_count() == 2 {
@@ -1001,12 +1035,20 @@ impl Shell {
                             shell.close_asset_filter(window, cx);
                         }
                         "up" | "down" => {
-                            if let Some(index) = shell.step_asset(event.keystroke.key == "down", cx)
-                            {
+                            let down = event.keystroke.key == "down";
+                            let index = if event.keystroke.modifiers.shift {
+                                shell.shift_asset(down, cx)
+                            } else {
+                                shell.step_asset(down, cx)
+                            };
+                            if let Some(index) = index {
                                 shell
                                     .list_scroll
                                     .scroll_to_item(index, ScrollStrategy::Nearest);
                             }
+                        }
+                        "a" if event.keystroke.modifiers.control => {
+                            shell.select_all_assets(cx);
                         }
                         "enter" => {
                             if let Some(entry) = shell.browser.selection() {
@@ -1023,7 +1065,9 @@ impl Shell {
                             }
                         }
                         "c" if event.keystroke.modifiers.control => {
-                            if let Some(entry) = shell.browser.selection() {
+                            if shell.browser.selected_count() > 1 {
+                                shell.copy_selected_paths(cx);
+                            } else if let Some(entry) = shell.browser.selection() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     entry.relative.display().to_string(),
                                 ));
@@ -2730,6 +2774,16 @@ impl Shell {
                             .min_w_0()
                             .truncate(),
                     )
+                    .child(
+                        utility(
+                            "wtd-export",
+                            IconName::Download,
+                            t("texture.export"),
+                            cx,
+                            |shell, _, cx| shell.export_wtd_texture(cx),
+                        )
+                        .disabled(surface.selected.is_none()),
+                    )
                     .child(utility(
                         "wtd-close",
                         IconName::Close,
@@ -3053,6 +3107,16 @@ impl Shell {
                             .min_w_0()
                             .truncate(),
                     )
+                    .child(
+                        utility(
+                            "ytd-export",
+                            IconName::Download,
+                            t("texture.export"),
+                            cx,
+                            |shell, _, cx| shell.export_ytd_texture(cx),
+                        )
+                        .disabled(surface.selected.is_none()),
+                    )
                     .child(utility(
                         "ytd-close",
                         IconName::Close,
@@ -3201,6 +3265,13 @@ impl Shell {
                             .min_w_0()
                             .truncate(),
                     )
+                    .child(utility(
+                        "texture-export",
+                        IconName::Download,
+                        t("texture.export"),
+                        cx,
+                        |shell, _, cx| shell.export_texture(cx),
+                    ))
                     .child(utility(
                         "texture-close",
                         IconName::Close,

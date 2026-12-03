@@ -1,7 +1,7 @@
 use super::{
     DeleteLine, DocumentTab, DuplicateLine, Editor, GoToLine, MoveLineDown, MoveLineUp,
-    SelectNextOccurrence, ToggleComment, ToggleLineEndings, ToggleSoftWrap, ToggleWhitespace,
-    lines,
+    SaveAllDocuments, SelectNextOccurrence, ToggleComment, ToggleLineEndings, ToggleSoftWrap,
+    ToggleWhitespace, lines,
 };
 use crate::i18n::{t, tf};
 use gpui_kit::{
@@ -57,6 +57,7 @@ impl Editor {
                     .menu_with_enable(t("editor.cut"), Box::new(Cut), editable && copyable)
                     .menu_with_enable(t("editor.copy"), Box::new(Copy), copyable)
                     .menu_with_enable(t("editor.paste"), Box::new(Paste), can_paste)
+                    .menu_with_enable(t("editor.save_all"), Box::new(SaveAllDocuments), editable)
                     .separator()
                     .menu_with_enable(t("editor.select_all"), Box::new(SelectAll), has_text)
                     .menu_with_enable(

@@ -65,7 +65,12 @@ struct EntrySortKey {
 #[derive(Default)]
 pub struct Browser {
     pub current: PathBuf,
+    /// The lead row: the one whose Properties and previews are shown.
     pub selected: Option<PathBuf>,
+    /// Every selected row, including the lead. Always empty or contains `selected`.
+    selection_paths: Vec<PathBuf>,
+    /// Where a Shift range starts.
+    selection_anchor: Option<PathBuf>,
     pub checksum: Checksum,
     selected_index: Option<usize>,
     filter: String,
@@ -138,6 +143,8 @@ impl Browser {
         self.folders.clear();
         self.visible_indices.clear();
         self.selected_index = None;
+        self.selection_paths = self.selected.iter().cloned().collect();
+        self.selection_anchor = self.selected.clone();
         self.tree_rows.take();
     }
 
@@ -254,6 +261,10 @@ impl Browser {
         self.visible_indices.len()
     }
 
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected_index
+    }
+
     pub fn visible_row(&self, index: usize) -> Option<&Entry> {
         let raw_index = *self.visible_indices.get(index)?;
         self.rows().get(raw_index)
@@ -279,6 +290,13 @@ impl Browser {
     }
 
     fn set_selection(&mut self, path: Option<PathBuf>, index: Option<usize>) {
+        self.selection_paths = path.iter().cloned().collect();
+        self.selection_anchor = path.clone();
+        self.set_lead(path, index);
+    }
+
+    /// Changes the lead row without collapsing the rest of the selection.
+    fn set_lead(&mut self, path: Option<PathBuf>, index: Option<usize>) {
         if self.selected != path {
             self.checksum = Checksum::Idle;
         }
@@ -286,8 +304,100 @@ impl Browser {
         self.selected_index = index;
     }
 
+    /// Selected rows in click order; empty when nothing is selected.
+    pub fn selected_paths(&self) -> &[PathBuf] {
+        &self.selection_paths
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selection_paths.len()
+    }
+
+    pub fn is_selected(&self, path: &Path) -> bool {
+        self.selection_paths.iter().any(|item| item == path)
+    }
+
+    fn visible_index_of(&self, path: &Path) -> Option<usize> {
+        (0..self.visible_len()).find(|&index| {
+            self.visible_row(index)
+                .is_some_and(|entry| entry.relative == path)
+        })
+    }
+
+    /// Ctrl+click: adds or removes one row. The clicked row becomes the lead.
+    pub fn toggle_selected(&mut self, index: usize, path: PathBuf) {
+        if !self
+            .visible_row(index)
+            .is_some_and(|entry| entry.relative == path)
+        {
+            return;
+        }
+        if let Some(position) = self.selection_paths.iter().position(|item| item == &path) {
+            if self.selection_paths.len() == 1 {
+                return;
+            }
+            self.selection_paths.remove(position);
+            if self.selected.as_ref() == Some(&path) {
+                let lead = self.selection_paths.last().cloned();
+                let lead_index = lead.as_deref().and_then(|lead| self.visible_index_of(lead));
+                self.set_lead(lead, lead_index);
+            }
+        } else {
+            self.selection_paths.push(path.clone());
+            self.set_lead(Some(path.clone()), Some(index));
+        }
+        self.selection_anchor = Some(path);
+    }
+
+    /// Shift+click or Shift+Up/Down: selects the visible range from the anchor.
+    pub fn extend_selected(&mut self, index: usize) {
+        let Some(path) = self.visible_row(index).map(|entry| entry.relative.clone()) else {
+            return;
+        };
+        let anchor = self
+            .selection_anchor
+            .clone()
+            .or_else(|| self.selected.clone());
+        let Some(anchor_index) = anchor
+            .as_deref()
+            .and_then(|anchor| self.visible_index_of(anchor))
+        else {
+            self.set_selection(Some(path), Some(index));
+            return;
+        };
+        let (start, end) = if anchor_index <= index {
+            (anchor_index, index)
+        } else {
+            (index, anchor_index)
+        };
+        self.selection_paths = (start..=end)
+            .filter_map(|row| self.visible_row(row).map(|entry| entry.relative.clone()))
+            .collect();
+        self.set_lead(Some(path), Some(index));
+    }
+
+    /// Ctrl+A in the asset list: every visible row, keeping the lead if it stays visible.
+    pub fn select_all_visible(&mut self) {
+        let paths: Vec<PathBuf> = (0..self.visible_len())
+            .filter_map(|index| self.visible_row(index).map(|entry| entry.relative.clone()))
+            .collect();
+        let Some(first) = paths.first().cloned() else {
+            return;
+        };
+        if !self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| paths.contains(selected))
+        {
+            self.set_lead(Some(first), Some(0));
+        }
+        self.selection_paths = paths;
+        self.selection_anchor = self.selected.clone();
+    }
+
     fn restore_selection(&mut self) -> Option<usize> {
         if let Some(index) = self.cached_index() {
+            self.prune_selection();
             return Some(index);
         }
         self.selected_index = None;
@@ -301,8 +411,30 @@ impl Browser {
             .position(|&index| &rows[index].relative == path);
         if self.selected_index.is_none() {
             self.set_selection(None, None);
+        } else {
+            self.prune_selection();
         }
         self.selected_index
+    }
+
+    /// Drops rows hidden by a filter or folder change from the multi-selection.
+    fn prune_selection(&mut self) {
+        let visible: Vec<PathBuf> = (0..self.visible_len())
+            .filter_map(|index| self.visible_row(index).map(|entry| entry.relative.clone()))
+            .collect();
+        self.selection_paths.retain(|path| visible.contains(path));
+        if let Some(selected) = self.selected.clone()
+            && !self.selection_paths.contains(&selected)
+        {
+            self.selection_paths.push(selected);
+        }
+        if self
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|anchor| !visible.contains(anchor))
+        {
+            self.selection_anchor = self.selected.clone();
+        }
     }
 
     /// Selects `path` in the current folder, or keeps it pending until the folder loads.
@@ -492,6 +624,46 @@ mod tests {
             browser.selection().unwrap().relative,
             Path::new("notes.txt")
         );
+    }
+
+    #[test]
+    fn multi_selection_toggles_extends_and_prunes_with_the_filter() {
+        let mut browser = Browser::default();
+        browser.set_directory(
+            PathBuf::new(),
+            Directory::Ready(vec![
+                entry("a.txt", EntryKind::File),
+                entry("b.txt", EntryKind::File),
+                entry("c.txt", EntryKind::File),
+                entry("d.txt", EntryKind::File),
+            ]),
+        );
+        browser.select(0, "a.txt".into());
+        assert_eq!(browser.selected_paths(), [PathBuf::from("a.txt")]);
+        browser.toggle_selected(2, "c.txt".into());
+        assert_eq!(
+            browser.selected_paths(),
+            [PathBuf::from("a.txt"), PathBuf::from("c.txt")]
+        );
+        assert_eq!(browser.selected.as_deref(), Some(Path::new("c.txt")));
+        browser.extend_selected(3);
+        assert_eq!(
+            browser.selected_paths(),
+            [PathBuf::from("c.txt"), PathBuf::from("d.txt")]
+        );
+        assert_eq!(browser.selected_count(), 2);
+        browser.extend_selected(1);
+        assert_eq!(
+            browser.selected_paths(),
+            [PathBuf::from("b.txt"), PathBuf::from("c.txt")]
+        );
+        browser.toggle_selected(1, "b.txt".into());
+        assert_eq!(browser.selected.as_deref(), Some(Path::new("c.txt")));
+        assert_eq!(browser.selected_paths(), [PathBuf::from("c.txt")]);
+        browser.select_all_visible();
+        assert_eq!(browser.selected_count(), 4);
+        browser.set_filter("c");
+        assert_eq!(browser.selected_paths(), [PathBuf::from("c.txt")]);
     }
 
     #[test]

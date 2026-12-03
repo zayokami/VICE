@@ -36,6 +36,7 @@ gpui_kit::actions!(
     vice_editor,
     [
         SaveDocument,
+        SaveAllDocuments,
         CloseTab,
         CancelClose,
         PreviousTab,
@@ -57,6 +58,7 @@ gpui_kit::actions!(
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-s", SaveDocument, Some("ViceEditor")),
+        KeyBinding::new("ctrl-shift-s", SaveAllDocuments, Some("ViceEditor")),
         KeyBinding::new("ctrl-w", CloseTab, Some("ViceEditor")),
         KeyBinding::new("ctrl-pageup", PreviousTab, Some("ViceEditor")),
         KeyBinding::new("ctrl-pagedown", NextTab, Some("ViceEditor")),
@@ -1534,15 +1536,39 @@ impl Editor {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_at(self.active, window, cx)
+    }
+
+    /// Saves every tab with unsaved changes. A failing tab reports its own
+    /// error and keeps the rest of the save running.
+    fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.read_only {
-            if let Some(tab) = self.tabs.get_mut(self.active) {
+            return self.save_at(self.active, window, cx);
+        }
+        let dirty = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.dirty(cx))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let mut saved = true;
+        for index in dirty {
+            saved &= self.save_at(index, window, cx);
+        }
+        saved
+    }
+
+    fn save_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            if let Some(tab) = self.tabs.get_mut(index) {
                 tab.error = Some(t("editor.locked_save"));
                 window.focus(&tab.buffer.focus_handle(cx), cx);
             }
             cx.notify();
             return false;
         }
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return false;
         };
         if tab.composing(window, cx) {
@@ -1684,6 +1710,11 @@ impl Render for Editor {
             )
             .on_action(cx.listener(|this, _: &SaveDocument, window, cx| {
                 if this.save(window, cx) && this.confirming.is_some() {
+                    this.cancel_close(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SaveAllDocuments, window, cx| {
+                if this.save_all(window, cx) && this.confirming.is_some() {
                     this.cancel_close(window, cx);
                 }
             }))
@@ -1836,6 +1867,16 @@ impl Render for Editor {
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.save(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("editor-save-all")
+                        .compact()
+                        .disabled(self.read_only || !self.is_dirty(cx))
+                        .label(t("editor.save_all"))
+                        .tooltip(t("editor.save_all_tip"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_all(window, cx);
                         })),
                 )
                 .child(
@@ -2454,6 +2495,49 @@ print(a)
         })
         .unwrap();
         assert_eq!(fs::read_to_string(file).unwrap(), "    true");
+    }
+
+    #[gpui_kit::test]
+    fn save_all_writes_every_dirty_tab(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let paths = [Path::new("one.txt"), Path::new("two.txt")];
+        for path in paths {
+            fs::write(project.root.join(path), "a").unwrap();
+        }
+        let (handle, _editor) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let editor = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
+                editor.update(cx, |editor, cx| {
+                    for path in paths {
+                        editor.open(project.open_text(path).unwrap(), window, cx);
+                    }
+                });
+                editor
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("end", cx);
+            window.input("2", cx);
+            window.press("ctrl-pageup", cx);
+            window.press("end", cx);
+            window.input("1", cx);
+            window.press("ctrl-shift-s", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read_to_string(project.root.join(paths[0])).unwrap(),
+            "a1"
+        );
+        assert_eq!(
+            fs::read_to_string(project.root.join(paths[1])).unwrap(),
+            "a2"
+        );
     }
 
     #[gpui_kit::test]

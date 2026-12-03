@@ -24,7 +24,7 @@ use gpui_kit::{
     component::input::{InputEvent, InputState, TextareaState},
     *,
 };
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1013,6 +1013,60 @@ pub struct Shell {
     generation: u64,
     open_request: u64,
     pub navigation_epoch: u64,
+}
+
+/// Why an export stopped before writing its destination file.
+enum ExportFailure {
+    TooLarge,
+    Read(io::Error),
+    /// A format detail such as an unknown texture layout.
+    Message(String),
+}
+
+/// Writes through a temporary file in the destination folder, then replaces
+/// the chosen path in one step.
+fn write_export_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Reads a DDS file's exact bytes for export, applying the preview size limit.
+fn read_dds_export(project: &Project, path: &Path) -> Result<Vec<u8>, ExportFailure> {
+    let range = project
+        .read_asset_range(path, 0, texture::MAX_TEXTURE_BYTES as usize)
+        .map_err(ExportFailure::Read)?;
+    if range.len > texture::MAX_TEXTURE_BYTES {
+        return Err(ExportFailure::TooLarge);
+    }
+    Ok(range.bytes)
+}
+
+/// A safe suggested file name for a DDS export.
+fn dds_export_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let name = cleaned.trim();
+    let name = if name.is_empty() { fallback } else { name };
+    if name.to_ascii_lowercase().ends_with(".dds") {
+        name.to_owned()
+    } else {
+        format!("{name}.dds")
+    }
 }
 
 impl Shell {
@@ -3001,18 +3055,58 @@ impl Shell {
         self.rpf = None;
         self.wtd = None;
         self.compact_pane = CompactPane::Content;
-        self.start_report(project, root, window, cx);
+        self.start_report(project, root, None, window, cx);
+    }
+
+    /// Hashes only the selected files and shows them in the checksum report.
+    pub fn report_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let rows = self
+            .browser
+            .selected_paths()
+            .iter()
+            .filter_map(|path| {
+                self.browser
+                    .rows()
+                    .iter()
+                    .find(|entry| &entry.relative == path && entry.kind == EntryKind::File)
+                    .map(|entry| ReportRow {
+                        path: entry.relative.clone(),
+                        bytes: entry.bytes,
+                        digest: None,
+                    })
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return;
+        }
+        let root = self.browser.current.clone();
+        self.cancel_surface_jobs();
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.texture_preview = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.wtd = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_report(project, root, Some(rows), window, cx);
     }
 
     fn start_report(
         &mut self,
         project: Project,
         root: PathBuf,
+        only: Option<Vec<ReportRow>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.report_request += 1;
         let id = self.report_request;
+        let selected_only = only.is_some();
         let request = Arc::new(());
         let ticket = Arc::downgrade(&request);
         let scheduler = self.scheduler.clone();
@@ -3029,6 +3123,7 @@ impl Shell {
             focus: focus.clone(),
             scroll: UniformListScrollHandle::new(),
             comparison: None,
+            selected_only,
             compare_open: false,
             manifest_input: None,
             manifest_error: None,
@@ -3037,23 +3132,54 @@ impl Shell {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let walked = loop {
-                let walk_project = project.clone();
-                let worker = ticket.clone();
-                let walk_root = root.clone();
-                let walk = scheduler.submit(
-                    Priority::Low,
-                    Some(format!("report-walk:{id}")),
-                    move |cancel| {
-                        walk_project.walk_from(&walk_root, || {
-                            worker.strong_count() == 0 || cancel.is_cancelled()
-                        })
-                    },
-                );
-                match walk.await {
-                    Ok(walked) => break walked,
-                    Err(_) if ticket.strong_count() > 0 => continue,
-                    Err(_) => return,
+            let (rows, unreadable) = match only {
+                Some(rows) => (rows, 0),
+                None => {
+                    let walked = loop {
+                        let walk_project = project.clone();
+                        let worker = ticket.clone();
+                        let walk_root = root.clone();
+                        let walk = scheduler.submit(
+                            Priority::Low,
+                            Some(format!("report-walk:{id}")),
+                            move |cancel| {
+                                walk_project.walk_from(&walk_root, || {
+                                    worker.strong_count() == 0 || cancel.is_cancelled()
+                                })
+                            },
+                        );
+                        match walk.await {
+                            Ok(walked) => break walked,
+                            Err(_) if ticket.strong_count() > 0 => continue,
+                            Err(_) => return,
+                        }
+                    };
+                    match walked {
+                        Ok(walk) => (
+                            walk.entries
+                                .into_iter()
+                                .filter(|entry| entry.kind == EntryKind::File)
+                                .map(|entry| ReportRow {
+                                    path: entry.relative,
+                                    bytes: entry.bytes,
+                                    digest: None,
+                                })
+                                .collect(),
+                            walk.unreadable.len(),
+                        ),
+                        Err(error) => {
+                            let _ = this.update(cx, |shell, cx| {
+                                if let Some(report) =
+                                    shell.report.as_mut().filter(|report| report.id == id)
+                                {
+                                    report.error = Some(read_reason(&error));
+                                    report.running = None;
+                                    cx.notify();
+                                }
+                            });
+                            return;
+                        }
+                    }
                 }
             };
             let mut files = Vec::new();
@@ -3063,29 +3189,10 @@ impl Shell {
                     wanted = false;
                     return;
                 };
-                match walked {
-                    Ok(walk) => {
-                        report.unreadable = walk.unreadable.len();
-                        report.rows = walk
-                            .entries
-                            .into_iter()
-                            .filter(|entry| entry.kind == EntryKind::File)
-                            .map(|entry| ReportRow {
-                                path: entry.relative,
-                                bytes: entry.bytes,
-                                digest: None,
-                            })
-                            .collect();
-                        files = report.rows.iter().map(|row| row.path.clone()).collect();
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        report.error = Some(read_reason(&error));
-                        report.running = None;
-                        wanted = false;
-                        cx.notify();
-                    }
-                }
+                report.unreadable = unreadable;
+                report.rows = rows;
+                files = report.rows.iter().map(|row| row.path.clone()).collect();
+                cx.notify();
             });
             if applied.is_err() || !wanted {
                 return;
@@ -3319,13 +3426,26 @@ impl Shell {
     }
 
     pub fn retry_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.report.as_ref().map(|report| report.root.clone()) else {
+        let Some((root, only)) = self.report.as_ref().map(|report| {
+            let only: Option<Vec<ReportRow>> = report.selected_only.then(|| {
+                report
+                    .rows
+                    .iter()
+                    .map(|row| ReportRow {
+                        path: row.path.clone(),
+                        bytes: row.bytes,
+                        digest: None,
+                    })
+                    .collect()
+            });
+            (report.root.clone(), only)
+        }) else {
             return;
         };
         let Some(project) = self.project.clone() else {
             return;
         };
-        self.start_report(project, root, window, cx);
+        self.start_report(project, root, only, window, cx);
     }
 
     /// Requests every chunk the view could show from its top row.
@@ -3714,6 +3834,153 @@ impl Shell {
         Some(index)
     }
 
+    /// Ctrl+click: adds or removes one row from the selection.
+    pub fn toggle_asset(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
+        self.browser.toggle_selected(index, path);
+        self.read_file_headers(cx);
+    }
+
+    /// Shift+click: extends the selection from the anchor to this row.
+    pub fn extend_asset(&mut self, index: usize, cx: &mut Context<Self>) -> Option<usize> {
+        self.browser.extend_selected(index);
+        self.read_file_headers(cx);
+        self.browser.selected_index()
+    }
+
+    /// Shift+Up/Down: moves the lead while the range stays anchored.
+    pub fn shift_asset(&mut self, down: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let index = self.browser.selected_index()?;
+        let last = self.browser.visible_len().checked_sub(1)?;
+        let next = if down {
+            (index + 1).min(last)
+        } else {
+            index.saturating_sub(1)
+        };
+        self.browser.extend_selected(next);
+        self.read_file_headers(cx);
+        Some(next)
+    }
+
+    /// Ctrl+A in the asset list: selects every visible row.
+    pub fn select_all_assets(&mut self, cx: &mut Context<Self>) {
+        self.browser.select_all_visible();
+        self.read_file_headers(cx);
+    }
+
+    /// Copies every selected relative path, one per line.
+    pub fn copy_selected_paths(&mut self, cx: &mut Context<Self>) {
+        let paths = self.browser.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let text = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.feedback = Feedback::Text(tf(
+            "status.paths_copied",
+            &[("count", &paths.len().to_string())],
+        ));
+        cx.notify();
+    }
+
+    /// Exports the selected files into a chosen folder, preserving their paths
+    /// below the project root. Existing files are skipped, never overwritten.
+    pub fn export_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let files = self
+            .browser
+            .selected_paths()
+            .iter()
+            .filter(|path| {
+                self.browser
+                    .rows()
+                    .iter()
+                    .any(|entry| &entry.relative == *path && entry.kind == EntryKind::File)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            return;
+        }
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t("dialog.export_folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let base = match dialog.await {
+                Ok(Ok(Some(mut paths))) => match paths.pop() {
+                    Some(path) => path,
+                    None => return,
+                },
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.feedback = Feedback::error(tf(
+                            "error.open_picker",
+                            &[("reason", &error.to_string())],
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut written = 0usize;
+                    let mut skipped = 0usize;
+                    let mut failed = 0usize;
+                    let mut reason = None;
+                    for relative in files {
+                        match project.export_asset(&relative, &base.join(&relative)) {
+                            Ok(_) => written += 1,
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                skipped += 1
+                            }
+                            Err(error) => {
+                                failed += 1;
+                                reason.get_or_insert(error);
+                            }
+                        }
+                    }
+                    (written, skipped, failed, reason)
+                })
+                .await;
+            let (written, skipped, failed, reason) = outcome;
+            let _ = this.update(cx, |shell, cx| {
+                shell.feedback = if let Some(error) = reason {
+                    Feedback::error(tf(
+                        "status.export_failed",
+                        &[
+                            ("written", &written.to_string()),
+                            ("skipped", &skipped.to_string()),
+                            ("failed", &failed.to_string()),
+                            ("reason", &read_reason(&error)),
+                        ],
+                    ))
+                } else {
+                    Feedback::Text(tf(
+                        "status.exported",
+                        &[
+                            ("written", &written.to_string()),
+                            ("skipped", &skipped.to_string()),
+                        ],
+                    ))
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Reads the selected file's first bytes and shows its RAGE resource or DDS
     /// texture header in Properties. A non-file selection clears the headers.
     pub fn read_file_headers(&mut self, cx: &mut Context<Self>) {
@@ -3935,6 +4202,125 @@ impl Shell {
             return;
         };
         self.start_texture_preview(project, path, info, window, cx);
+    }
+
+    /// Asks for a destination and writes the prepared DDS without blocking the
+    /// UI. Closing the dialog leaves everything unchanged.
+    fn begin_export(
+        &mut self,
+        suggested_name: String,
+        prepare: impl FnOnce() -> Result<Vec<u8>, ExportFailure> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = self
+            .project
+            .as_ref()
+            .map(|project| project.root.clone())
+            .unwrap_or_default();
+        let dialog = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+        cx.spawn(async move |this, cx| {
+            let destination = match dialog.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.feedback = Feedback::error(tf(
+                            "error.open_picker",
+                            &[("reason", &error.to_string())],
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let write_path = destination.clone();
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = prepare()?;
+                    write_export_file(&write_path, &bytes).map_err(ExportFailure::Read)?;
+                    Ok::<_, ExportFailure>(bytes.len())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.feedback = match written {
+                    Ok(_) => Feedback::Text(tf(
+                        "texture.exported",
+                        &[("path", &destination.display().to_string())],
+                    )),
+                    Err(ExportFailure::TooLarge) => Feedback::error(t("texture.too_large")),
+                    Err(ExportFailure::Read(error)) => Feedback::error(tf(
+                        "texture.export_failed",
+                        &[("reason", &read_reason(&error))],
+                    )),
+                    Err(ExportFailure::Message(reason)) => {
+                        Feedback::error(tf("texture.export_failed", &[("reason", &reason)]))
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Exports the open DDS preview as the original file bytes.
+    pub fn export_texture(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = &self.texture_preview else {
+            return;
+        };
+        let path = preview.path.clone();
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("texture.dds");
+        let suggested = dds_export_name(file_name, "texture");
+        self.begin_export(suggested, move || read_dds_export(&project, &path), cx);
+    }
+
+    /// Exports the selected YTD texture as a DDS with its mip chain.
+    pub fn export_ytd_texture(&mut self, cx: &mut Context<Self>) {
+        let Some((dictionary, index)) = self
+            .ytd
+            .as_ref()
+            .and_then(|surface| Some((surface.dictionary.clone()?, surface.selected?)))
+        else {
+            return;
+        };
+        let name = dictionary
+            .textures
+            .get(index)
+            .map(|texture| texture.name.clone())
+            .unwrap_or_default();
+        self.begin_export(
+            dds_export_name(&name, "texture"),
+            move || dictionary.to_dds(index).map_err(ExportFailure::Message),
+            cx,
+        );
+    }
+
+    /// Exports the selected WTD texture as a DDS.
+    pub fn export_wtd_texture(&mut self, cx: &mut Context<Self>) {
+        let Some((dictionary, index)) = self
+            .wtd
+            .as_ref()
+            .and_then(|surface| Some((surface.dictionary.clone()?, surface.selected?)))
+        else {
+            return;
+        };
+        let name = dictionary
+            .textures
+            .get(index)
+            .map(|texture| texture.name.clone())
+            .unwrap_or_default();
+        self.begin_export(
+            dds_export_name(&name, "texture"),
+            move || dictionary.to_dds(index).map_err(ExportFailure::Message),
+            cx,
+        );
     }
 
     /// Opens the selected `.ytd` as a texture dictionary.
@@ -5140,5 +5526,43 @@ impl Shell {
             window.focus(&self.list_focus, cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::{dds_export_name, read_dds_export, write_export_file};
+    use std::fs;
+    use std::path::Path;
+    use vice_core::Project;
+
+    #[test]
+    fn dds_export_names_stay_inside_the_destination_folder() {
+        assert_eq!(dds_export_name("wall.dds", "texture"), "wall.dds");
+        assert_eq!(dds_export_name("WALL", "texture"), "WALL.dds");
+        assert_eq!(dds_export_name("a/b\\c:d", "texture"), "a_b_c_d.dds");
+        assert_eq!(dds_export_name("   ", "texture"), "texture.dds");
+    }
+
+    #[test]
+    fn exporting_replaces_the_destination_through_a_temporary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("out.dds");
+        fs::write(&destination, "old, longer contents").unwrap();
+        write_export_file(&destination, b"DDS new").unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"DDS new");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_project_texture_exports_its_exact_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let bytes = crate::texture::sample_dxt1();
+        fs::write(project.root.join("wall.dds"), &bytes).unwrap();
+        assert_eq!(
+            read_dds_export(&project, Path::new("wall.dds")).ok(),
+            Some(bytes)
+        );
     }
 }

@@ -15,6 +15,32 @@ pub struct AssetRange {
 }
 
 impl Project {
+    /// Copies a project file to `destination` without overwriting an existing
+    /// file. The bytes go through a synced temporary file in the destination
+    /// folder and are moved into place with a no-clobber rename.
+    pub fn export_asset(&self, relative: &Path, destination: &Path) -> io::Result<u64> {
+        let (_, file) = self.open_asset_reader(relative)?;
+        let len = regular_metadata(&file)?.len();
+        let parent = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut out = tempfile::NamedTempFile::new_in(parent)?;
+        let copied = io::copy(&mut file.take(len), &mut out)?;
+        if copied != len {
+            return Err(problem(
+                io::ErrorKind::InvalidData,
+                "core.asset_changed",
+                "The asset changed while exporting.",
+            ));
+        }
+        out.as_file().sync_all()?;
+        out.persist_noclobber(destination)
+            .map_err(|error| error.error)?;
+        Ok(copied)
+    }
+
     /// Reads up to `max` bytes of a regular project file starting at `offset`,
     /// through the same checks as hashing. A range past the end comes back empty.
     pub fn read_asset_range(

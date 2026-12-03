@@ -57,7 +57,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 ### Verify
 
 - Use **Up** and **Down** to compare files. Properties updates in place and shows the path, the size with its exact byte count (for example, 682.8 KiB (699,192 bytes)), and the modification time in your local time zone, as File Explorer does.
-- Press **Ctrl+C**, or click **Copy Relative Path**, to copy the selected file's project-relative path. Right-click any row for the same command.
+- Press **Ctrl+C**, or click **Copy Relative Path**, to copy the selected file's project-relative path. Right-click any row for the same command. **Ctrl+click** adds or removes rows, **Shift+click** selects a range, and **Ctrl+A** selects every visible row. With more than one row selected, the context menu copies all paths, hashes only the selected files in a checksum report, or exports the selected files into a chosen folder without overwriting existing ones. The status line shows how many rows are selected.
 - Under **SHA-256**, click **Calculate** to hash the bytes on disk, then **Copy SHA-256** to copy all 64 lowercase hex digits. Selecting another file or refreshing cancels a pending calculation. Use **Recalculate** after an external change.
 - Selecting a RAGE resource file (`RSC7`) adds a **Resource** section to Properties with the resource type version, the uncompressed system and graphics section sizes, the stored body size, and the page flags. Newer Gen9 files (`RSC8`) show their version; VICE does not interpret their size fields. Other files show no Resource section.
 - Click **Compare with Reference** and paste the checksum the mod author published. VICE shows whether the calculated SHA-256 matches. Case, spaces, dashes, and a `sha256:` prefix are ignored. The reference stays while you check other files; press **Esc** or the clear button to remove it.
@@ -67,11 +67,11 @@ The manifest travels with the project. Preferences and recent projects stay on y
 ### Preview textures
 
 - Selecting a DDS file adds a **Texture** section to Properties with its dimensions, format, mip count, and, when present, depth, array layers, and cubemap flag.
-- **Preview Texture** opens the base mip in an explicit centre surface. The image fits the pane without being enlarged past its native size; cubemap faces and array layers are stacked vertically. **Esc** or **Close** returns to the list.
+- **Preview Texture** opens the base mip in an explicit centre surface. The image fits the pane without being enlarged past its native size; cubemap faces and array layers are stacked vertically. **Export DDS** in the surface toolbar saves the original file to a folder you choose. **Esc** or **Close** returns to the list.
 - BC1–BC7 and the uncompressed formats `image_dds` supports are decoded. A texture that cannot be decoded shows the reason and offers **Retry**. Files larger than 128 MiB are not previewed.
 - Standalone `.dds` files are supported. Textures packed inside other RSC7 resources are not decoded yet.
-- Selecting a GTA V Legacy `.ytd` adds a **Texture dictionary** section; **Open Texture Dictionary** lists every texture with its dimensions and format and previews the selected one. Use **Up**/**Down** or click a row; **Esc** or **Close** returns to the list. Only RSC7 version 13 (GTA V Legacy) is supported; RSC8 and other versions show a note. Dictionaries over 256 MiB, or with more than 512 MiB of decompressed data, are refused.
-- Selecting a GTA IV `.wtd` opens the same kind of texture dictionary. VICE reads the RSC5 resource header and its Deflate-compressed system/graphics sections; only Deflate files are supported, not LZX. The base mip of each 2D texture is previewed; cube and volume textures show their metadata but are not decoded. Extract textures from GTA IV RPFs with another tool first.
+- Selecting a GTA V Legacy `.ytd` adds a **Texture dictionary** section; **Open Texture Dictionary** lists every texture with its dimensions and format and previews the selected one. Use **Up**/**Down** or click a row; **Esc** or **Close** returns to the list. Only RSC7 version 13 (GTA V Legacy) is supported; RSC8 and other versions show a note. Dictionaries over 256 MiB, or with more than 512 MiB of decompressed data, are refused. **Export DDS** writes the selected texture, including its mip chain, to a folder you choose.
+- Selecting a GTA IV `.wtd` opens the same kind of texture dictionary. VICE reads the RSC5 resource header and its Deflate-compressed system/graphics sections; only Deflate files are supported, not LZX. The base mip of each 2D texture is previewed; cube and volume textures show their metadata but are not decoded. **Export DDS** saves the selected 2D texture to a folder you choose.
 
 ### Browse archives
 
@@ -97,7 +97,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 ### Edit text
 
 - Double-click a text file, press **Enter** on it, or click **Open as Text**. Files open as tabs. **Back to Assets** returns to the list and keeps your drafts.
-- **Ctrl+S** saves, **Ctrl+W** closes a tab, and **Ctrl+PageUp** / **Ctrl+PageDown** switch tabs. Closing a tab with unsaved edits asks you to save or discard them.
+- **Ctrl+S** saves, **Ctrl+Shift+S** saves every changed tab, **Ctrl+W** closes a tab, and **Ctrl+PageUp** / **Ctrl+PageDown** switch tabs. Closing a tab with unsaved edits asks you to save or discard them.
 - Completions come from language keywords and identifiers already in the file. Press **Tab** to accept a suggestion or **Esc** to dismiss it. With no suggestion, **Tab** indents.
 - **Ctrl+F** opens find in the active file and **Ctrl+H** opens it with replace. The bar shows the match count, previous/next, match case, whole-word and regular-expression toggles, **Replace**, and **Replace All**. **Ctrl+L** limits the search to the current selection; **Alt+Enter** selects every match; in the replace field, **Ctrl+Enter** runs Replace All. **Up** and **Down** in the find field recall earlier queries. **Enter** moves to the next match, **Shift+Enter** to the previous, and **Esc** closes it. Invalid regular expressions stay in the bar with the reason. Regex replacements expand `$1` and `${name}` capture groups; literal and whole-word replacements are literal. Replace controls stay hidden while Edit Mode is off.
 - JSON, TOML, Lua, YAML, and XML are highlighted. Files such as GTA V's `.meta` use the XML grammar.

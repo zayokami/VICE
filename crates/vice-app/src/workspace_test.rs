@@ -1,9 +1,9 @@
 use crate::shell::{Feedback, Page, Shell};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, ElementId, Entity, Focusable, MouseButton,
+    AnyWindowHandle, App, AppContext, Bounds, ElementId, Entity, Focusable, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, Point, TestAppContext, VisualTestContext, Window, WindowBounds,
     WindowOptions, point, px, size,
-    test::{TestEventExt, TestWindowExt},
+    test::{ClickOptions, TestEventExt, TestWindowExt},
 };
 use std::{fs, path::Path};
 use tempfile::tempdir;
@@ -3465,4 +3465,124 @@ fn leaving_a_clean_project_removes_its_recovery_checkpoint(cx: &mut TestAppConte
     assert!(checkpoint.is_file());
     shell.update(cx, |shell, cx| shell.close(cx));
     assert!(!checkpoint.exists());
+}
+
+#[gpui_kit::test]
+fn shift_and_ctrl_clicks_build_and_trim_the_asset_selection(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 4);
+    let row = |index: usize| {
+        ElementId::Path(
+            Path::new(&format!("assets/shot-{index:02}.dat"))
+                .to_owned()
+                .into(),
+        )
+    };
+    let shift = ClickOptions::new().with_modifiers(Modifiers {
+        shift: true,
+        ..Default::default()
+    });
+    let control = ClickOptions::new().with_modifiers(Modifiers {
+        control: true,
+        ..Default::default()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(row(0), cx);
+        window.click_with_options(row(2), shift, cx);
+    })
+    .unwrap();
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.browser.selected_count()),
+        3
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.click_with_options(row(1), control, cx);
+    })
+    .unwrap();
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.browser.selected_count()),
+        2
+    );
+    cx.update_window(handle, |_, window, cx| window.press("ctrl-a", cx))
+        .unwrap();
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.browser.selected_count()),
+        4
+    );
+    cx.update_window(handle, |_, window, cx| window.press("ctrl-c", cx))
+        .unwrap();
+    let copied = cx
+        .read(|cx| cx.read_from_clipboard().unwrap().text())
+        .unwrap();
+    assert_eq!(
+        copied.replace('\\', "/"),
+        "assets/shot-00.dat\nassets/shot-01.dat\nassets/shot-02.dat\nassets/shot-03.dat"
+    );
+}
+
+#[gpui_kit::test]
+fn exporting_selected_assets_writes_them_under_the_chosen_folder(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 2);
+    let control = ClickOptions::new().with_modifiers(Modifiers {
+        control: true,
+        ..Default::default()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(ElementId::Path(Path::new("assets/shot-00.dat").into()), cx);
+        window.click_with_options(
+            ElementId::Path(Path::new("assets/shot-01.dat").into()),
+            control,
+            cx,
+        );
+    })
+    .unwrap();
+    let destination = temp.path().join("exported");
+    shell.update(cx, |shell, cx| shell.export_selected(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![destination.clone()]));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(destination.join("assets/shot-00.dat")).unwrap(),
+        b"asset"
+    );
+    assert_eq!(
+        fs::read(destination.join("assets/shot-01.dat")).unwrap(),
+        b"asset"
+    );
+}
+
+#[gpui_kit::test]
+fn checksum_selected_hashes_only_the_selected_files(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 3);
+    let control = ClickOptions::new().with_modifiers(Modifiers {
+        control: true,
+        ..Default::default()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(ElementId::Path(Path::new("assets/shot-00.dat").into()), cx);
+        window.click_with_options(
+            ElementId::Path(Path::new("assets/shot-02.dat").into()),
+            control,
+            cx,
+        );
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.report_selected(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let report = shell.read(cx).report.as_ref().expect("the report");
+        assert_eq!(report.done, 2);
+        assert_eq!(report.rows.len(), 2);
+        assert_eq!(report.rows[0].path, Path::new("assets/shot-00.dat"));
+        assert_eq!(report.rows[1].path, Path::new("assets/shot-02.dat"));
+        assert!(report.rows.iter().all(|row| row.digest.is_some()));
+    });
 }

@@ -102,6 +102,33 @@ fn reads_ranges_of_a_file_and_returns_nothing_past_the_end() {
 }
 
 #[test]
+fn exports_bytes_without_overwriting_and_rejects_traversal() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    let (temp, project) = fixture(&bytes);
+    let output = temp.path().join("out/export.bin");
+    assert_eq!(
+        project.export_asset(Path::new(ASSET), &output).unwrap(),
+        bytes.len() as u64
+    );
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+    assert_eq!(
+        project
+            .export_asset(Path::new(ASSET), &output)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+    assert_eq!(
+        project
+            .export_asset(Path::new("../x"), &temp.path().join("x.bin"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn hashes_a_readonly_hard_link_without_changing_either_name() {
     let bytes: Vec<u8> = (0..=255).collect();
     let (temp, project) = fixture(&bytes);

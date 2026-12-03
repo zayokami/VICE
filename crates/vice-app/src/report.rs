@@ -36,6 +36,8 @@ pub struct ChecksumReport {
     pub focus: FocusHandle,
     pub scroll: UniformListScrollHandle,
     pub comparison: Option<ManifestComparison>,
+    /// This report covers the selected files, not the whole folder.
+    pub selected_only: bool,
     /// The manifest panel is open below the summary.
     pub compare_open: bool,
     /// Kept between openings so the pasted manifest is not lost.
