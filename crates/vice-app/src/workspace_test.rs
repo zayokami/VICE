@@ -1132,6 +1132,100 @@ fn archive_extracts_a_selected_file_into_the_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn archive_filter_narrows_entries_without_touching_the_archive(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-filter", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.input("ytd", cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        assert_eq!(surface.query, "ytd");
+        assert_eq!(surface.visible.len(), 1);
+        assert_eq!(
+            surface.archive.as_ref().unwrap().entries[surface.visible[0]].name,
+            "tex.ytd"
+        );
+    });
+    view.update(|window, cx| window.click("close-archive-filter", cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        assert!(surface.query.is_empty());
+        assert_eq!(surface.visible.len(), 3);
+    });
+}
+
+#[gpui_kit::test]
+fn archive_extracts_every_file_in_the_folder(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-extract-all", cx));
+    cx.run_until_parked();
+
+    let root = temp.path().join("demo");
+    assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello");
+    assert_eq!(
+        fs::read(root.join("folder/inner.bin")).unwrap(),
+        b"compressed data"
+    );
+    // The fixture's resource entry is synthetic, so it fails on its own and the
+    // rest of the batch still lands.
+    assert!(!root.join("tex.ytd").exists());
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(matches!(shell.feedback, Feedback::Text(_)));
+        assert!(!shell.extract_all_running);
+    });
+
+    // Running it again never overwrites what is already there.
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-extract-all", cx));
+    cx.run_until_parked();
+    assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello");
+    assert_eq!(
+        fs::read(root.join("folder/inner.bin")).unwrap(),
+        b"compressed data"
+    );
+}
+
+#[gpui_kit::test]
 fn selecting_a_gta_iv_rpf_opens_its_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);
@@ -2946,6 +3040,46 @@ fn a_cyberleek_hit_opens_the_busted_notice(cx: &mut TestAppContext) {
     let mut view = VisualTestContext::from_window(handle, cx);
     view.update(|window, cx| window.render_frame(cx));
     assert!(view.debug_bounds("busted").is_some());
+}
+
+#[gpui_kit::test]
+fn the_leak_scan_runs_only_for_gta_vi_projects(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let other = Project::create_for_game(&temp.path().join("other"), Game::GtaVLegacy).unwrap();
+    let gta_vi = Project::create_for_game(&temp.path().join("six"), Game::GtaVi).unwrap();
+    let mut build = b"XEX2".to_vec();
+    build.extend(
+        "Grand Theft Auto VI"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    build.resize(4096, 0);
+    fs::write(other.root.join("default.xex"), &build).unwrap();
+    fs::write(gta_vi.root.join("default.xex"), &build).unwrap();
+
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        let path = other.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(
+            shell.project.as_ref().map(|project| project.game),
+            Some(Game::GtaVLegacy)
+        );
+        assert!(shell.wanted_level.is_none());
+    });
+
+    cx.update_window(handle, |_, _, cx| {
+        let path = gta_vi.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| assert!(shell.read(cx).wanted_level.is_some()));
 }
 
 #[gpui_kit::test]

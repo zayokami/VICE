@@ -12,6 +12,7 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1"
 gpui-kit = { version = "=0.11.0", features = ["tree-sitter-html", "tree-sitter-lua", "tree-sitter-toml", "tree-sitter-yaml"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }
 lsp-types = "0.97"
 serde = { version = "1", features = ["derive"] }

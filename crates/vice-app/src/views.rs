@@ -1549,6 +1549,7 @@ impl Shell {
             });
         let feedback = match &self.feedback {
             Feedback::Status(key) => t(key),
+            Feedback::Text(text) => text.clone(),
             _ if self.project.is_none() => t("status.no_project"),
             _ => activity.unwrap_or_default(),
         };
@@ -2692,7 +2693,11 @@ impl Render for Shell {
             })
             .track_focus(&self.focus)
             .on_action(cx.listener(|shell, _: &FilterAssets, window, cx| {
-                shell.focus_asset_filter(window, cx)
+                if shell.rpf.is_some() {
+                    shell.focus_archive_filter(window, cx)
+                } else {
+                    shell.focus_asset_filter(window, cx)
+                }
             }))
             .on_action(
                 cx.listener(|shell, _: &SearchProject, window, cx| shell.open_search(window, cx)),

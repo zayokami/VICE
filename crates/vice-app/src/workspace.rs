@@ -1796,6 +1796,10 @@ impl Shell {
             .map(|archive| rpf::inner_path(archive, surface.current))
             .unwrap_or_else(|| "/".into());
         let count = surface.visible.len();
+        let total = archive
+            .map(|archive| rpf::sorted_children(archive, surface.current).len())
+            .unwrap_or(0);
+        let filtering = !surface.query.trim().is_empty();
         let encryption = archive
             .map(|archive| rpf::encryption_name(archive.header.encryption))
             .unwrap_or_else(|| "—".into());
@@ -1816,14 +1820,21 @@ impl Shell {
                 div()
                     .id("rpf-count")
                     .debug_selector(|| "rpf-count".into())
-                    .child(tf(
-                        if count == 1 {
-                            "rpf.count_one"
-                        } else {
-                            "rpf.count_many"
-                        },
-                        &[("count", &count.to_string())],
-                    )),
+                    .child(if filtering {
+                        tf(
+                            "rpf.count_filtered",
+                            &[("count", &count.to_string()), ("total", &total.to_string())],
+                        )
+                    } else {
+                        tf(
+                            if count == 1 {
+                                "rpf.count_one"
+                            } else {
+                                "rpf.count_many"
+                            },
+                            &[("count", &count.to_string())],
+                        )
+                    }),
             )
             .child(div().child(tf("rpf.encryption", &[("encryption", encryption.as_str())])));
         let rows = (!surface.visible.is_empty()).then(|| {
@@ -1970,6 +1981,26 @@ impl Shell {
                             .h(px(size::BUTTON))
                             .px(px(8.)),
                         )
+                        .child(
+                            action("rpf-filter", t("rpf.filter"), cx, |shell, window, cx| {
+                                shell.focus_archive_filter(window, cx)
+                            })
+                            .icon(Icon::new(IconName::Search).with_size(px(size::ICON_SMALL)))
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.)),
+                        )
+                        .child(
+                            action(
+                                "rpf-extract-all",
+                                t("rpf.extract_all"),
+                                cx,
+                                |shell, _, cx| shell.extract_archive_folder(cx),
+                            )
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.)),
+                        )
                         .child(meta(inner.clone()).min_w_0().truncate()),
                 )
                 .when(surface.visible.is_empty(), |body| {
@@ -2013,6 +2044,38 @@ impl Shell {
                     )),
             )
             .child(summary)
+            .when_some(self.archive_filter.as_ref(), |panel, filter| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(size::TOOLBAR))
+                        .pl(px(size::PANE_X))
+                        .pr(px(4.))
+                        .border_b_1()
+                        .border_color(ink.line)
+                        .on_action(cx.listener(|shell, _: &Escape, window, cx| {
+                            shell.close_archive_filter(window, cx)
+                        }))
+                        .child(
+                            Input::new(&filter.input)
+                                .id("archive-filter-input")
+                                .aria_label(t("rpf.filter_label"))
+                                .small()
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(utility(
+                            "close-archive-filter",
+                            IconName::Close,
+                            t("rpf.filter_close"),
+                            cx,
+                            |shell, window, cx| shell.close_archive_filter(window, cx),
+                        )),
+                )
+            })
             .child(
                 div()
                     .id("rpf-focus")
@@ -2047,7 +2110,13 @@ impl Shell {
                                 }
                             }
                             "backspace" => shell.archive_up(cx),
-                            "escape" => shell.close_archive(window, cx),
+                            "escape" => {
+                                if shell.archive_filter.is_some() {
+                                    shell.close_archive_filter(window, cx);
+                                } else {
+                                    shell.close_archive(window, cx);
+                                }
+                            }
                             _ => return,
                         }
                         cx.stop_propagation();

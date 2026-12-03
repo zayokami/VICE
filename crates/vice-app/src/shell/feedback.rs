@@ -10,6 +10,8 @@ pub(crate) enum Feedback {
     Idle,
     /// A translation key; the status line words it in the current language.
     Status(&'static str),
+    /// Already-localized text for messages that carry counts or paths.
+    Text(String),
     Error {
         message: String,
         recovery: Recovery,

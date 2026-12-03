@@ -108,6 +108,53 @@ fn extract_error_text(error: ExtractError) -> String {
     }
 }
 
+struct ExtractAllSummary {
+    written: usize,
+    skipped: usize,
+    failed: usize,
+    cancelled: bool,
+}
+
+/// Reads, prepares, and atomically writes one archive entry. The temporary file
+/// lives beside the target so a crash never leaves a truncated final file.
+fn write_archive_entry(
+    project: &Project,
+    source: &Path,
+    target: &Path,
+    version: u32,
+    spec: &rpf::RpfExtractSpec,
+    cancel: &CancelToken,
+) -> Result<(), ExtractError> {
+    let range = project
+        .read_asset_range(source, spec.offset, spec.stored_size as usize)
+        .map_err(ExtractError::Read)?;
+    if range.bytes.len() < spec.stored_size as usize {
+        return Err(ExtractError::Failed("the entry data is incomplete".into()));
+    }
+    if cancel.is_cancelled() {
+        return Err(ExtractError::Failed("the extraction was cancelled".into()));
+    }
+    let data = rpf::prepare_extracted(spec, &range.bytes, version).map_err(ExtractError::Failed)?;
+    if cancel.is_cancelled() {
+        return Err(ExtractError::Failed("the extraction was cancelled".into()));
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(ExtractError::Write)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".vice-extract-")
+        .tempfile_in(parent)
+        .map_err(ExtractError::Write)?;
+    file.write_all(&data).map_err(ExtractError::Write)?;
+    file.as_file().sync_all().map_err(ExtractError::Write)?;
+    match file.persist_noclobber(target) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(ExtractError::Exists)
+        }
+        Err(error) => Err(ExtractError::Write(error.error)),
+    }
+}
+
 enum WtdLoadError {
     Read(std::io::Error),
     TooLarge,
@@ -387,6 +434,7 @@ pub struct Shell {
     pub project: Option<Project>,
     pub browser: Browser,
     pub asset_filter: Option<AssetFilterInput>,
+    pub archive_filter: Option<AssetFilterInput>,
     pub sha_reference: Option<ReferenceInput>,
     pub search: Option<ProjectSearch>,
     pub search_index: Option<SearchIndex>,
@@ -402,6 +450,7 @@ pub struct Shell {
     pub new_project: Option<NewProjectDialog>,
     pub rpf: Option<RpfSurface>,
     rpf_request: u64,
+    pub(crate) extract_all_running: bool,
     pub wtd: Option<WtdSurface>,
     wtd_request: u64,
     pub sponsor_open: bool,
@@ -465,6 +514,8 @@ impl Shell {
         self.scheduler.cancel_prefix("hex:");
         self.scheduler.cancel_prefix("text-open:");
         self.scheduler.cancel_key("archive-read");
+        self.scheduler.cancel_key("extract-all");
+        self.scheduler.cancel_prefix("extract:");
     }
 
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -581,6 +632,7 @@ impl Shell {
             project: None,
             browser: Browser::default(),
             asset_filter: None,
+            archive_filter: None,
             sha_reference: None,
             search: None,
             search_index: None,
@@ -596,6 +648,7 @@ impl Shell {
             new_project: None,
             rpf: None,
             rpf_request: 0,
+            extract_all_running: false,
             wtd: None,
             wtd_request: 0,
             sponsor_open: false,
@@ -1457,14 +1510,14 @@ impl Shell {
 
     /// Runs the plate check for a GTA VI project against the most-wanted list.
     pub fn run_plate_check(&mut self, cx: &mut Context<Self>) {
-        self.apb_serial += 1;
-        let apb_ticket = self.apb_serial;
         let Some(project) = self.project.clone() else {
             return;
         };
         if project.game != Game::GtaVi || self.wanted_level.is_some() {
             return;
         }
+        self.apb_serial += 1;
+        let apb_ticket = self.apb_serial;
         let jurisdiction_id = project.id;
         let scheduler = self.scheduler.clone();
         cx.spawn(async move |this, cx| {
@@ -1564,6 +1617,7 @@ impl Shell {
         self.generation += 1;
         self.browser = Browser::default();
         self.asset_filter = None;
+        self.archive_filter = None;
         self.search = None;
         self.search_index = None;
         self.hex = None;
@@ -2508,6 +2562,66 @@ impl Shell {
         window.focus(&self.list_focus, cx);
     }
 
+    pub fn focus_archive_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rpf.is_none() {
+            return;
+        }
+        let filter = self.archive_filter.get_or_insert_with(|| {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(t("rpf.filter_placeholder")));
+            let events =
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    |shell, input, event, window, cx| match event {
+                        InputEvent::Change => {
+                            shell.apply_archive_filter(&input.read(cx).value(), cx)
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            if let Some(surface) = &shell.rpf {
+                                window.focus(&surface.focus, cx);
+                            }
+                        }
+                        _ => {}
+                    },
+                );
+            AssetFilterInput {
+                input,
+                _events: events,
+            }
+        });
+        window.focus(&filter.input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn apply_archive_filter(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(surface) = &self.rpf else {
+            return;
+        };
+        let Some(archive) = &surface.archive else {
+            return;
+        };
+        let previous = surface
+            .selected
+            .and_then(|index| surface.visible.get(index).copied());
+        let visible = rpf::filtered_children(archive, surface.current, query);
+        let selected = previous.and_then(|entry| visible.iter().position(|index| *index == entry));
+        let surface = self.rpf.as_mut().expect("checked above");
+        surface.query = query.to_owned();
+        surface.visible = visible;
+        surface.selected = selected;
+        surface.scroll = UniformListScrollHandle::new();
+        cx.notify();
+    }
+
+    pub fn close_archive_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.archive_filter = None;
+        self.apply_archive_filter("", cx);
+        if let Some(surface) = &self.rpf {
+            window.focus(&surface.focus, cx);
+        }
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.keep_unsaved_project(cx) {
             return;
@@ -3114,6 +3228,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.cancel_surface_jobs();
+        self.archive_filter = None;
         self.rpf_request += 1;
         let id = self.rpf_request;
         let focus = cx.focus_handle().tab_stop(true);
@@ -3123,6 +3238,7 @@ impl Shell {
             archive: None,
             error: None,
             current: 0,
+            query: String::new(),
             visible: Vec::new(),
             selected: None,
             focus: focus.clone(),
@@ -3290,7 +3406,8 @@ impl Shell {
             return;
         };
         if archive.entries[entry_index].is_dir() {
-            let children = rpf::sorted_children(archive, entry_index);
+            let query = surface.query.clone();
+            let children = rpf::filtered_children(archive, entry_index, &query);
             surface.current = entry_index;
             surface.visible = children;
             surface.selected = None;
@@ -3334,7 +3451,8 @@ impl Shell {
             return;
         };
         let previous = surface.current;
-        let children = rpf::sorted_children(archive, parent);
+        let query = surface.query.clone();
+        let children = rpf::filtered_children(archive, parent, &query);
         let selected = children.iter().position(|index| *index == previous);
         surface.current = parent;
         surface.visible = children;
@@ -3345,6 +3463,9 @@ impl Shell {
 
     pub fn close_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scheduler.cancel_key("archive-read");
+        self.scheduler.cancel_key("extract-all");
+        self.scheduler.cancel_prefix("extract:");
+        self.archive_filter = None;
         self.rpf = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -3420,38 +3541,7 @@ impl Shell {
         let extract = self
             .scheduler
             .submit(Priority::Critical, Some(key), move |cancel| {
-                let range = project
-                    .read_asset_range(&source, spec.offset, spec.stored_size as usize)
-                    .map_err(ExtractError::Read)?;
-                if range.bytes.len() < spec.stored_size as usize {
-                    return Err(ExtractError::Failed("the entry data is incomplete".into()));
-                }
-                if cancel.is_cancelled() {
-                    return Err(ExtractError::Failed("the extraction was cancelled".into()));
-                }
-                let data = rpf::prepare_extracted(&spec, &range.bytes, version)
-                    .map_err(ExtractError::Failed)?;
-                if cancel.is_cancelled() {
-                    return Err(ExtractError::Failed("the extraction was cancelled".into()));
-                }
-                // Write beside the target and move it into place only after the
-                // bytes are on disk, so a crash never leaves a truncated file
-                // that looks like a finished extraction.
-                let parent = target.parent().unwrap_or_else(|| Path::new("."));
-                std::fs::create_dir_all(parent).map_err(ExtractError::Write)?;
-                let mut file = tempfile::Builder::new()
-                    .prefix(".vice-extract-")
-                    .tempfile_in(parent)
-                    .map_err(ExtractError::Write)?;
-                file.write_all(&data).map_err(ExtractError::Write)?;
-                file.as_file().sync_all().map_err(ExtractError::Write)?;
-                match file.persist_noclobber(&target) {
-                    Ok(_) => Ok(()),
-                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        Err(ExtractError::Exists)
-                    }
-                    Err(error) => Err(ExtractError::Write(error.error)),
-                }
+                write_archive_entry(&project, &source, &target, version, &spec, &cancel)
             });
         cx.spawn(async move |this, cx| {
             let result = match extract.await {
@@ -3473,6 +3563,149 @@ impl Shell {
                     shell.feedback = Feedback::error(extract_error_text(error));
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Extracts every readable file in the current archive folder and below.
+    pub fn extract_archive_folder(&mut self, cx: &mut Context<Self>) {
+        if self.extract_all_running {
+            return;
+        }
+        let Some(surface) = &self.rpf else {
+            return;
+        };
+        let Some(archive) = &surface.archive else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let source = surface.path.clone();
+        let version = archive.header.version;
+        let encryption = archive.header.encryption;
+        let mut pending = Vec::new();
+        let mut skipped = 0usize;
+        let mut stack = vec![surface.current];
+        while let Some(directory) = stack.pop() {
+            for index in rpf::sorted_children(archive, directory) {
+                let entry = &archive.entries[index];
+                if entry.is_dir() {
+                    stack.push(index);
+                    continue;
+                }
+                let Some(spec) = entry.extract_spec() else {
+                    skipped += 1;
+                    continue;
+                };
+                let Some(relative) = archive_entry_path(archive, index) else {
+                    skipped += 1;
+                    continue;
+                };
+                let encrypted = spec.encrypted
+                    || (version == rpf::RPF7_MAGIC
+                        && spec.resource
+                        && encryption == rpf::ENCRYPTION_AES
+                        && entry.name.to_ascii_lowercase().ends_with(".ysc"));
+                if encrypted
+                    || u64::from(spec.stored_size) > rpf::MAX_EXTRACT_BYTES
+                    || u64::from(spec.output_size) > rpf::MAX_EXTRACT_BYTES
+                {
+                    skipped += 1;
+                    continue;
+                }
+                if project.root.join(&relative).symlink_metadata().is_ok() {
+                    skipped += 1;
+                    continue;
+                }
+                pending.push((spec, relative));
+            }
+        }
+        if pending.is_empty() {
+            self.feedback = if skipped > 0 {
+                Feedback::Text(tf(
+                    "rpf.extract_all_skipped",
+                    &[("skipped", &skipped.to_string())],
+                ))
+            } else {
+                Feedback::error(t("rpf.extract_all_none"))
+            };
+            cx.notify();
+            return;
+        }
+        let total = pending.len();
+        self.extract_all_running = true;
+        self.feedback = Feedback::Status("rpf.extracting");
+        cx.notify();
+        let extract = self.scheduler.submit(
+            Priority::Critical,
+            Some("extract-all".into()),
+            move |cancel| {
+                let mut summary = ExtractAllSummary {
+                    written: 0,
+                    skipped,
+                    failed: 0,
+                    cancelled: false,
+                };
+                for (spec, relative) in pending {
+                    if cancel.is_cancelled() {
+                        summary.cancelled = true;
+                        break;
+                    }
+                    let target = project.root.join(&relative);
+                    match write_archive_entry(&project, &source, &target, version, &spec, &cancel) {
+                        Ok(()) => summary.written += 1,
+                        Err(ExtractError::Exists) => summary.skipped += 1,
+                        Err(_) => summary.failed += 1,
+                    }
+                }
+                if cancel.is_cancelled() {
+                    summary.cancelled = true;
+                }
+                summary
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = extract.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.extract_all_running = false;
+                match result {
+                    Err(_) => shell.feedback = Feedback::error(t("error.cancelled")),
+                    Ok(summary) => {
+                        let mut message = if summary.cancelled {
+                            tf(
+                                "rpf.extract_all_cancelled",
+                                &[
+                                    ("written", &summary.written.to_string()),
+                                    ("total", &total.to_string()),
+                                    ("skipped", &summary.skipped.to_string()),
+                                ],
+                            )
+                        } else {
+                            tf(
+                                "rpf.extract_all_done",
+                                &[
+                                    ("written", &summary.written.to_string()),
+                                    ("total", &total.to_string()),
+                                    ("skipped", &summary.skipped.to_string()),
+                                ],
+                            )
+                        };
+                        if summary.failed > 0 {
+                            message.push(' ');
+                            message.push_str(&tf(
+                                "rpf.extract_all_failed",
+                                &[("failed", &summary.failed.to_string())],
+                            ));
+                        }
+                        shell.feedback = Feedback::Text(message);
+                        if summary.written > 0 {
+                            shell.refresh(cx);
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();

@@ -731,6 +731,8 @@ pub struct RpfSurface {
     pub error: Option<String>,
     /// Entry index of the directory being shown.
     pub current: usize,
+    /// Lowercase text filter applied to the current folder's names.
+    pub query: String,
     /// Child entry indices, folders first then names.
     pub visible: Vec<usize>,
     /// Index into `visible`.
@@ -755,6 +757,18 @@ pub fn sorted_children(archive: &RpfArchive, directory: usize) -> Vec<usize> {
         (!entry.is_dir(), entry.name.to_lowercase())
     });
     children
+}
+
+/// `sorted_children`, keeping only names that contain `query` regardless of
+/// case. An empty query keeps everything.
+pub fn filtered_children(archive: &RpfArchive, directory: usize, query: &str) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    sorted_children(archive, directory)
+        .into_iter()
+        .filter(|index| {
+            query.is_empty() || archive.entries[*index].name.to_lowercase().contains(&query)
+        })
+        .collect()
 }
 
 /// The path inside the archive from the root to `directory`, with `/`.
