@@ -2405,11 +2405,11 @@ impl Shell {
             loop {
                 let jurisdiction = project.clone();
                 let patrol = scheduler.submit(Priority::High, Some("apb".into()), move |cancel| {
-                    dead_hand::run_plates(&jurisdiction, || cancel.is_cancelled())
+                    dead_hand::run_plates_check(&jurisdiction, || cancel.is_cancelled())
                 });
                 match patrol.await {
-                    Ok(None) => return,
-                    Ok(Some(suspect)) => {
+                    Ok(Ok(None)) => return,
+                    Ok(Ok(Some(suspect))) => {
                         let _ = this.update(cx, |shell, cx| {
                             if shell.apb_serial == apb_ticket
                                 && shell
@@ -2422,7 +2422,7 @@ impl Shell {
                         });
                         return;
                     }
-                    Err(_) => {
+                    Err(_) | Ok(Err(())) => {
                         let still_on_patrol = this
                             .update(cx, |shell, _| {
                                 shell.apb_serial == apb_ticket
@@ -2435,6 +2435,10 @@ impl Shell {
                         if !still_on_patrol {
                             return;
                         }
+                        // An unreadable project is retried, not reported clean.
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(2))
+                            .await;
                     }
                 }
             }
@@ -4196,6 +4200,14 @@ impl Shell {
             .is_some_and(|editor| editor.read(cx).is_dirty(cx))
     }
 
+    /// The manifest defines the project; renaming or deleting it loses the
+    /// only entry point VICE can reopen.
+    fn is_project_manifest(&self, relative: &Path) -> bool {
+        self.project
+            .as_ref()
+            .is_some_and(|project| project.root.join(relative) == project.manifest_path)
+    }
+
     /// Whether a file, or anything below a folder, has an unsaved editor tab.
     fn dirty_editor_covers(&self, cx: &App, target: &Path) -> bool {
         self.editor.as_ref().is_some_and(|editor| {
@@ -4363,6 +4375,11 @@ impl Shell {
         if !matches!(kind, EntryKind::File | EntryKind::Directory) {
             return;
         }
+        if self.is_project_manifest(&relative) {
+            self.feedback = Feedback::error(t("fileops.manifest_locked"));
+            cx.notify();
+            return;
+        }
         if self.dirty_editor_covers(cx, &relative) {
             self.feedback = Feedback::Status("status.save_first");
             cx.notify();
@@ -4496,6 +4513,11 @@ impl Shell {
     /// Opens the delete confirmation for one explicit entry, used by tree rows.
     pub fn open_delete_at(&mut self, relative: PathBuf, kind: EntryKind, cx: &mut Context<Self>) {
         if !matches!(kind, EntryKind::File | EntryKind::Directory) {
+            return;
+        }
+        if self.is_project_manifest(&relative) {
+            self.feedback = Feedback::error(t("fileops.manifest_locked"));
+            cx.notify();
             return;
         }
         if self.dirty_editor_covers(cx, &relative) {

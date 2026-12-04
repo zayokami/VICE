@@ -230,6 +230,7 @@
   "assets.copy_path": "Копировать относительный путь",
   "assets.copy_paths": "Копировать относительные пути ({count})",
   "fileops.rename": "Переименовать…",
+  "fileops.manifest_locked": "Манифест проекта нельзя переименовать или удалить.",
   "fileops.delete": "Удалить…",
   "fileops.new_folder": "Новая папка",
   "fileops.rename_title": "Переименовать",

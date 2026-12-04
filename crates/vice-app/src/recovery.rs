@@ -56,7 +56,11 @@ fn path(root: &Path, project: Uuid) -> PathBuf {
 }
 
 pub fn load(root: &Path, project: Uuid) -> Option<Snapshot> {
-    let bytes = std::fs::read(path(root, project)).ok()?;
+    let path = path(root, project);
+    if std::fs::metadata(&path).ok()?.len() > MAX_RECOVERY_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
     if bytes.len() as u64 > MAX_RECOVERY_BYTES {
         return None;
     }
@@ -94,7 +98,8 @@ pub fn save(root: &Path, project: Uuid, drafts: &[Draft], workspace: &Workspace)
     for draft in drafts.iter().take(MAX_DRAFTS) {
         let next = total.saturating_add(draft.text.len());
         if next > MAX_TEXT_BYTES {
-            break;
+            // Skip this draft instead of dropping every later, smaller draft.
+            continue;
         }
         total = next;
         selected.push(draft.clone());
@@ -102,22 +107,32 @@ pub fn save(root: &Path, project: Uuid, drafts: &[Draft], workspace: &Workspace)
     if selected.is_empty() {
         return clear(root, project);
     }
-    let directory = directory(root);
-    std::fs::create_dir_all(&directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
     let mut open = workspace.open.clone();
     open.truncate(MAX_OPEN_TABS);
-    serde_json::to_writer(
-        &mut file,
-        &File {
-            version: VERSION,
-            drafts: selected,
-            open,
-            active: workspace.active.clone(),
-        },
-    )?;
-    file.as_file().sync_all()?;
-    file.persist(path(root, project))
+    let mut file = File {
+        version: VERSION,
+        drafts: selected,
+        open,
+        active: workspace.active.clone(),
+    };
+    let bytes = loop {
+        let bytes = serde_json::to_vec(&file)?;
+        if bytes.len() as u64 <= MAX_RECOVERY_BYTES {
+            break bytes;
+        }
+        // Escaped text can outgrow the loader's byte cap; drop the last draft
+        // until the serialized checkpoint fits the same limit the reader uses.
+        if file.drafts.pop().is_none() {
+            return clear(root, project);
+        }
+    };
+    let directory = directory(root);
+    std::fs::create_dir_all(&directory)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+    use std::io::Write as _;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path(root, project))
         .map_err(|error| error.error)?;
     Ok(())
 }

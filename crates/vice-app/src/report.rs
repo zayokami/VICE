@@ -254,6 +254,13 @@ mod tests {
         byte.to_string().repeat(64)
     }
 
+    #[test]
+    fn a_utf8_bom_does_not_hide_the_first_manifest_line() {
+        let manifest = parse_manifest(&format!("\u{feff}{}  *file.txt", digest('a')));
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.skipped, 0);
+    }
+
     fn rows() -> Vec<ReportRow> {
         vec![
             ReportRow {

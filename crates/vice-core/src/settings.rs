@@ -150,11 +150,11 @@ impl SettingsStore {
         Ok(record?.data)
     }
 
-    fn write<T: Serialize>(&self, name: &str, value: T) -> io::Result<()> {
+    fn write<T: Serialize + DeserializeOwned>(&self, name: &str, value: T) -> io::Result<()> {
         fs::create_dir_all(&self.0)?;
         // Keep the previous good copy before replacing it. A corrupted file is
         // never allowed to overwrite the last copy that still parses.
-        self.back_up(name);
+        self.back_up::<T>(name);
         let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
         serde_json::to_writer_pretty(
             &mut file,
@@ -170,11 +170,11 @@ impl SettingsStore {
 
     /// Copy the current file to `<name>.bak` when it is still a readable
     /// version-1 record. Backup failures must not block the save itself.
-    fn back_up(&self, name: &str) {
+    fn back_up<T: DeserializeOwned>(&self, name: &str) {
         let Ok(bytes) = fs::read(self.0.join(name)) else {
             return;
         };
-        let Ok(record) = serde_json::from_slice::<Versioned<serde_json::Value>>(&bytes) else {
+        let Ok(record) = serde_json::from_slice::<Versioned<T>>(&bytes) else {
             return;
         };
         if record.version != 1 {
@@ -199,7 +199,8 @@ impl SettingsStore {
                 if matches!(
                     primary.kind(),
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                ) =>
+                ) && crate::problem::Problem::of(&primary)
+                    .is_none_or(|problem| problem.code != "core.storage_version") =>
             {
                 let backup = format!("{name}.bak");
                 // A missing backup is not an empty default: keep the primary
@@ -229,7 +230,7 @@ impl SettingsStore {
         Ok((prefs, recovered))
     }
     pub fn save_preferences(&self, value: &Preferences) -> io::Result<()> {
-        self.write("settings.json", value)
+        self.write("settings.json", value.clone())
     }
     pub fn history(&self) -> io::Result<Vec<Recent>> {
         self.history_recovering().map(|(history, _)| history)
@@ -239,6 +240,6 @@ impl SettingsStore {
         self.read_recovering("history.json")
     }
     pub fn save_history(&self, value: &[Recent]) -> io::Result<()> {
-        self.write("history.json", value)
+        self.write("history.json", value.to_vec())
     }
 }

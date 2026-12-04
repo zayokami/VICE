@@ -41,6 +41,40 @@ fn outside_project() -> io::Error {
     )
 }
 
+/// Renames without replacing a destination that appeared after the check.
+#[cfg(windows)]
+fn rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let source = wide(source);
+    let destination = wide(destination);
+    let ok = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    if destination.symlink_metadata().is_ok() {
+        return Err(problem(
+            io::ErrorKind::AlreadyExists,
+            "core.entry_exists",
+            "An entry with that name already exists.",
+        ));
+    }
+    std::fs::rename(source, destination)
+}
+
 impl Project {
     /// Resolves a project-relative entry for a filesystem operation. Every
     /// component must be a regular name, and no component may be a link.
@@ -77,7 +111,10 @@ impl Project {
         checked_name(new_name)?;
         let destination = source.with_file_name(new_name);
         if destination.symlink_metadata().is_ok() {
-            let same = destination.canonicalize().ok() == source.canonicalize().ok();
+            let same = match (destination.canonicalize(), source.canonicalize()) {
+                (Ok(destination), Ok(source)) => destination == source,
+                _ => false,
+            };
             if !same {
                 return Err(problem(
                     io::ErrorKind::AlreadyExists,
@@ -86,7 +123,7 @@ impl Project {
                 ));
             }
         }
-        std::fs::rename(&source, &destination)?;
+        rename_no_replace(&source, &destination)?;
         Ok(relative.with_file_name(new_name))
     }
 

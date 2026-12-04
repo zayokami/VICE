@@ -230,6 +230,7 @@
   "assets.copy_path": "複製相對路徑",
   "assets.copy_paths": "複製 {count} 個相對路徑",
   "fileops.rename": "重新命名…",
+  "fileops.manifest_locked": "專案清單檔案不能重新命名或刪除。",
   "fileops.delete": "刪除…",
   "fileops.new_folder": "新增資料夾",
   "fileops.rename_title": "重新命名",

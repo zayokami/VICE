@@ -230,6 +230,7 @@
   "assets.copy_path": "Copy Relative Path",
   "assets.copy_paths": "Copy {count} Relative Paths",
   "fileops.rename": "Rename…",
+  "fileops.manifest_locked": "The project manifest cannot be renamed or deleted.",
   "fileops.delete": "Delete…",
   "fileops.new_folder": "New Folder",
   "fileops.rename_title": "Rename",

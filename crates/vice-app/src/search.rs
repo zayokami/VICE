@@ -68,10 +68,13 @@ pub enum SearchHit {
     },
 }
 
-/// Text files larger than this are not searched.
-pub const MAX_CONTENT_BYTES: u64 = 2 * 1024 * 1024;
+/// Text files larger than this are not searched; this matches the editor's
+/// open limit so every content hit can actually be opened.
+pub const MAX_CONTENT_BYTES: u64 = 1024 * 1024;
 /// A single search stops at this many lines.
 pub const MAX_CONTENT_HITS: usize = 1_000;
+/// Name and archive searches stop at this many rows to keep typing responsive.
+pub const MAX_NAME_HITS: usize = 1_000;
 /// Lines shown in a result row are cut to this many characters.
 const PREVIEW_CHARS: usize = 180;
 
@@ -142,11 +145,7 @@ pub fn content_matches(
         if range.len > MAX_CONTENT_BYTES {
             continue;
         }
-        let bytes = range
-            .bytes
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(&range.bytes);
-        let Ok(text) = std::str::from_utf8(bytes) else {
+        let Some(text) = editable_text(&range.bytes) else {
             continue;
         };
         for (line_index, line) in text.lines().enumerate() {
@@ -167,6 +166,28 @@ pub fn content_matches(
         }
     }
     (hits, false)
+}
+
+/// Text that the editor would also accept: UTF-8, no binary control bytes,
+/// and no mixed or lone line endings.
+fn editable_text(bytes: &[u8]) -> Option<&str> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lf = false;
+    let mut crlf = false;
+    let mut iter = bytes.iter().copied().peekable();
+    while let Some(byte) = iter.next() {
+        match byte {
+            b'\r' if iter.peek() == Some(&b'\n') => {
+                iter.next();
+                crlf = true;
+            }
+            b'\r' | 0..=8 | 11..=31 | 127 => return None,
+            b'\n' => lf = true,
+            _ => {}
+        }
+    }
+    (!(lf && crlf)).then_some(text)
 }
 
 fn preview(line: &str) -> String {
@@ -252,6 +273,7 @@ pub fn matches(entries: &[Entry], query: &str) -> Vec<usize> {
             };
             text.to_lowercase().replace('\\', "/").contains(&query)
         })
+        .take(MAX_NAME_HITS)
         .map(|(index, _)| index)
         .collect()
 }
@@ -273,6 +295,9 @@ pub fn archive_matches(index: &ArchiveSearchIndex, query: &str) -> Vec<SearchHit
             };
             if text.contains(&query) {
                 hits.push(SearchHit::Archive { archive, entry });
+                if hits.len() >= MAX_NAME_HITS {
+                    return hits;
+                }
             }
         }
     }

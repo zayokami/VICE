@@ -230,6 +230,7 @@
   "assets.copy_path": "复制相对路径",
   "assets.copy_paths": "复制 {count} 个相对路径",
   "fileops.rename": "重命名…",
+  "fileops.manifest_locked": "项目清单文件不能重命名或删除。",
   "fileops.delete": "删除…",
   "fileops.new_folder": "新建文件夹",
   "fileops.rename_title": "重命名",

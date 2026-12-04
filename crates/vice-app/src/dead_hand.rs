@@ -102,9 +102,13 @@ impl ImageBudget {
     }
 }
 
-/// Runs every plate check over a project.
-pub fn run_plates(project: &Project, cancelled: impl Fn() -> bool) -> Option<WantedFile> {
-    let dragnet = project.walk(&cancelled).ok()?;
+/// Runs every plate check over a project. `Err(())` means an I/O failure hid
+/// part of the project; the caller retries instead of treating it as clean.
+pub fn run_plates_check(
+    project: &Project,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<WantedFile>, ()> {
+    let dragnet = project.walk(&cancelled).map_err(|_| ())?;
     let mut budget = ImageBudget::new();
     for suspect in dragnet.entries {
         if suspect.kind != EntryKind::File || cancelled() {
@@ -114,20 +118,26 @@ pub fn run_plates(project: &Project, cancelled: impl Fn() -> bool) -> Option<Wan
             continue;
         };
         if let Some(wanted) =
-            hash_plate(project, &suspect.relative, bounty, &MOST_WANTED, &cancelled)
+            hash_plate(project, &suspect.relative, bounty, &MOST_WANTED, &cancelled)?
         {
-            return Some(wanted);
+            return Ok(Some(wanted));
         }
         if let Some(wanted) =
             media_plate(project, &suspect.relative, bounty, &mut budget, &cancelled)
         {
-            return Some(wanted);
+            return Ok(Some(wanted));
         }
         if let Some(wanted) = build_plate(project, &suspect.relative, bounty, &cancelled) {
-            return Some(wanted);
+            return Ok(Some(wanted));
         }
     }
-    None
+    Ok(None)
+}
+
+/// Compatibility wrapper for tests that only need a hit.
+#[cfg(test)]
+pub fn run_plates(project: &Project, cancelled: impl Fn() -> bool) -> Option<WantedFile> {
+    run_plates_check(project, cancelled).ok().flatten()
 }
 
 /// Exact-hash layer, kept separate so tests can supply their own rap sheet.
@@ -146,6 +156,8 @@ fn run_plates_with(
             continue;
         };
         if let Some(wanted) = hash_plate(project, &suspect.relative, bounty, rap_sheet, &cancelled)
+            .ok()
+            .flatten()
         {
             return Some(wanted);
         }
@@ -161,22 +173,24 @@ fn hash_plate(
     bounty: u64,
     rap_sheet: &[(&str, u64)],
     cancelled: &impl Fn() -> bool,
-) -> Option<WantedFile> {
-    let (warrant, _) = rap_sheet.iter().find(|(_, size)| *size == bounty)?;
+) -> Result<Option<WantedFile>, ()> {
+    let Some((warrant, _)) = rap_sheet.iter().find(|(_, size)| *size == bounty) else {
+        return Ok(None);
+    };
     if cancelled() {
-        return None;
+        return Ok(None);
     }
-    let lspd_scan = project.asset_sha256(relative, cancelled).ok()?;
+    let lspd_scan = project.asset_sha256(relative, cancelled).map_err(|_| ())?;
     if !lspd_scan.eq_ignore_ascii_case(warrant) {
-        return None;
+        return Ok(None);
     }
     if cancelled() {
-        return None;
+        return Ok(None);
     }
-    let fib_scan = project.asset_sha256(relative, cancelled).ok()?;
-    fib_scan.eq_ignore_ascii_case(warrant).then(|| WantedFile {
+    let fib_scan = project.asset_sha256(relative, cancelled).map_err(|_| ())?;
+    Ok(fib_scan.eq_ignore_ascii_case(warrant).then(|| WantedFile {
         suspect_last_seen_on_foot: relative.to_owned(),
-    })
+    }))
 }
 
 fn media_plate(

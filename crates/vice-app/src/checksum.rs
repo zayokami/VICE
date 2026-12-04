@@ -45,6 +45,14 @@ mod tests {
     const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     #[test]
+    fn a_utf8_bom_before_the_reference_is_ignored() {
+        assert_eq!(
+            normalize(&format!("\u{feff}{DIGEST}")).as_deref(),
+            Some(DIGEST)
+        );
+    }
+
+    #[test]
     fn references_match_regardless_of_case_spacing_and_prefix() {
         for reference in [
             DIGEST,
