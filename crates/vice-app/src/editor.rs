@@ -239,9 +239,8 @@ fn search_pattern(
 fn ranges_from_regex(regex: &Regex, text: &str) -> Vec<std::ops::Range<usize>> {
     let mut matches = Vec::new();
     for found in regex.find_iter(text) {
-        if found.start() == found.end() {
-            continue;
-        }
+        // Zero-length matches are valid for `^`, `$`, `\b`, and `a*`; the
+        // regex iterator advances them, so replacing them terminates.
         matches.push(found.start()..found.end());
         if matches.len() >= MAX_SEARCH_MATCHES {
             break;
@@ -560,6 +559,7 @@ struct DocumentTab {
     document: TextDocument,
     buffer: Entity<EditorState>,
     saved: Rope,
+    saved_crlf: bool,
     committed_dirty: bool,
     error: Option<String>,
     tab_size: TabSize,
@@ -907,34 +907,53 @@ impl Editor {
 
     fn step_search(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_search(cx);
-        let Some((len, current)) = self
+        let Some((matches, current)) = self
             .search
             .as_ref()
-            .map(|search| (search.matches.len(), search.current))
+            .map(|search| (search.matches.clone(), search.current))
         else {
             return;
         };
+        let len = matches.len();
         if len == 0 {
             return;
         }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let next = if forward {
-            current.map_or(0, |index| (index + 1) % len)
-        } else {
-            current.map_or(len - 1, |index| (index + len - 1) % len)
+        let selection = tab.buffer.read(cx).selected_range();
+        let current = current.filter(|index| matches.get(*index) == Some(&selection));
+        let next = match current {
+            Some(index) if forward => (index + 1) % len,
+            Some(index) => (index + len - 1) % len,
+            None if forward => matches
+                .iter()
+                .position(|range| range.start >= selection.end)
+                .unwrap_or(0),
+            None => matches
+                .iter()
+                .rposition(|range| range.end <= selection.start)
+                .unwrap_or(len - 1),
         };
-        let range = self
-            .search
-            .as_ref()
-            .and_then(|search| search.matches.get(next).cloned());
-        if let Some(range) = range {
-            tab.buffer
-                .update(cx, |state, cx| state.set_selected_range(range, cx));
-            if let Some(search) = &mut self.search {
-                search.current = Some(next);
+        let range = matches[next].clone();
+        let unfolded = range.clone();
+        tab.buffer.update(cx, |state, cx| {
+            state.set_selected_range(range, cx);
+            let line = state.cursor_position().line as usize;
+            if let Some(candidate) = state
+                .fold_candidates()
+                .iter()
+                .filter(|candidate| candidate.start_line <= line && line <= candidate.end_line)
+                .min_by_key(|candidate| candidate.end_line - candidate.start_line)
+                .map(|candidate| (candidate.start_line, candidate.end_line))
+                && candidate.0 + 1 < candidate.1
+            {
+                state.unfold_at(lsp_types::Position::new(candidate.0 as u32 + 1, 0), cx);
+                state.set_selected_range(unfolded.clone(), cx);
             }
+        });
+        if let Some(search) = &mut self.search {
+            search.current = Some(next);
         }
         if let Some(search) = &self.search {
             window.focus(&search.query.focus_handle(cx), cx);
@@ -969,11 +988,20 @@ impl Editor {
         };
         let text = tab.buffer.read(cx).text().to_string();
         let expanded = expand_replacement(regex.as_ref(), &text, &range, &replacement);
+        let resume = range.start + expanded.len();
         tab.buffer.update(cx, |state, cx| {
             state.set_selected_range(range, cx);
             state.replace(expanded, window, cx);
         });
         self.apply_search(false, cx);
+        if let Some(search) = &mut self.search {
+            // Continue after the inserted text, so a replacement that still
+            // matches the query cannot grow in place forever.
+            search.current = search
+                .matches
+                .iter()
+                .position(|candidate| candidate.start >= resume);
+        }
         if let Some(search) = &self.search {
             window.focus(&search.replace.focus_handle(cx), cx);
         }
@@ -1456,8 +1484,9 @@ impl Editor {
             cx.notify();
             return;
         }
-        tab.document.set_crlf(!tab.document.crlf());
-        tab.committed_dirty = true;
+        let crlf = !tab.document.crlf();
+        tab.document.set_crlf(crlf);
+        tab.committed_dirty = tab.buffer.read(cx).text() != &tab.saved || crlf != tab.saved_crlf;
         tab.error = None;
         self.focus_active(window, cx);
         cx.notify();
@@ -1558,7 +1587,10 @@ impl Editor {
                 } else if event.keystroke.key == "enter" && event.keystroke.modifiers.alt {
                     this.select_all_matches(window, cx);
                     cx.stop_propagation();
-                } else if event.keystroke.key == "l" && event.keystroke.modifiers.control {
+                } else if event.keystroke.key == "l"
+                    && event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.shift
+                {
                     this.toggle_search_selection(window, cx);
                     cx.stop_propagation();
                 }
@@ -1752,8 +1784,19 @@ impl Editor {
         };
         tab.buffer.update(cx, |state, cx| {
             let last = state.text().lines_len().saturating_sub(1);
+            let line = (line - 1).min(last);
+            if let Some(candidate) = state
+                .fold_candidates()
+                .iter()
+                .filter(|candidate| candidate.start_line <= line && line <= candidate.end_line)
+                .min_by_key(|candidate| candidate.end_line - candidate.start_line)
+                .map(|candidate| (candidate.start_line, candidate.end_line))
+                && candidate.0 + 1 < candidate.1
+            {
+                state.unfold_at(lsp_types::Position::new(candidate.0 as u32 + 1, 0), cx);
+            }
             let position =
-                lsp_types::Position::new((line - 1).min(last) as u32, (column - 1) as u32);
+                lsp_types::Position::new(line as u32, (column - 1).min(u32::MAX as usize) as u32);
             state.set_cursor_position(position, window, cx);
         });
         self.line_prompt = None;
@@ -1773,8 +1816,29 @@ impl Editor {
         };
         tab.buffer.update(cx, |state, cx| {
             let last = state.text().lines_len().saturating_sub(1);
-            let position = lsp_types::Position::new(line.min(last) as u32, column as u32);
-            state.set_cursor_position(position, window, cx);
+            let line = line.min(last);
+            let text = state.text().to_string();
+            let line_text = text.lines().nth(line).unwrap_or("");
+            let mut utf16 = 0usize;
+            let mut chars = 0u32;
+            for character in line_text.chars() {
+                if utf16 >= column {
+                    break;
+                }
+                utf16 += character.len_utf16();
+                chars += 1;
+            }
+            if let Some(candidate) = state
+                .fold_candidates()
+                .iter()
+                .filter(|candidate| candidate.start_line <= line && line <= candidate.end_line)
+                .min_by_key(|candidate| candidate.end_line - candidate.start_line)
+                .map(|candidate| (candidate.start_line, candidate.end_line))
+                && candidate.0 + 1 < candidate.1
+            {
+                state.unfold_at(lsp_types::Position::new(candidate.0 as u32 + 1, 0), cx);
+            }
+            state.set_cursor_position(lsp_types::Position::new(line as u32, chars), window, cx);
         });
         self.focus_active(window, cx);
         cx.notify();
@@ -1965,9 +2029,11 @@ impl Editor {
             }
         });
         let caret = cx.observe(&buffer, |_, _, cx| cx.notify());
+        let saved_crlf = document.crlf();
         self.tabs.push(DocumentTab {
             document,
             saved: Rope::from(saved),
+            saved_crlf,
             buffer,
             committed_dirty: dirty,
             error: None,
@@ -2030,6 +2096,10 @@ impl Editor {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_next = None;
+        self.vertical_cursor = None;
+        self.selection_stack.clear();
+        self.selection_expanded = None;
         if index != self.active {
             if let Some(collection) = self
                 .search
@@ -2101,6 +2171,7 @@ impl Editor {
         match self.project.save_text(&mut tab.document, &text.to_string()) {
             Ok(()) => {
                 tab.saved = text;
+                tab.saved_crlf = tab.document.crlf();
                 tab.committed_dirty = false;
                 tab.error = None;
                 cx.emit(DocumentSaved(tab.document.relative.clone()));
@@ -2145,9 +2216,24 @@ impl Editor {
     }
 
     fn close_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let removed_active = index == self.active;
         self.tabs.remove(index);
         self.tab_titles.take();
         self.confirming = None;
+        if removed_active {
+            // The replacement tab can keep the same numeric index, so clear
+            // the previous tab's search state explicitly.
+            if let Some(collection) = self
+                .search
+                .as_mut()
+                .and_then(|search| search.decorations.take())
+            {
+                collection.clear(cx);
+            }
+            if let Some(search) = &mut self.search {
+                search.scope = None;
+            }
+        }
         if self.has_tabs() {
             if index < self.active {
                 self.active -= 1;

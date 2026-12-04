@@ -172,9 +172,25 @@ fn completion_items(text: &str, offset: usize, language: &str) -> Vec<Completion
             sort_text: Some(word.to_ascii_lowercase()),
             filter_text: Some(word.clone()),
             insert_text: Some(word[prefix.len()..].to_owned()),
+            text_edit: Some(lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
+                range: lsp_types::Range {
+                    start: lsp_position(text, offset - prefix.len()),
+                    end: lsp_position(text, offset),
+                },
+                new_text: word.clone(),
+            })),
             ..Default::default()
         })
         .collect()
+}
+
+/// The editor's LSP positions count characters, not UTF-16 units.
+fn lsp_position(text: &str, offset: usize) -> lsp_types::Position {
+    let before = &text[..offset];
+    let line = before.bytes().filter(|byte| *byte == b'\n').count();
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let character = text[line_start..offset].chars().count();
+    lsp_types::Position::new(line as u32, character as u32)
 }
 
 fn push_completion(
@@ -257,6 +273,12 @@ mod tests {
         assert_eq!(items[1].insert_text.as_deref(), Some("e"));
         assert_eq!(items[2].insert_text.as_deref(), Some("mpet"));
         assert_eq!(items[3].insert_text.as_deref(), Some("stone"));
+        let Some(lsp_types::CompletionTextEdit::Edit(edit)) = &items[3].text_edit else {
+            panic!("expected a replacing edit");
+        };
+        assert_eq!(edit.new_text, "TRUstone");
+        assert_eq!(edit.range.start.character, 0);
+        assert_eq!(edit.range.end.character, 3);
         assert!(completion_items("truck", 1, "json").is_empty());
         assert!(completion_items("truck = ", 8, "json").is_empty());
     }

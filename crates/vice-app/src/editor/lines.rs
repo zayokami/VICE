@@ -71,7 +71,8 @@ pub fn move_up(text: &str, selection: Range<usize>) -> Option<LineEdit> {
 
 pub fn move_down(text: &str, selection: Range<usize>) -> Option<LineEdit> {
     let lines = block(text, &selection);
-    if lines.end == text.len() {
+    if lines.end + 1 >= text.len() {
+        // There is no content line below; a trailing newline alone is not one.
         return None;
     }
     let below = text[lines.end + 1..]
@@ -121,6 +122,10 @@ pub fn delete(text: &str, selection: Range<usize>) -> LineEdit {
 pub fn join(text: &str, selection: Range<usize>) -> Option<LineEdit> {
     let lines = block(text, &selection);
     let single = selection.is_empty() || !text[selection].contains('\n');
+    if single && lines.end + 1 >= text.len() {
+        // Nothing to join below the last content line.
+        return None;
+    }
     let end = if single && lines.end < text.len() {
         text[lines.end + 1..]
             .find('\n')
@@ -315,6 +320,7 @@ mod tests {
         assert_eq!(check("a\nb|b\nc", move_down).as_deref(), Some("a\nc\nb|b"));
         assert_eq!(check("a|\nb", move_up), None);
         assert_eq!(check("a\nb|", move_down), None);
+        assert_eq!(check("a\nb|\n", move_down), None);
         // A selection over two lines moves both; one ending at a line start excludes that line.
         assert_eq!(
             check("x\n[a\nb]\ny", move_up).as_deref(),
@@ -378,6 +384,7 @@ mod tests {
         assert_eq!(check("a|\nb\nc", join).as_deref(), Some("a b|\nc"));
         assert_eq!(check("[a\nb]\nc", join).as_deref(), Some("a b|\nc"));
         assert_eq!(check("a\n[ b\n c]\nd", join).as_deref(), Some("a\nb c|\nd"));
+        assert_eq!(check("  x|\n", join), None);
     }
 
     #[test]
