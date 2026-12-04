@@ -55,6 +55,12 @@ gpui_kit::actions!(
         ShowCompletions,
         FoldAll,
         UnfoldAll,
+        SelectLine,
+        GoToMatchingBracket,
+        ExpandSelection,
+        ShrinkSelection,
+        FindNext,
+        FindPrevious,
         ToggleLineEndings,
     ]
 );
@@ -81,6 +87,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-alt-space", ShowCompletions, Some("ViceEditor")),
         KeyBinding::new("ctrl-k ctrl-0", FoldAll, Some("ViceEditor")),
         KeyBinding::new("ctrl-k ctrl-j", UnfoldAll, Some("ViceEditor")),
+        KeyBinding::new("alt-l", SelectLine, Some("ViceEditor")),
+        KeyBinding::new("ctrl-m", GoToMatchingBracket, Some("ViceEditor")),
+        KeyBinding::new("ctrl-shift-down", ExpandSelection, Some("ViceEditor")),
+        KeyBinding::new("ctrl-shift-up", ShrinkSelection, Some("ViceEditor")),
+        KeyBinding::new("f3", FindNext, Some("ViceEditor")),
+        KeyBinding::new("shift-f3", FindPrevious, Some("ViceEditor")),
         KeyBinding::new("ctrl-shift-l", ToggleLineEndings, Some("ViceEditor")),
     ]);
 }
@@ -341,6 +353,174 @@ fn word_at(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+fn line_start(text: &str, offset: usize) -> usize {
+    let offset = offset.min(text.len());
+    text[..offset].rfind('\n').map_or(0, |index| index + 1)
+}
+
+/// The line containing `offset`, including its trailing newline when present.
+fn line_range_at(text: &str, offset: usize) -> std::ops::Range<usize> {
+    let offset = offset.min(text.len());
+    let start = line_start(text, offset);
+    let end = text[offset..]
+        .find('\n')
+        .map_or(text.len(), |index| offset + index + 1);
+    start..end
+}
+
+/// Every whole line a range touches. A range ending at a line start does not
+/// include that line.
+fn whole_lines(text: &str, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let start = line_start(text, range.start);
+    let last = if range.end > range.start {
+        range.end.saturating_sub(1).min(text.len())
+    } else {
+        range.start.min(text.len())
+    };
+    start..line_range_at(text, last).end
+}
+
+/// Selects the lines a caret or selection touches. Repeating it on a whole-line
+/// selection adds the next line below.
+fn select_line_range(text: &str, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+    if range.is_empty() {
+        return line_range_at(text, range.start);
+    }
+    let whole = whole_lines(text, range);
+    if whole == *range {
+        let end = text[whole.end..]
+            .find('\n')
+            .map_or(text.len(), |index| whole.end + index + 1);
+        whole.start..end
+    } else {
+        whole
+    }
+}
+
+/// Matched bracket pairs, ignoring brackets inside quotes.
+fn bracket_pairs(text: &str) -> Vec<(usize, usize)> {
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut pairs = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => quote = Some(ch),
+            '(' | '[' | '{' => stack.push((ch, index)),
+            ')' | ']' | '}' => {
+                let expected = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    '}' => '{',
+                    _ => unreachable!(),
+                };
+                if let Some(position) = stack.iter().rposition(|(open, _)| *open == expected) {
+                    let (_, start) = stack.remove(position);
+                    pairs.push((start, index));
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
+/// The matching bracket for a bracket at or immediately before `cursor`.
+fn matching_bracket(text: &str, cursor: usize) -> Option<usize> {
+    let pairs = bracket_pairs(text);
+    let find = |offset: usize| {
+        pairs.iter().find_map(|(start, end)| {
+            if *start == offset {
+                Some(*end)
+            } else if *end == offset {
+                Some(*start)
+            } else {
+                None
+            }
+        })
+    };
+    if cursor < text.len()
+        && let Some(found) = find(cursor)
+    {
+        return Some(found);
+    }
+    if cursor > 0 {
+        let previous = text[..cursor].char_indices().next_back()?.0;
+        return find(previous);
+    }
+    None
+}
+
+fn enclosing_pair(text: &str, range: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+    bracket_pairs(text)
+        .into_iter()
+        .filter(|(start, end)| {
+            *start <= range.start
+                && range.end <= end + 1
+                && (*start < range.start || range.end < end + 1)
+        })
+        .min_by_key(|(start, end)| end - start)
+        .map(|(start, end)| start..end + 1)
+}
+
+/// Expands from nothing to a word or line, then outward through enclosing
+/// bracket pairs, whole lines, and finally the document.
+fn expand_range(
+    text: &str,
+    selection: &std::ops::Range<usize>,
+    cursor: usize,
+) -> Option<std::ops::Range<usize>> {
+    if selection.is_empty() {
+        if let Some(word) = word_at(text, cursor) {
+            return Some(word);
+        }
+        let line = line_range_at(text, cursor);
+        return (line.start < line.end).then_some(line);
+    }
+    if let Some(pair) = enclosing_pair(text, selection) {
+        return Some(pair);
+    }
+    let lines = whole_lines(text, selection);
+    if lines != *selection {
+        return Some(lines);
+    }
+    (selection.start > 0 || selection.end < text.len()).then_some(0..text.len())
+}
+
+/// A best-effort step back when the expansion stack has been invalidated.
+fn shrink_range(text: &str, selection: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+    if selection.is_empty() {
+        return None;
+    }
+    if let Some((start, end)) = bracket_pairs(text)
+        .into_iter()
+        .find(|(start, end)| *start == selection.start && end + 1 == selection.end)
+        && start + 1 < end
+    {
+        return Some(start + 1..end);
+    }
+    if let Some(word) = word_at(text, selection.start)
+        && word.start >= selection.start
+        && word.end <= selection.end
+        && word != *selection
+    {
+        return Some(word);
+    }
+    let line = line_range_at(text, selection.start);
+    (line.start >= selection.start && line.end <= selection.end && line != *selection)
+        .then_some(line)
+}
+
 /// The byte offset for a zero-based line and character column, clamping to the
 /// line's length and returning `None` when the line does not exist.
 fn line_column_offset(text: &str, line: usize, column: usize) -> Option<usize> {
@@ -411,6 +591,8 @@ pub struct Editor {
     search_history: Vec<String>,
     select_next: Option<SelectNextState>,
     vertical_cursor: Option<VerticalCursorState>,
+    selection_stack: Vec<std::ops::Range<usize>>,
+    selection_expanded: Option<std::ops::Range<usize>>,
 }
 
 impl EventEmitter<DocumentSaved> for Editor {}
@@ -433,6 +615,8 @@ impl Editor {
             search_history: Vec::new(),
             select_next: None,
             vertical_cursor: None,
+            selection_stack: Vec::new(),
+            selection_expanded: None,
         }
     }
 
@@ -1078,6 +1262,100 @@ impl Editor {
         cx.notify();
     }
 
+    fn select_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
+            return;
+        };
+        let (text, selected) = {
+            let state = buffer.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let range = select_line_range(&text, &selected);
+        buffer.update(cx, |state, cx| state.set_selected_range(range, cx));
+        self.selection_stack.clear();
+        self.selection_expanded = None;
+        window.focus(&buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn goto_matching_bracket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
+            return;
+        };
+        let (text, cursor) = {
+            let state = buffer.read(cx);
+            (state.text().to_string(), state.cursor())
+        };
+        let Some(target) = matching_bracket(&text, cursor) else {
+            return;
+        };
+        buffer.update(cx, |state, cx| state.set_selected_range(target..target, cx));
+        window.focus(&buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn expand_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
+            return;
+        };
+        let (text, selected) = {
+            let state = buffer.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let Some(next) = expand_range(&text, &selected, selected.start) else {
+            return;
+        };
+        self.selection_stack.push(selected);
+        self.selection_expanded = Some(next.clone());
+        buffer.update(cx, |state, cx| state.set_selected_range(next, cx));
+        window.focus(&buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn shrink_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
+            return;
+        };
+        let (text, selected) = {
+            let state = buffer.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let previous = if self.selection_expanded.as_ref() == Some(&selected) {
+            self.selection_stack.pop()
+        } else {
+            None
+        };
+        let Some(target) = previous.or_else(|| shrink_range(&text, &selected)) else {
+            return;
+        };
+        self.selection_expanded = Some(target.clone());
+        buffer.update(cx, |state, cx| state.set_selected_range(target, cx));
+        window.focus(&buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_none() {
+            self.open_search(false, window, cx);
+            if let Some(query) = self.search_history.first().cloned() {
+                if let Some(search) = &self.search {
+                    search
+                        .query
+                        .update(cx, |state, cx| state.set_value(query, window, cx));
+                }
+                self.apply_search(false, cx);
+                // Treat the prefilled query as a fresh search so the first F3
+                // lands on the first (or last) match rather than advancing.
+                if let Some(search) = &mut self.search {
+                    search.current = None;
+                }
+            }
+        } else {
+            self.apply_search(false, cx);
+        }
+        self.step_search(forward, window, cx);
+    }
+
     fn show_completions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only {
             return;
@@ -1567,6 +1845,8 @@ impl Editor {
         let edits = cx.subscribe(&buffer, |this, buffer, event: &InputEditsEvent, cx| {
             this.select_next = None;
             this.vertical_cursor = None;
+            this.selection_stack.clear();
+            this.selection_expanded = None;
             if let Some((_, text)) = event.edits().last()
                 && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.buffer == buffer)
             {
@@ -1878,6 +2158,22 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &ShowCompletions, window, cx| {
                 this.show_completions(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SelectLine, window, cx| this.select_line(window, cx)))
+            .on_action(cx.listener(|this, _: &GoToMatchingBracket, window, cx| {
+                this.goto_matching_bracket(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExpandSelection, window, cx| {
+                this.expand_selection(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShrinkSelection, window, cx| {
+                this.shrink_selection(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &FindNext, window, cx| this.find_step(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FindPrevious, window, cx| this.find_step(false, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &FoldAll, _, cx| this.fold_all(cx)))
             .on_action(cx.listener(|this, _: &UnfoldAll, _, cx| this.unfold_all(cx)))
             .on_action(cx.listener(|this, _: &ToggleLineEndings, window, cx| {
@@ -2646,6 +2942,41 @@ print(a)
         assert_eq!(fs::read_to_string(file).unwrap(), "    true");
     }
 
+    #[test]
+    fn select_line_covers_whole_lines_and_extends_down() {
+        let text = "a\nb\nc\n";
+        let line = super::select_line_range(text, &(2..2));
+        assert_eq!(line, 2..4);
+        assert_eq!(super::select_line_range(text, &line), 2..6);
+        assert_eq!(super::select_line_range("a\nb", &(2..2)), 2..3);
+    }
+
+    #[test]
+    fn bracket_helpers_ignore_quotes_and_find_pairs() {
+        let text = "a (b [c] d) e \"(\"";
+        assert!(super::bracket_pairs(text).contains(&(2, 10)));
+        assert!(super::bracket_pairs(text).contains(&(5, 7)));
+        assert_eq!(super::matching_bracket(text, 2), Some(10));
+        assert_eq!(super::matching_bracket(text, 10), Some(2));
+        assert_eq!(super::matching_bracket(text, 5), Some(7));
+        assert_eq!(super::matching_bracket(text, 12), None);
+    }
+
+    #[test]
+    fn expand_selection_walks_words_brackets_and_lines() {
+        let text = "{\"key\": [1, 2]}\n";
+        let word = super::expand_range(text, &(9..9), 9).unwrap();
+        assert_eq!(word, 9..10);
+        let pair = super::expand_range(text, &word, 9).unwrap();
+        assert_eq!(pair, 8..14);
+        let outer = super::expand_range(text, &pair, 9).unwrap();
+        assert_eq!(outer, 0..15);
+        let line = super::expand_range(text, &outer, 9).unwrap();
+        assert_eq!(line, 0..16);
+        assert_eq!(super::expand_range(text, &line, 9), None);
+        assert_eq!(super::shrink_range(text, &(0..15)), Some(1..14));
+    }
+
     #[gpui_kit::test]
     fn fold_all_and_unfold_all_control_the_display_map(cx: &mut TestAppContext) {
         use gpui_kit::component::input::FoldRange;
@@ -2672,6 +3003,107 @@ print(a)
             window.render_frame(cx);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn alt_l_selects_the_current_line_and_extends_down(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("lines.txt");
+        fs::write(project.root.join(relative), "a\nb\nc\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("down", cx);
+            window.press("alt-l", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .selected_text()
+                .to_string()),
+            "b\n"
+        );
+        cx.update_window(handle, |_, window, cx| window.press("alt-l", cx))
+            .unwrap();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .selected_text()
+                .to_string()),
+            "b\nc\n"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn bracket_jump_and_smart_selection_work(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("brackets.txt");
+        fs::write(project.root.join(relative), "a (b) c").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let buffer = editor.read_with(cx, |editor, _| editor.tabs[0].buffer.clone());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            buffer.update(cx, |state, cx| {
+                state.set_cursor_position(lsp_types::Position::new(0, 2), window, cx)
+            });
+            window.press("ctrl-m", cx);
+            assert_eq!(buffer.read(cx).cursor(), 4);
+            buffer.update(cx, |state, cx| {
+                state.set_cursor_position(lsp_types::Position::new(0, 3), window, cx)
+            });
+            window.press("ctrl-shift-down", cx);
+            assert_eq!(buffer.read(cx).selected_text().to_string(), "b");
+            window.press("ctrl-shift-down", cx);
+            assert_eq!(buffer.read(cx).selected_text().to_string(), "(b)");
+            window.press("ctrl-shift-up", cx);
+            assert_eq!(buffer.read(cx).selected_text().to_string(), "b");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn f3_finds_matches_with_the_last_query(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("words.txt");
+        fs::write(project.root.join(relative), "alpha beta beta\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        editor.update(cx, |editor, _| editor.search_history = vec!["beta".into()]);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("f3", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .selected_text()
+                .to_string()),
+            "beta"
+        );
+        let first = editor.read_with(cx, |editor, cx| {
+            assert_eq!(
+                editor.search.as_ref().and_then(|search| search.current),
+                Some(0)
+            );
+            editor.tabs[0].buffer.read(cx).selected_range().start
+        });
+        cx.update_window(handle, |_, window, cx| window.press("f3", cx))
+            .unwrap();
+        let second = editor.read_with(cx, |editor, cx| {
+            assert_eq!(
+                editor.search.as_ref().and_then(|search| search.current),
+                Some(1)
+            );
+            editor.tabs[0].buffer.read(cx).selected_range().start
+        });
+        assert!(second > first);
     }
 
     #[gpui_kit::test]
