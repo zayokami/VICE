@@ -116,6 +116,35 @@ pub fn delete(text: &str, selection: Range<usize>) -> LineEdit {
     }
 }
 
+/// Joins the selected lines, or the current line and the next one, with single
+/// spaces. Leading and trailing whitespace on each line is dropped.
+pub fn join(text: &str, selection: Range<usize>) -> Option<LineEdit> {
+    let lines = block(text, &selection);
+    let single = selection.is_empty() || !text[selection].contains('\n');
+    let end = if single && lines.end < text.len() {
+        text[lines.end + 1..]
+            .find('\n')
+            .map_or(text.len(), |index| lines.end + 1 + index)
+    } else {
+        lines.end
+    };
+    let joined = text[lines.start..end]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    let caret = lines.start + joined.len();
+    Some(LineEdit {
+        range: lines.start..end,
+        text: joined,
+        selection: caret..caret,
+    })
+}
+
 /// Comments the lines out, or back in when every non-blank line is already commented.
 pub fn toggle_comment(
     text: &str,
@@ -342,6 +371,13 @@ mod tests {
             check("|\n", |t, s| toggle_comment(t, s, CommentStyle::Line("#"))),
             None
         );
+    }
+
+    #[test]
+    fn joined_lines_trim_indentation_and_keep_the_caret() {
+        assert_eq!(check("a|\nb\nc", join).as_deref(), Some("a b|\nc"));
+        assert_eq!(check("[a\nb]\nc", join).as_deref(), Some("a b|\nc"));
+        assert_eq!(check("a\n[ b\n c]\nd", join).as_deref(), Some("a\nb c|\nd"));
     }
 
     #[test]

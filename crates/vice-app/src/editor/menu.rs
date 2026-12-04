@@ -1,9 +1,9 @@
 use super::{
     AddCursorAbove, AddCursorBelow, DeleteLine, DocumentTab, DuplicateLine, Editor,
-    ExpandSelection, FindNext, FindPrevious, FoldAll, GoToLine, GoToMatchingBracket, MoveLineDown,
-    MoveLineUp, SaveAllDocuments, SelectLine, SelectNextOccurrence, ShowCompletions,
-    ShrinkSelection, ToggleComment, ToggleLineEndings, ToggleSoftWrap, ToggleWhitespace, UnfoldAll,
-    lines,
+    ExpandSelection, FindNext, FindPrevious, FoldAll, GoToEnclosingBracket, GoToLine,
+    GoToMatchingBracket, JoinLines, MoveLineDown, MoveLineUp, SaveAllDocuments, SelectLine,
+    SelectNextOccurrence, ShowCompletions, ShrinkSelection, ToggleComment, ToggleFold,
+    ToggleLineEndings, ToggleSoftWrap, ToggleWhitespace, UnfoldAll, lines,
 };
 use crate::i18n::{t, tf};
 use gpui_kit::{
@@ -89,6 +89,12 @@ impl Editor {
                         has_text,
                     )
                     .menu_with_enable(
+                        t("editor.enclosing_bracket"),
+                        Box::new(GoToEnclosingBracket),
+                        has_text,
+                    )
+                    .menu_with_enable(t("editor.join_lines"), Box::new(JoinLines), editable)
+                    .menu_with_enable(
                         t("editor.expand_selection"),
                         Box::new(ExpandSelection),
                         has_text,
@@ -130,6 +136,7 @@ impl Editor {
                     .separator()
                     .menu_with_enable(t("editor.fold_all"), Box::new(FoldAll), has_text)
                     .menu_with_enable(t("editor.unfold_all"), Box::new(UnfoldAll), has_text)
+                    .menu_with_enable(t("editor.toggle_fold"), Box::new(ToggleFold), has_text)
             })
     }
 }

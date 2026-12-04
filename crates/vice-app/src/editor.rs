@@ -57,10 +57,13 @@ gpui_kit::actions!(
         UnfoldAll,
         SelectLine,
         GoToMatchingBracket,
+        GoToEnclosingBracket,
         ExpandSelection,
         ShrinkSelection,
         FindNext,
         FindPrevious,
+        JoinLines,
+        ToggleFold,
         ToggleLineEndings,
     ]
 );
@@ -89,6 +92,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-k ctrl-j", UnfoldAll, Some("ViceEditor")),
         KeyBinding::new("alt-l", SelectLine, Some("ViceEditor")),
         KeyBinding::new("ctrl-m", GoToMatchingBracket, Some("ViceEditor")),
+        KeyBinding::new("ctrl-shift-\\", GoToEnclosingBracket, Some("ViceEditor")),
+        KeyBinding::new("ctrl-shift-j", JoinLines, Some("ViceEditor")),
+        KeyBinding::new("ctrl-k ctrl-l", ToggleFold, Some("ViceEditor")),
         KeyBinding::new("ctrl-shift-down", ExpandSelection, Some("ViceEditor")),
         KeyBinding::new("ctrl-shift-up", ShrinkSelection, Some("ViceEditor")),
         KeyBinding::new("f3", FindNext, Some("ViceEditor")),
@@ -1278,6 +1284,54 @@ impl Editor {
         cx.notify();
     }
 
+    fn join_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.line_command(lines::join, window, cx);
+    }
+
+    fn goto_enclosing_bracket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
+            return;
+        };
+        let (text, selected) = {
+            let state = buffer.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let pair = bracket_pairs(&text)
+            .into_iter()
+            .filter(|(start, end)| *start < selected.start && selected.end < end + 1)
+            .min_by_key(|(start, end)| end - start);
+        let Some((start, _)) = pair else {
+            return;
+        };
+        buffer.update(cx, |state, cx| state.set_selected_range(start..start, cx));
+        window.focus(&buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn toggle_fold(&mut self, cx: &mut Context<Self>) {
+        let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
+            return;
+        };
+        buffer.update(cx, |state, cx| {
+            let line = state.cursor_position().line as usize;
+            let candidate = state
+                .fold_candidates()
+                .iter()
+                .filter(|candidate| candidate.start_line <= line && line <= candidate.end_line)
+                .min_by_key(|candidate| candidate.end_line - candidate.start_line)
+                .map(|candidate| (candidate.start_line, candidate.end_line));
+            let Some((start, end)) = candidate else {
+                return;
+            };
+            let probe = start + 1;
+            if probe < end && state.unfold_at(lsp_types::Position::new(probe as u32, 0), cx) {
+                return;
+            }
+            state.set_folded(start, true, cx);
+        });
+        cx.notify();
+    }
+
     fn goto_matching_bracket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
             return;
@@ -2162,6 +2216,11 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &GoToMatchingBracket, window, cx| {
                 this.goto_matching_bracket(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &GoToEnclosingBracket, window, cx| {
+                this.goto_enclosing_bracket(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &JoinLines, window, cx| this.join_lines(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFold, _, cx| this.toggle_fold(cx)))
             .on_action(cx.listener(|this, _: &ExpandSelection, window, cx| {
                 this.expand_selection(window, cx)
             }))
@@ -3104,6 +3163,62 @@ print(a)
             editor.tabs[0].buffer.read(cx).selected_range().start
         });
         assert!(second > first);
+    }
+
+    #[gpui_kit::test]
+    fn toggle_fold_switches_the_candidate_under_the_caret(cx: &mut TestAppContext) {
+        use gpui_kit::component::input::FoldRange;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("fold.json");
+        fs::write(project.root.join(relative), "{\n  \"a\": 1\n}\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let buffer = editor.read_with(cx, |editor, _| editor.tabs[0].buffer.clone());
+        cx.update_window(handle, |_, window, cx| {
+            buffer.update(cx, |state, cx| {
+                state.apply_highlighter_fold_candidates(vec![FoldRange::new(0, 2)], cx);
+                state.set_cursor_position(lsp_types::Position::new(0, 0), window, cx);
+            });
+            editor.update(cx, |editor, cx| editor.fold_all(cx));
+            editor.update(cx, |editor, cx| editor.toggle_fold(cx));
+            assert!(!buffer.update(cx, |state, cx| {
+                state.unfold_at(lsp_types::Position::new(1, 0), cx)
+            }));
+            editor.update(cx, |editor, cx| editor.toggle_fold(cx));
+            assert!(buffer.update(cx, |state, cx| {
+                state.unfold_at(lsp_types::Position::new(1, 0), cx)
+            }));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enclosing_bracket_and_join_lines_work(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("nested.txt");
+        fs::write(project.root.join(relative), "a (b (c)) d\n  tail").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let buffer = editor.read_with(cx, |editor, _| editor.tabs[0].buffer.clone());
+        cx.update_window(handle, |_, window, cx| {
+            buffer.update(cx, |state, cx| {
+                state.set_cursor_position(lsp_types::Position::new(0, 6), window, cx)
+            });
+            window.press("ctrl-shift-\\", cx);
+            assert_eq!(buffer.read(cx).cursor(), 5);
+            window.press("ctrl-shift-\\", cx);
+            assert_eq!(buffer.read(cx).cursor(), 2);
+            window.press("end", cx);
+            window.press("ctrl-shift-j", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |state, _| state.text().to_string()),
+            "a (b (c)) d tail"
+        );
     }
 
     #[gpui_kit::test]
