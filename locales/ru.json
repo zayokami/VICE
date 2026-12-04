@@ -140,6 +140,7 @@
   "status.renamed": "Переименовано в {path}",
   "status.folder_created": "Создано: {path}",
   "status.deleted": "{path} перемещено в Корзину",
+  "status.search_hit_missing": "Этого результата поиска больше нет.",
   "status.exported": "Экспортировано файлов: {written} · пропущено существующих: {skipped}",
   "status.export_failed": "Экспортировано файлов: {written} · пропущено: {skipped} · ошибок: {failed}. {reason}",
   "status.read_failed": "Не удалось прочитать папку",

@@ -127,6 +127,48 @@ impl Project {
         Ok(relative.with_file_name(new_name))
     }
 
+    /// Creates a project-relative directory one component at a time, refusing
+    /// an existing link in any component. Used before extraction writes.
+    pub fn ensure_directory(&self, relative: &Path) -> io::Result<PathBuf> {
+        if relative.as_os_str().is_empty() {
+            return Err(outside_project());
+        }
+        let mut names = Vec::new();
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(outside_project());
+            };
+            crate::text::platform::check_name(name)?;
+            names.push(name.to_owned());
+        }
+        let mut path = self.text_root()?;
+        if crate::project::is_link(&std::fs::symlink_metadata(&path)?) {
+            return Err(entry_link());
+        }
+        for name in names {
+            path.push(&name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if crate::project::is_link(&metadata) {
+                        return Err(entry_link());
+                    }
+                    if !metadata.is_dir() {
+                        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&path)?;
+                    // Re-check the freshly created component before descending.
+                    if crate::project::is_link(&std::fs::symlink_metadata(&path)?) {
+                        return Err(entry_link());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(path)
+    }
+
     /// Creates a new folder below `parent` (or the project root when empty).
     pub fn create_folder(&self, parent: &Path, name: &str) -> io::Result<PathBuf> {
         checked_name(name)?;

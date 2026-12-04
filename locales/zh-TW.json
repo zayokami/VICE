@@ -140,6 +140,7 @@
   "status.renamed": "已重新命名為 {path}",
   "status.folder_created": "已建立 {path}",
   "status.deleted": "已將 {path} 移至資源回收筒",
+  "status.search_hit_missing": "該搜尋結果已不存在。",
   "status.exported": "已匯出 {written} 個檔案 · 略過 {skipped} 個現有檔案",
   "status.export_failed": "已匯出 {written} 個檔案 · 略過 {skipped} 個 · 失敗 {failed} 個。{reason}",
   "status.read_failed": "無法讀取資料夾",

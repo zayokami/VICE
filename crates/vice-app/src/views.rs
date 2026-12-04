@@ -2846,7 +2846,7 @@ impl Shell {
                                         "delete-confirm",
                                         t("fileops.delete_button"),
                                         cx,
-                                        |shell, _, cx| shell.confirm_delete(cx),
+                                        |shell, window, cx| shell.confirm_delete(window, cx),
                                     )
                                     .danger()
                                     .small()

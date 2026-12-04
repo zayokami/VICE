@@ -19,6 +19,10 @@ const MAX_OPEN_TABS: usize = 32;
 pub struct Draft {
     pub relative: PathBuf,
     pub text: String,
+    /// The disk text the draft was based on, so a file changed after the crash
+    /// is never silently overwritten by Restore.
+    #[serde(default)]
+    pub baseline: String,
     #[serde(default)]
     pub active: bool,
 }
@@ -92,7 +96,23 @@ pub fn load(root: &Path, project: Uuid) -> Option<Snapshot> {
     })
 }
 
+#[cfg(test)]
 pub fn save(root: &Path, project: Uuid, drafts: &[Draft], workspace: &Workspace) -> io::Result<()> {
+    save_cancellable(root, project, drafts, workspace, || false)
+}
+
+/// Saves a checkpoint unless the caller cancels it. Cancellation is checked
+/// before the atomic persist so a clear operation cannot be overwritten.
+pub fn save_cancellable(
+    root: &Path,
+    project: Uuid,
+    drafts: &[Draft],
+    workspace: &Workspace,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<()> {
+    if cancelled() {
+        return Ok(());
+    }
     let mut total = 0usize;
     let mut selected = Vec::new();
     for draft in drafts.iter().take(MAX_DRAFTS) {
@@ -126,12 +146,18 @@ pub fn save(root: &Path, project: Uuid, drafts: &[Draft], workspace: &Workspace)
             return clear(root, project);
         }
     };
+    if cancelled() {
+        return Ok(());
+    }
     let directory = directory(root);
     std::fs::create_dir_all(&directory)?;
     let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
     use std::io::Write as _;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
+    if cancelled() {
+        return Ok(());
+    }
     temp.persist(path(root, project))
         .map_err(|error| error.error)?;
     Ok(())
@@ -159,11 +185,13 @@ mod tests {
                 relative: PathBuf::from("a.txt"),
                 text: "draft a".into(),
                 active: false,
+                baseline: String::new(),
             },
             Draft {
                 relative: PathBuf::from("nested/b.txt"),
                 text: "draft b".into(),
                 active: true,
+                baseline: String::new(),
             },
         ];
         let workspace = Workspace {
@@ -197,6 +225,7 @@ mod tests {
             relative: PathBuf::from("big.txt"),
             text: "x".repeat(2 * 1024 * 1024),
             active: true,
+            baseline: String::new(),
         };
         save(
             root.path(),
@@ -216,6 +245,7 @@ mod tests {
             relative: PathBuf::from("a.txt"),
             text: "draft".into(),
             active: false,
+            baseline: String::new(),
         };
         save(
             root.path(),
@@ -242,6 +272,7 @@ mod tests {
             relative: PathBuf::from("a.txt"),
             text: "draft".into(),
             active: false,
+            baseline: String::new(),
         };
         save(
             root.path(),
@@ -266,6 +297,7 @@ mod tests {
             relative: PathBuf::from("exact.txt"),
             text: "x".repeat(MAX_TEXT_BYTES),
             active: false,
+            baseline: String::new(),
         };
         save(
             root.path(),
@@ -279,6 +311,7 @@ mod tests {
             relative: PathBuf::from("over.txt"),
             text: "x".repeat(MAX_TEXT_BYTES + 1),
             active: false,
+            baseline: String::new(),
         };
         save(
             root.path(),
@@ -310,11 +343,13 @@ mod tests {
             relative: PathBuf::from("small.txt"),
             text: "ok".into(),
             active: false,
+            baseline: String::new(),
         };
         let huge = Draft {
             relative: PathBuf::from("huge.txt"),
             text: "x".repeat(MAX_TEXT_BYTES + 1),
             active: false,
+            baseline: String::new(),
         };
         save(
             root.path(),

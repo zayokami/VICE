@@ -2428,21 +2428,21 @@ impl Shell {
                         .px(px(8.)),
                     );
                 }
-                if archive.is_some_and(|archive| {
-                    archive.header.version == rpf::RPF7_MAGIC && rpf::is_readable(&archive.header)
-                }) {
-                    panel = panel.child(
-                        action(
-                            "rpf-delete-entry",
-                            t("rpf.delete_entry"),
-                            cx,
-                            |shell, _, cx| shell.open_archive_delete_prompt(cx),
-                        )
-                        .small()
-                        .h(px(size::BUTTON))
-                        .px(px(8.)),
-                    );
-                }
+            }
+            if archive.is_some_and(|archive| {
+                archive.header.version == rpf::RPF7_MAGIC && rpf::is_readable(&archive.header)
+            }) {
+                panel = panel.child(
+                    action(
+                        "rpf-delete-entry",
+                        t("rpf.delete_entry"),
+                        cx,
+                        |shell, _, cx| shell.open_archive_delete_prompt(cx),
+                    )
+                    .small()
+                    .h(px(size::BUTTON))
+                    .px(px(8.)),
+                );
             }
             panel
         });

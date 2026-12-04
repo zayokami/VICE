@@ -41,8 +41,9 @@ const MOST_WANTED: [(&str, u64); 5] = [
 /// metadata is not changed by an ordinary re-encode, so this catches copies
 /// whose bytes no longer match.
 const KNOWN_VIDEOS: [(f64, u32, u32); 2] = [(69.001, 2560, 1440), (68.000, 1920, 1080)];
-const VIDEO_DURATION_SLACK: f64 = 0.06;
-const VIDEO_SIZE_SLACK: u32 = 4;
+// Leaked videos are matched at their exact frame size and within one frame of
+// their duration; wider windows caught ordinary 68-second 1080p recordings.
+const VIDEO_DURATION_SLACK: f64 = 0.01;
 
 /// 64-bit dHash and aHash pairs for the three leaked map images, from the same
 /// public research. A small Hamming distance survives re-compression, scaling,
@@ -317,8 +318,8 @@ fn video_plate(
         .iter()
         .any(|(known_duration, known_width, known_height)| {
             (duration - known_duration).abs() <= VIDEO_DURATION_SLACK
-                && width.abs_diff(*known_width) <= VIDEO_SIZE_SLACK
-                && height.abs_diff(*known_height) <= VIDEO_SIZE_SLACK
+                && width == *known_width
+                && height == *known_height
         });
     wanted.then(|| WantedFile {
         suspect_last_seen_on_foot: relative.to_owned(),

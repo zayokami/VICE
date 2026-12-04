@@ -112,6 +112,13 @@ fn editor_text(text: &str) -> io::Result<(String, bool)> {
 }
 
 impl TextDocument {
+    /// Moves an open document to a renamed project-relative path without
+    /// changing its text or baseline.
+    pub fn retarget(&mut self, relative: std::path::PathBuf) {
+        self.relative = relative.clone();
+        self.opened_relative = relative;
+    }
+
     /// Whether the file on disk uses CRLF line endings.
     pub fn crlf(&self) -> bool {
         self.crlf

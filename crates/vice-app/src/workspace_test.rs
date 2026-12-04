@@ -1649,7 +1649,9 @@ fn deleting_an_archive_entry_keeps_a_backup(cx: &mut TestAppContext) {
     view.update(|window, cx| window.click(("rpf-row", 1usize), cx));
     shell.update(cx, |shell, cx| shell.open_archive_delete_prompt(cx));
     assert!(cx.read(|cx| shell.read(cx).delete_prompt.is_some()));
-    shell.update(cx, |shell, cx| shell.confirm_delete(cx));
+    view.update(|window, cx| {
+        shell.update(cx, |shell, cx| shell.confirm_delete(window, cx));
+    });
     cx.run_until_parked();
 
     let archive_path = temp.path().join("demo/assets/pack.rpf");
@@ -3830,6 +3832,7 @@ fn recovered_drafts_open_as_dirty_tabs(cx: &mut TestAppContext) {
             relative: Path::new("draft.txt").to_owned(),
             text: "recovered".into(),
             active: true,
+            baseline: String::new(),
         }],
         &crate::recovery::Workspace::default(),
     )
@@ -3874,6 +3877,7 @@ fn recovered_draft_applies_to_an_already_open_clean_tab(cx: &mut TestAppContext)
             relative: Path::new("draft.txt").to_owned(),
             text: "recovered".into(),
             active: true,
+            baseline: String::new(),
         }],
         &crate::recovery::Workspace::default(),
     )
@@ -3919,6 +3923,7 @@ fn recovered_draft_keeps_a_dirty_open_tab_and_stays_pending(cx: &mut TestAppCont
             relative: Path::new("draft.txt").to_owned(),
             text: "recovered".into(),
             active: true,
+            baseline: String::new(),
         }],
         &crate::recovery::Workspace::default(),
     )
@@ -3958,6 +3963,59 @@ fn recovered_draft_keeps_a_dirty_open_tab_and_stays_pending(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn recovered_draft_is_kept_when_the_file_changed_after_the_crash(cx: &mut TestAppContext) {
+    use crate::recovery::{self, Draft};
+
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+    fs::write(project.root.join("draft.txt"), b"disk").unwrap();
+    recovery::save(
+        &temp.path().join("settings"),
+        project.id,
+        &[Draft {
+            relative: Path::new("draft.txt").to_owned(),
+            text: "recovered".into(),
+            baseline: "disk".into(),
+            active: true,
+        }],
+        &crate::recovery::Workspace::default(),
+    )
+    .unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    fs::write(project.root.join("draft.txt"), b"external").unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("recovery-restore", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(
+            shell
+                .recovery
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.drafts.len() == 1)
+        );
+        if let Some(editor) = &shell.editor {
+            assert_ne!(
+                editor.read(cx).active_text(cx).as_deref(),
+                Some("recovered")
+            );
+        }
+    });
+    assert_eq!(
+        fs::read(project.root.join("draft.txt")).unwrap(),
+        b"external"
+    );
+}
+
+#[gpui_kit::test]
 fn recovery_reopens_the_tabs_that_were_open(cx: &mut TestAppContext) {
     use crate::recovery::{self, Draft, Workspace};
 
@@ -3972,6 +4030,7 @@ fn recovery_reopens_the_tabs_that_were_open(cx: &mut TestAppContext) {
             relative: Path::new("draft.txt").to_owned(),
             text: "recovered".into(),
             active: false,
+            baseline: String::new(),
         }],
         &Workspace {
             open: vec![
@@ -4037,6 +4096,7 @@ fn leaving_a_clean_project_removes_its_recovery_checkpoint(cx: &mut TestAppConte
             relative: Path::new("draft.txt").to_owned(),
             text: "saved already".into(),
             active: true,
+            baseline: String::new(),
         }],
         &crate::recovery::Workspace::default(),
     )

@@ -502,11 +502,21 @@ fn write_archive_entry(
     if cancel.is_cancelled() {
         return Err(ExtractError::Failed("the extraction was cancelled".into()));
     }
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(ExtractError::Write)?;
+    let relative = target.strip_prefix(&project.root).map_err(|_| {
+        ExtractError::Write(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the target escaped the project",
+        ))
+    })?;
+    let parent = match relative.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => project
+            .ensure_directory(parent)
+            .map_err(ExtractError::Write)?,
+        _ => project.root.clone(),
+    };
     let mut file = tempfile::Builder::new()
         .prefix(".vice-extract-")
-        .tempfile_in(parent)
+        .tempfile_in(&parent)
         .map_err(ExtractError::Write)?;
     file.write_all(&data).map_err(ExtractError::Write)?;
     file.as_file().sync_all().map_err(ExtractError::Write)?;
@@ -1614,11 +1624,13 @@ impl Shell {
                 let write = scheduler.submit(
                     Priority::Low,
                     Some(format!("recovery:{project}")),
-                    move |_| {
+                    move |cancel| {
                         if drafts.is_empty() {
                             recovery::clear(&store, project)
                         } else {
-                            recovery::save(&store, project, &drafts, &workspace)
+                            recovery::save_cancellable(&store, project, &drafts, &workspace, || {
+                                cancel.is_cancelled()
+                            })
                         }
                     },
                 );
@@ -3208,6 +3220,8 @@ impl Shell {
         if let Some(index) = self.browser.select_path(path) {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
+        } else {
+            self.feedback = Feedback::Status("status.search_hit_missing");
         }
         self.read_file_headers(cx);
         cx.notify();
@@ -4552,6 +4566,7 @@ impl Shell {
         let name = prompt.input.read(cx).value().to_string();
         let kind = prompt.kind;
         let target = prompt.target.clone();
+        let old_target = target.clone();
         let parent = prompt.parent.clone();
         let Some(project) = self.project.clone() else {
             return;
@@ -4564,6 +4579,12 @@ impl Shell {
         match result {
             Ok(relative) => {
                 self.file_prompt = None;
+                if kind == FilePromptKind::Rename
+                    && let Some(old) = old_target.as_ref()
+                    && let Some(editor) = &self.editor
+                {
+                    editor.update(cx, |editor, _| editor.retarget(old, &relative));
+                }
                 self.refresh(cx);
                 if let Some(index) = self.browser.select_path(relative.clone()) {
                     self.list_scroll
@@ -4669,7 +4690,7 @@ impl Shell {
         }
     }
 
-    pub fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+    pub fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prompt) = &self.delete_prompt
             && let DeleteTarget::Project(relative) = &prompt.target
             && self.dirty_editor_covers(cx, relative)
@@ -4691,6 +4712,11 @@ impl Shell {
                     .and_then(|path| recycle_entry(&path));
                 match result {
                     Ok(()) => {
+                        if let Some(editor) = &self.editor {
+                            editor.update(cx, |editor, cx| {
+                                editor.close_relative(&relative, window, cx)
+                            });
+                        }
                         self.feedback = Feedback::Text(tf(
                             "status.deleted",
                             &[("path", &relative.display().to_string())],
@@ -6882,6 +6908,12 @@ impl Shell {
                 pending.push(draft.clone());
                 continue;
             };
+            if !draft.baseline.is_empty() && document.text != draft.baseline {
+                // The file changed after the crash; keep the draft so the
+                // user can merge instead of silently replacing the new bytes.
+                pending.push(draft.clone());
+                continue;
+            }
             let editor = self.ensure_editor(project.clone(), window, cx);
             let applied = editor.update(cx, |editor, cx| {
                 editor.open_recovered(document, draft.text.clone(), window, cx)
@@ -6962,6 +6994,10 @@ impl Shell {
 
     fn forget_recovery_checkpoint(&self) {
         if let Some(project) = &self.project {
+            // Stop an in-flight save before removing the file; the save checks
+            // cancellation immediately before its atomic persist.
+            self.scheduler
+                .cancel_key(&format!("recovery:{}", project.id));
             let _ = recovery::clear(&self.store.0, project.id);
         }
     }
@@ -7068,6 +7104,7 @@ mod recovery_tests {
             relative: Path::new(name).to_owned(),
             text: text.into(),
             active,
+            baseline: String::new(),
         }
     }
 

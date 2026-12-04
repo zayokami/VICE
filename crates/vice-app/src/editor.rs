@@ -237,12 +237,20 @@ fn search_pattern(
 }
 
 fn ranges_from_regex(regex: &Regex, text: &str) -> Vec<std::ops::Range<usize>> {
+    ranges_from_regex_with_limit(regex, text, Some(MAX_SEARCH_MATCHES))
+}
+
+fn ranges_from_regex_with_limit(
+    regex: &Regex,
+    text: &str,
+    limit: Option<usize>,
+) -> Vec<std::ops::Range<usize>> {
     let mut matches = Vec::new();
     for found in regex.find_iter(text) {
         // Zero-length matches are valid for `^`, `$`, `\b`, and `a*`; the
         // regex iterator advances them, so replacing them terminates.
         matches.push(found.start()..found.end());
-        if matches.len() >= MAX_SEARCH_MATCHES {
+        if limit.is_some_and(|limit| matches.len() >= limit) {
             break;
         }
     }
@@ -1010,13 +1018,15 @@ impl Editor {
 
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_search(cx);
-        let Some((replace_mode, replacement, matches, regex)) =
+        let Some((replace_mode, replacement, query, case_insensitive, mode, scope)) =
             self.search.as_ref().map(|search| {
                 (
                     search.replace_mode,
                     search.replace.read(cx).value().to_string(),
-                    search.matches.clone(),
-                    search.regex.clone(),
+                    search.query.read(cx).value().to_string(),
+                    search.case_insensitive,
+                    search.mode,
+                    search.scope.clone(),
                 )
             })
         else {
@@ -1028,6 +1038,16 @@ impl Editor {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
+        let Ok(Some(regex)) = search_pattern(mode, &query, case_insensitive) else {
+            return;
+        };
+        // The visible match list is capped for rendering; Replace All must
+        // still cover every occurrence in the document.
+        let mut matches =
+            ranges_from_regex_with_limit(&regex, &tab.buffer.read(cx).text().to_string(), None);
+        if let Some(scope) = &scope {
+            matches.retain(|range| range.start >= scope.start && range.end <= scope.end);
+        }
         if matches.is_empty() {
             return;
         }
@@ -1037,7 +1057,7 @@ impl Editor {
         for range in &matches {
             replaced.push_str(&text[last..range.start]);
             replaced.push_str(&expand_replacement(
-                regex.as_ref(),
+                Some(&regex),
                 &text,
                 range,
                 &replacement,
@@ -2019,6 +2039,31 @@ impl Editor {
                     cx.notify();
                 }
             }
+            if let Some(search) = &mut this.search
+                && let Some(scope) = &mut search.scope
+            {
+                // A find-in-selection scope is a byte range; move its ends
+                // through each edit so replacements do not shrink it.
+                for (edit, _) in event.edits() {
+                    let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
+                    let start = scope.start;
+                    scope.start = if start <= edit.start_byte {
+                        start
+                    } else if start >= edit.old_end_byte {
+                        start.saturating_add_signed(delta)
+                    } else {
+                        edit.start_byte
+                    };
+                    let end = scope.end;
+                    scope.end = if end <= edit.start_byte {
+                        end
+                    } else if end >= edit.old_end_byte {
+                        end.saturating_add_signed(delta)
+                    } else {
+                        edit.new_end_byte
+                    };
+                }
+            }
             if this.search.is_some()
                 && this
                     .tabs
@@ -2054,6 +2099,7 @@ impl Editor {
             .map(|(index, tab)| crate::recovery::Draft {
                 relative: tab.document.relative.clone(),
                 text: tab.buffer.read(cx).text().to_string(),
+                baseline: tab.saved.to_string(),
                 active: index == self.active,
             })
             .collect()
@@ -2071,6 +2117,27 @@ impl Editor {
                 .tabs
                 .get(self.active)
                 .map(|tab| tab.document.relative.clone()),
+        }
+    }
+
+    /// Follows a clean tab to the project-relative path it was renamed to.
+    pub fn retarget(&mut self, old: &Path, new: &Path) {
+        for tab in &mut self.tabs {
+            if tab.document.relative == old {
+                tab.document.retarget(new.to_owned());
+            }
+        }
+        self.tab_titles.take();
+    }
+
+    /// Closes a clean tab whose file was deleted through the file list.
+    pub fn close_relative(&mut self, relative: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.document.relative == relative && !tab.dirty(cx))
+        {
+            self.close_at(index, window, cx);
         }
     }
 
@@ -2626,7 +2693,10 @@ impl Render for Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{DocumentSaved, Editor, select_line_range, whole_lines};
+    use super::{
+        DocumentSaved, Editor, MAX_SEARCH_MATCHES, ranges_from_regex_with_limit, select_line_range,
+        whole_lines,
+    };
     use gpui_kit::{
         AnyWindowHandle, AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext,
         WindowOptions, test::TestWindowExt,
@@ -3685,6 +3755,20 @@ print(a)
         assert_eq!(fs::read_to_string(path).unwrap(), "résumé\nb");
         assert_eq!(saved.borrow().as_slice(), &[relative.to_owned()]);
         assert!(!cx.read(|cx| editor.read(cx).has_tabs()));
+    }
+
+    #[test]
+    fn replace_all_ranges_are_not_capped() {
+        let regex = regex::Regex::new("a").unwrap();
+        let text = "a".repeat(MAX_SEARCH_MATCHES + 5);
+        assert_eq!(
+            ranges_from_regex_with_limit(&regex, &text, None).len(),
+            MAX_SEARCH_MATCHES + 5
+        );
+        assert_eq!(
+            ranges_from_regex_with_limit(&regex, &text, Some(10)).len(),
+            10
+        );
     }
 
     #[test]

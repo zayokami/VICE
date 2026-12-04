@@ -143,6 +143,23 @@ fn links_cannot_be_renamed_or_used_as_parents() {
 }
 
 #[test]
+fn extraction_directories_refuse_links_in_any_component() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    let created = project.ensure_directory(Path::new("a/b")).unwrap();
+    assert!(created.is_dir());
+    let outside = home.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    link_dir(&outside, &project.root.join("a").join("linked"));
+    assert!(
+        project
+            .ensure_directory(Path::new("a/linked/deeper"))
+            .is_err()
+    );
+    assert!(!outside.join("deeper").exists());
+}
+
+#[test]
 fn a_project_root_replaced_by_a_link_cannot_rename_or_delete_children() {
     let home = tempdir().unwrap();
     let project = Project::create(&home.path().join("demo")).unwrap();

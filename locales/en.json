@@ -140,6 +140,7 @@
   "status.renamed": "Renamed to {path}",
   "status.folder_created": "Created {path}",
   "status.deleted": "Moved {path} to the Recycle Bin",
+  "status.search_hit_missing": "That search result no longer exists.",
   "status.exported": "Exported {written} files · skipped {skipped} existing",
   "status.export_failed": "Exported {written} files · skipped {skipped} · failed {failed}. {reason}",
   "status.read_failed": "Couldn’t read folder",

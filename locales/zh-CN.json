@@ -140,6 +140,7 @@
   "status.renamed": "已重命名为 {path}",
   "status.folder_created": "已创建 {path}",
   "status.deleted": "已将 {path} 移入回收站",
+  "status.search_hit_missing": "该搜索结果已不存在。",
   "status.exported": "已导出 {written} 个文件 · 跳过 {skipped} 个已有文件",
   "status.export_failed": "已导出 {written} 个文件 · 跳过 {skipped} 个 · 失败 {failed} 个。{reason}",
   "status.read_failed": "无法读取文件夹",
