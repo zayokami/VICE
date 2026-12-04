@@ -1,0 +1,3 @@
+# Shows the repository's Sponsor button and points it at the README section
+# with the crypto addresses.
+custom: ["https://github.com/zayokami/VICE#sponsor"]
