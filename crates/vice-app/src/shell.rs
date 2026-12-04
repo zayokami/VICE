@@ -431,6 +431,7 @@ enum ExtractError {
     Read(std::io::Error),
     Write(std::io::Error),
     Exists,
+    TooLarge,
     Failed(String),
 }
 
@@ -440,6 +441,7 @@ fn extract_error_text(error: ExtractError) -> String {
             tf("rpf.extract_failed", &[("reason", &read_reason(&error))])
         }
         ExtractError::Exists => t("rpf.extract_exists"),
+        ExtractError::TooLarge => t("rpf.extract_too_large"),
         ExtractError::Failed(reason) => tf("rpf.extract_failed", &[("reason", &reason)]),
     }
 }
@@ -449,6 +451,28 @@ struct ExtractAllSummary {
     skipped: usize,
     failed: usize,
     cancelled: bool,
+}
+
+/// Resolves a resource's extended stored size from its 16-byte prefix.
+fn resolve_extract_spec(
+    project: &Project,
+    source: &Path,
+    mut spec: rpf::RpfExtractSpec,
+) -> Result<rpf::RpfExtractSpec, ExtractError> {
+    if spec.extended_size {
+        let prefix = project
+            .read_asset_range(source, spec.offset, 16)
+            .map_err(ExtractError::Read)?;
+        if prefix.bytes.len() < 16 {
+            return Err(ExtractError::Failed("the entry data is incomplete".into()));
+        }
+        spec.stored_size =
+            rpf::resource_extended_size(&prefix.bytes).map_err(ExtractError::Failed)?;
+        if u64::from(spec.stored_size) > rpf::MAX_EXTRACT_BYTES {
+            return Err(ExtractError::TooLarge);
+        }
+    }
+    Ok(spec)
 }
 
 /// Reads, prepares, and atomically writes one archive entry. The temporary file
@@ -461,6 +485,7 @@ fn write_archive_entry(
     spec: &rpf::RpfExtractSpec,
     cancel: &CancelToken,
 ) -> Result<(), ExtractError> {
+    let spec = resolve_extract_spec(project, source, *spec)?;
     let range = project
         .read_asset_range(source, spec.offset, spec.stored_size as usize)
         .map_err(ExtractError::Read)?;
@@ -470,7 +495,8 @@ fn write_archive_entry(
     if cancel.is_cancelled() {
         return Err(ExtractError::Failed("the extraction was cancelled".into()));
     }
-    let data = rpf::prepare_extracted(spec, &range.bytes, version).map_err(ExtractError::Failed)?;
+    let data =
+        rpf::prepare_extracted(&spec, &range.bytes, version).map_err(ExtractError::Failed)?;
     if cancel.is_cancelled() {
         return Err(ExtractError::Failed("the extraction was cancelled".into()));
     }
@@ -800,22 +826,45 @@ fn dir_has_marker(dir: &Path, markers: &[&str]) -> bool {
     })
 }
 
+/// Windows silently strips trailing spaces and dots and reserves device names,
+/// so a component that would normalize to a different path is refused.
+fn safe_archive_component(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with(' ')
+        || name.ends_with('.')
+        || name.chars().any(|ch| {
+            ch == '/'
+                || ch == '\\'
+                || ch == ':'
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return false;
+    }
+    let stem = name
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !(stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit()
+        && stem.as_bytes()[3] != b'0')
+}
+
 fn archive_entry_path(archive: &rpf::RpfArchive, index: usize) -> Option<PathBuf> {
     let mut parts = Vec::new();
     let mut current = Some(index);
     while let Some(entry_index) = current {
         let entry = archive.entries.get(entry_index)?;
         if !entry.name.is_empty() {
-            if entry.name == "."
-                || entry.name == ".."
-                || entry.name.chars().any(|ch| {
-                    ch == '/'
-                        || ch == '\\'
-                        || ch == ':'
-                        || ch.is_control()
-                        || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
-                })
-            {
+            if !safe_archive_component(&entry.name) {
                 return None;
             }
             parts.push(entry.name.clone());
@@ -1004,6 +1053,13 @@ pub struct Shell {
     /// The license box scrolls only after a click, and the click locks it.
     pub about_license_scroll: bool,
     pub about_focus: FocusHandle,
+    /// The hidden Magic 8-Ball window is open.
+    pub eight_ball_open: bool,
+    /// The reply shown by the Magic 8-Ball, as an index into its answer keys.
+    pub eight_ball_answer: usize,
+    pub eight_ball_focus: FocusHandle,
+    pub(crate) eight_ball_sequence: crate::eight_ball::Sequence,
+    eight_ball_fortune: crate::eight_ball::Fortune,
     /// The Edit Mode unlock prompt is open.
     pub unlock_prompt: bool,
     /// The prompt's "don't show this again" choice for this opening.
@@ -1211,6 +1267,25 @@ fn recycle_entry(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Merges the current editor drafts with crash drafts still waiting in the
+/// recovery banner. The editor's version wins when both cover the same file.
+fn recovery_drafts_for_autosave(
+    mut drafts: Vec<recovery::Draft>,
+    pending: Option<&recovery::Snapshot>,
+) -> Vec<recovery::Draft> {
+    if let Some(pending) = pending {
+        for pending_draft in &pending.drafts {
+            if !drafts
+                .iter()
+                .any(|draft| draft.relative == pending_draft.relative)
+            {
+                drafts.push(pending_draft.clone());
+            }
+        }
+    }
+    drafts
+}
+
 impl Shell {
     /// Cancels work that belongs to a centre surface being replaced.
     fn cancel_surface_jobs(&mut self) {
@@ -1380,6 +1455,11 @@ impl Shell {
             about_groups: [true; 4],
             about_license_scroll: false,
             about_focus: cx.focus_handle().tab_stop(true),
+            eight_ball_open: false,
+            eight_ball_answer: 0,
+            eight_ball_focus: cx.focus_handle().tab_stop(true),
+            eight_ball_sequence: crate::eight_ball::Sequence::default(),
+            eight_ball_fortune: crate::eight_ball::Fortune::new(),
             unlock_prompt: false,
             unlock_prompt_dont_ask: false,
             editor: None,
@@ -1436,11 +1516,8 @@ impl Shell {
                     .timer(std::time::Duration::from_secs(5))
                     .await;
                 let prepared = this.update(cx, |shell, cx| {
-                    if shell.recovery.is_some() {
-                        return None;
-                    }
                     let project = shell.project.clone()?;
-                    let (drafts, workspace) = shell
+                    let (editor_drafts, mut workspace) = shell
                         .editor
                         .as_ref()
                         .map(|editor| {
@@ -1448,6 +1525,13 @@ impl Shell {
                             (editor.drafts(cx), editor.workspace())
                         })
                         .unwrap_or_default();
+                    let drafts =
+                        recovery_drafts_for_autosave(editor_drafts, shell.recovery.as_ref());
+                    if let Some(pending) = &shell.recovery
+                        && workspace.open.is_empty()
+                    {
+                        workspace = pending.workspace.clone();
+                    }
                     Some((
                         project.id,
                         shell.store.0.clone(),
@@ -3141,6 +3225,71 @@ impl Shell {
         self.about_license_scroll = false;
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Opens the hidden Magic 8-Ball with a fresh reply.
+    pub fn open_eight_ball(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.eight_ball_answer = self.eight_ball_fortune.roll();
+        self.eight_ball_open = true;
+        window.focus(&self.eight_ball_focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_eight_ball(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.eight_ball_open = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Rolls a new reply while the window stays open.
+    pub fn shake_eight_ball(&mut self, cx: &mut Context<Self>) {
+        self.eight_ball_answer = self.eight_ball_fortune.roll();
+        cx.notify();
+    }
+
+    /// Feeds the hidden Shift + HOWSMYLUCK word on Home.
+    pub(crate) fn eight_ball_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.eight_ball_ready() {
+            self.eight_ball_sequence.reset();
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        let other_modifiers = modifiers.control || modifiers.alt || modifiers.platform;
+        if self
+            .eight_ball_sequence
+            .press(&event.keystroke.key, modifiers.shift, other_modifiers)
+        {
+            self.open_eight_ball(window, cx);
+        }
+    }
+
+    /// Releasing Shift breaks the word even when no other key was pressed.
+    pub(crate) fn eight_ball_key_up(&mut self, event: &KeyUpEvent) {
+        if event.keystroke.key == "shift" {
+            self.eight_ball_sequence.reset();
+        }
+    }
+
+    /// The easter egg belongs to Home and never fires over another surface.
+    fn eight_ball_ready(&self) -> bool {
+        self.page == Page::Home
+            && !self.eight_ball_open
+            && !self.about_open
+            && !self.sponsor_open
+            && !self.debug_menu
+            && !self.unlock_prompt
+            && !self.crime_reported
+            && self.new_project.is_none()
+            && self.file_prompt.is_none()
+            && self.delete_prompt.is_none()
+            && self.game_block.is_none()
+            && self.wanted_level.is_none()
+            && self.recovery.is_none()
     }
 
     /// Shows the closing notice without leaving; tests use this.
@@ -6349,15 +6498,21 @@ impl Shell {
         } = snapshot;
         drafts.sort_by_key(|draft| draft.active);
         let mut restored = 0;
+        let mut pending = Vec::new();
         for draft in &drafts {
             let Ok(document) = project.open_text(&draft.relative) else {
+                pending.push(draft.clone());
                 continue;
             };
             let editor = self.ensure_editor(project.clone(), window, cx);
-            editor.update(cx, |editor, cx| {
-                editor.open_recovered(document, draft.text.clone(), window, cx);
+            let applied = editor.update(cx, |editor, cx| {
+                editor.open_recovered(document, draft.text.clone(), window, cx)
             });
-            restored += 1;
+            if applied {
+                restored += 1;
+            } else {
+                pending.push(draft.clone());
+            }
         }
         if restored == 0 {
             self.recovery = Some(recovery::Snapshot { drafts, workspace });
@@ -6394,7 +6549,23 @@ impl Shell {
         }
         self.show_editor = true;
         self.compact_pane = CompactPane::Content;
-        self.feedback = Feedback::Status("status.recovery_restored");
+        if pending.is_empty() {
+            self.recovery = None;
+            self.feedback = Feedback::Status("status.recovery_restored");
+        } else {
+            let pending_count = pending.len();
+            self.recovery = Some(recovery::Snapshot {
+                drafts: pending,
+                workspace,
+            });
+            self.feedback = Feedback::Text(tf(
+                "recovery.partial",
+                &[
+                    ("restored", &restored.to_string()),
+                    ("pending", &pending_count.to_string()),
+                ],
+            ));
+        }
         cx.notify();
     }
 
@@ -6493,5 +6664,73 @@ mod export_tests {
             read_dds_export(&project, Path::new("wall.dds")).ok(),
             Some(bytes)
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::recovery_drafts_for_autosave;
+    use crate::recovery::{Draft, Snapshot, Workspace};
+    use std::path::Path;
+
+    fn draft(name: &str, text: &str, active: bool) -> Draft {
+        Draft {
+            relative: Path::new(name).to_owned(),
+            text: text.into(),
+            active,
+        }
+    }
+
+    #[test]
+    fn autosave_keeps_pending_drafts_and_prefers_editor_text() {
+        let editor = vec![draft("a.txt", "new", true)];
+        let pending = Snapshot {
+            drafts: vec![draft("a.txt", "old", true), draft("b.txt", "kept", false)],
+            workspace: Workspace::default(),
+        };
+        let merged = recovery_drafts_for_autosave(editor, Some(&pending));
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|draft| draft.relative == Path::new("a.txt"))
+                .map(|draft| draft.text.as_str()),
+            Some("new")
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .find(|draft| draft.relative == Path::new("b.txt"))
+                .map(|draft| draft.text.as_str()),
+            Some("kept")
+        );
+    }
+
+    #[test]
+    fn autosave_without_pending_keeps_editor_drafts() {
+        let editor = vec![draft("a.txt", "new", true)];
+        let merged = recovery_drafts_for_autosave(editor, None);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "new");
+    }
+}
+
+#[cfg(test)]
+mod archive_path_tests {
+    use super::safe_archive_component;
+
+    #[test]
+    fn windows_normalized_names_are_refused() {
+        for name in [
+            ".. ", "..", ".", "foo.", "foo ", "con", "CON.txt", "com1", "lpt9", "a/b", r"a\b",
+            "a:b", "a\u{1}",
+        ] {
+            assert!(!safe_archive_component(name), "{name:?}");
+        }
+        for name in [
+            "normal", "..hidden", "a.b", "COM0", "LPT10", "conin", "名字",
+        ] {
+            assert!(safe_archive_component(name), "{name:?}");
+        }
     }
 }

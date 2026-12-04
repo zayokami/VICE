@@ -359,14 +359,23 @@ fn word_at(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+/// Rounds a byte offset down to the nearest UTF-8 character boundary.
+fn char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
 fn line_start(text: &str, offset: usize) -> usize {
-    let offset = offset.min(text.len());
+    let offset = char_boundary(text, offset);
     text[..offset].rfind('\n').map_or(0, |index| index + 1)
 }
 
 /// The line containing `offset`, including its trailing newline when present.
 fn line_range_at(text: &str, offset: usize) -> std::ops::Range<usize> {
-    let offset = offset.min(text.len());
+    let offset = char_boundary(text, offset);
     let start = line_start(text, offset);
     let end = text[offset..]
         .find('\n')
@@ -1791,6 +1800,19 @@ impl Editor {
             .map(|tab| tab.buffer.read(cx).text().to_string())
     }
 
+    /// Replaces the active tab's text, for tests outside this module.
+    #[cfg(test)]
+    pub fn set_active_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let len = tab.buffer.read(cx).text().len();
+        tab.buffer.update(cx, |state, cx| {
+            state.set_selected_range(0..len, cx);
+            state.replace(text.to_owned(), window, cx);
+        });
+    }
+
     fn tab_titles(&self) -> &[String] {
         self.tab_titles.get_or_init(|| {
             let mut counts = HashMap::new();
@@ -1858,16 +1880,39 @@ impl Editor {
     }
 
     /// Opens a recovered draft on top of the file's saved bytes, so the tab is
-    /// dirty and saving writes the draft back to the document.
+    /// dirty and saving writes the draft back to the document. Returns false
+    /// when the draft could not be applied because that file already has a
+    /// tab with unsaved edits; the caller keeps the draft pending.
     pub fn open_recovered(
         &mut self,
         document: TextDocument,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.document.relative == document.relative)
+        {
+            self.activate(index, window, cx);
+            let tab = &mut self.tabs[index];
+            if tab.composing(window, cx) || tab.dirty(cx) {
+                return false;
+            }
+            let current = tab.buffer.read(cx).text().to_string();
+            if current != text {
+                let len = current.len();
+                tab.buffer.update(cx, |state, cx| {
+                    state.set_selected_range(0..len, cx);
+                    state.replace(text, window, cx);
+                });
+            }
+            return true;
+        }
         let saved = document.text.clone();
         self.open_tab(document, text, saved, window, cx);
+        true
     }
 
     fn open_tab(
@@ -2492,7 +2537,7 @@ impl Render for Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{DocumentSaved, Editor};
+    use super::{DocumentSaved, Editor, select_line_range, whole_lines};
     use gpui_kit::{
         AnyWindowHandle, AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext,
         WindowOptions, test::TestWindowExt,
@@ -3551,5 +3596,16 @@ print(a)
         assert_eq!(fs::read_to_string(path).unwrap(), "résumé\nb");
         assert_eq!(saved.borrow().as_slice(), &[relative.to_owned()]);
         assert!(!cx.read(|cx| editor.read(cx).has_tabs()));
+    }
+
+    #[test]
+    fn line_selection_rounds_multibyte_edges_to_a_char_boundary() {
+        let text = "café\nnext";
+        assert_eq!(select_line_range(text, &(0..5)), 0..6);
+        assert_eq!(whole_lines(text, &(1..5)), 0..6);
+
+        let emoji = "a🎉\n";
+        assert_eq!(select_line_range(emoji, &(0..5)), 0..6);
+        assert_eq!(whole_lines(emoji, &(1..5)), 0..6);
     }
 }

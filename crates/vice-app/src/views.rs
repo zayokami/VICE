@@ -207,6 +207,7 @@ impl Shell {
         }
         self.page = page;
         self.navigation_epoch += 1;
+        self.eight_ball_sequence.reset();
         self.focus_workspace(window, cx);
         cx.notify();
     }
@@ -2385,6 +2386,153 @@ impl Shell {
         )
     }
 
+    /// The hidden Magic 8-Ball: a black ball with one of the classic replies.
+    fn eight_ball_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.eight_ball_open {
+            return None;
+        }
+        let answer = crate::eight_ball::ANSWER_KEYS[self.eight_ball_answer];
+        let ball = div()
+            .id("eight-ball")
+            .debug_selector(|| "eight-ball".into())
+            .flex()
+            .flex_none()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(16.))
+            .size(px(250.))
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(0x33363e))
+            .bg(rgb(0x0c0d10))
+            .shadow_lg()
+            .cursor_pointer()
+            .on_click(cx.listener(|shell, _, _, cx| shell.shake_eight_ball(cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(52.))
+                    .rounded_full()
+                    .bg(rgb(0xf5f4ee))
+                    .text_size(px(26.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0x0c0d10))
+                    .child("8"),
+            )
+            .child(
+                div()
+                    .w(px(182.))
+                    .min_h(px(76.))
+                    .p(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(rgb(0xf5f4ee))
+                    .text_center()
+                    .text_size(px(size::TEXT))
+                    .line_height(px(size::TEXT_LINE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x1b2c52))
+                    .child(t(answer)),
+            );
+        Some(
+            div()
+                .id("eight-ball-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.close_eight_ball(window, cx)),
+                )
+                .child(crate::motion::reveal(
+                    "eight-ball-window",
+                    div()
+                        .id("eight-ball-window")
+                        .debug_selector(|| "eight-ball-window".into())
+                        .role(Role::Alert)
+                        .track_focus(&self.eight_ball_focus)
+                        .w(px(370.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .p(px(20.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(size::TITLE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(t("eightball.title")),
+                                )
+                                .child(
+                                    Button::new("eight-ball-close")
+                                        .icon(Icon::new(IconName::Close).with_size(px(size::ICON)))
+                                        .accessibility_label(t("eightball.close"))
+                                        .tooltip(t("eightball.close"))
+                                        .tab_stop(true)
+                                        .ghost()
+                                        .size(px(size::ICON_BUTTON))
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.close_eight_ball(window, cx)
+                                        })),
+                                ),
+                        )
+                        .child(div().flex().justify_center().child(ball))
+                        .child(
+                            div().flex().justify_center().child(
+                                action(
+                                    "eight-ball-again",
+                                    t("eightball.again"),
+                                    cx,
+                                    |shell, _, cx| shell.shake_eight_ball(cx),
+                                )
+                                .ghost()
+                                .occlude()
+                                .px(px(16.)),
+                            ),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.close_eight_ball(window, cx);
+                                cx.stop_propagation();
+                            }
+                        })),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// The Edit Mode confirmation: turning writes back on asks first.
     fn unlock_edit_window(
         &self,
@@ -3434,6 +3582,12 @@ impl Render for Shell {
                 "Vice"
             })
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                shell.eight_ball_key(event, window, cx);
+            }))
+            .on_key_up(cx.listener(|shell, event: &KeyUpEvent, _, _| {
+                shell.eight_ball_key_up(event);
+            }))
             .on_action(cx.listener(|shell, _: &FilterAssets, window, cx| {
                 if shell.rpf.is_some() {
                     shell.focus_archive_filter(window, cx)
@@ -3485,6 +3639,7 @@ impl Render for Shell {
             .children(self.crime_report_overlay(window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
+            .children(self.eight_ball_window(ink, window, cx))
             .children(self.new_project_window(ink, cx))
             .children(self.file_prompt_window(ink, window, cx))
             .children(self.delete_prompt_window(ink, window, cx))

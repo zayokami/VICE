@@ -3050,6 +3050,55 @@ fn caption_controls_fit_beside_navigation_at_minimum_width(cx: &mut TestAppConte
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn shift_howsmyluck_opens_the_eight_ball_only_on_home(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    let shifted = [
+        "shift-h", "shift-o", "shift-w", "shift-s", "shift-m", "shift-y", "shift-l", "shift-u",
+        "shift-c", "shift-k",
+    ];
+    let plain = ["h", "o", "w", "s", "m", "y", "l", "u", "c", "k"];
+
+    // Without Shift the letters do nothing on Home.
+    cx.update_window(handle, |_, window, cx| {
+        for key in plain {
+            window.press(key, cx);
+        }
+    })
+    .unwrap();
+    cx.read(|cx| assert!(!shell.read(cx).eight_ball_open));
+
+    // Shift + HOWSMYLUCK opens the ball with one of the classic replies.
+    cx.update_window(handle, |_, window, cx| {
+        for key in shifted {
+            window.press(key, cx);
+        }
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.eight_ball_open);
+        assert!(shell.eight_ball_answer < crate::eight_ball::ANSWER_KEYS.len());
+    });
+
+    // Escape closes the window again.
+    cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+        .unwrap();
+    cx.read(|cx| assert!(!shell.read(cx).eight_ball_open));
+
+    // The same word works only on Home.
+    cx.update_window(handle, |_, window, cx| window.click("Settings", cx))
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        for key in shifted {
+            window.press(key, cx);
+        }
+    })
+    .unwrap();
+    cx.read(|cx| assert!(!shell.read(cx).eight_ball_open));
+}
+
 fn editor_is_dirty(shell: &Entity<Shell>, cx: &App) -> bool {
     shell
         .read(cx)
@@ -3680,6 +3729,103 @@ fn recovered_drafts_open_as_dirty_tabs(cx: &mut TestAppContext) {
         );
     });
     assert_eq!(fs::read(project.root.join("draft.txt")).unwrap(), b"disk");
+}
+
+#[gpui_kit::test]
+fn recovered_draft_applies_to_an_already_open_clean_tab(cx: &mut TestAppContext) {
+    use crate::recovery::{self, Draft};
+
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+    fs::write(project.root.join("draft.txt"), b"disk").unwrap();
+    recovery::save(
+        &temp.path().join("settings"),
+        project.id,
+        &[Draft {
+            relative: Path::new("draft.txt").to_owned(),
+            text: "recovered".into(),
+            active: true,
+        }],
+        &crate::recovery::Workspace::default(),
+    )
+    .unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        let path = project.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_text(Path::new("draft.txt").to_owned(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("recovery-restore", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.recovery.is_none());
+        let editor = shell.editor.as_ref().unwrap().read(cx);
+        assert_eq!(editor.active_text(cx).as_deref(), Some("recovered"));
+        assert!(!editor.drafts(cx).is_empty());
+    });
+    assert_eq!(fs::read(project.root.join("draft.txt")).unwrap(), b"disk");
+}
+
+#[gpui_kit::test]
+fn recovered_draft_keeps_a_dirty_open_tab_and_stays_pending(cx: &mut TestAppContext) {
+    use crate::recovery::{self, Draft};
+
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+    fs::write(project.root.join("draft.txt"), b"disk").unwrap();
+    recovery::save(
+        &temp.path().join("settings"),
+        project.id,
+        &[Draft {
+            relative: Path::new("draft.txt").to_owned(),
+            text: "recovered".into(),
+            active: true,
+        }],
+        &crate::recovery::Workspace::default(),
+    )
+    .unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        let path = project.manifest_path.clone();
+        shell.update(cx, |shell, cx| shell.load(path, None, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_text(Path::new("draft.txt").to_owned(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        let editor = shell.read(cx).editor.clone().unwrap();
+        editor.update(cx, |editor, cx| editor.set_active_text("mine", window, cx));
+    });
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("recovery-restore", cx));
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        let editor = shell.editor.as_ref().unwrap().read(cx);
+        assert_eq!(editor.active_text(cx).as_deref(), Some("mine"));
+        assert!(
+            shell
+                .recovery
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.drafts.len() == 1)
+        );
+    });
 }
 
 #[gpui_kit::test]

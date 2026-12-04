@@ -6,6 +6,7 @@ mod checksum;
 mod crash;
 mod dead_hand;
 mod editor;
+mod eight_ball;
 mod game_keys;
 mod game_watch;
 mod hashgen;

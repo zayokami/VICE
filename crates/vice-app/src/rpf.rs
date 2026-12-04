@@ -23,6 +23,11 @@ pub const MAX_RPF6_NAMES: u64 = 8 * 1024 * 1024;
 const DIRECTORY_TAG: u32 = 0x7FFF_FF00;
 const RSC7_MAGIC: u32 = 0x3743_5352;
 pub const MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+/// A resource FileSize of `0xFFFFFF` means the real stored size lives in the
+/// entry's 16-byte prefix instead of the table of contents.
+const RESOURCE_EXTENDED_SIZE: u32 = 0x00FF_FFFF;
+/// Every RPF7 resource begins with a 16-byte prefix; FileSize includes it.
+const RESOURCE_PREFIX_BYTES: u32 = 16;
 const ENCRYPTION_NONE: u32 = 0;
 const ENCRYPTION_OPEN: u32 = 0x4E45_504F;
 pub const ENCRYPTION_AES: u32 = 0x0FFF_FFF9;
@@ -212,7 +217,15 @@ impl RpfEntry {
             }),
             RpfEntryKind::Resource {
                 packed_size, size, ..
-            } => Some(if packed_size == 0 { size } else { packed_size }),
+            } => {
+                if packed_size == RESOURCE_EXTENDED_SIZE {
+                    None
+                } else if packed_size == 0 {
+                    Some(size)
+                } else {
+                    Some(packed_size)
+                }
+            }
         }
     }
 
@@ -239,6 +252,7 @@ impl RpfEntry {
                 } else {
                     packed_size
                 },
+                extended_size: false,
                 output_size: unpacked_size,
                 compressed: packed_size > 0,
                 encrypted,
@@ -252,16 +266,27 @@ impl RpfEntry {
                 offset,
                 system_flags,
                 graphics_flags,
-            } => Some(RpfExtractSpec {
-                offset,
-                stored_size: if packed_size == 0 { size } else { packed_size },
-                output_size: size,
-                compressed: false,
-                encrypted: false,
-                resource: true,
-                system_flags,
-                graphics_flags,
-            }),
+            } => {
+                let extended_size = packed_size == RESOURCE_EXTENDED_SIZE;
+                let stored_size = if extended_size {
+                    0
+                } else if packed_size == 0 {
+                    size.saturating_add(RESOURCE_PREFIX_BYTES)
+                } else {
+                    packed_size
+                };
+                Some(RpfExtractSpec {
+                    offset,
+                    stored_size,
+                    extended_size,
+                    output_size: size,
+                    compressed: packed_size != 0,
+                    encrypted: false,
+                    resource: true,
+                    system_flags,
+                    graphics_flags,
+                })
+            }
         }
     }
 }
@@ -270,8 +295,11 @@ impl RpfEntry {
 pub struct RpfExtractSpec {
     /// Byte offset from the start of the archive.
     pub offset: u64,
-    /// Bytes stored in the archive.
+    /// Bytes stored in the archive. Zero when `extended_size` is true and the
+    /// real value must be read from the resource's 16-byte prefix.
     pub stored_size: u32,
+    /// The resource's FileSize field is `0xFFFFFF`; resolve it from the prefix.
+    pub extended_size: bool,
     /// Bytes after decompression.
     pub output_size: u32,
     pub compressed: bool,
@@ -306,10 +334,13 @@ pub fn prepare_extracted(
         if expected > MAX_EXTRACT_BYTES {
             return Err("the resource is too large".into());
         }
-        let body = if body.len() as u64 == expected {
-            body.to_vec()
-        } else {
+        let body = if spec.compressed {
             inflate_exact(body, expected as usize)?
+        } else {
+            if body.len() as u64 != expected {
+                return Err("the resource data has an unexpected size".into());
+            }
+            body.to_vec()
         };
         let resource_version =
             (((spec.system_flags >> 28) & 0xF) << 4) | ((spec.graphics_flags >> 28) & 0xF);
@@ -325,6 +356,22 @@ pub fn prepare_extracted(
     } else {
         Ok(raw.to_vec())
     }
+}
+
+/// Reads the real stored size from a resource's 16-byte prefix. The four
+/// bytes sit at non-contiguous positions, matching CodeWalker's layout.
+pub fn resource_extended_size(prefix: &[u8]) -> Result<u32, String> {
+    let prefix = prefix
+        .get(..RESOURCE_PREFIX_BYTES as usize)
+        .ok_or_else(|| "the resource data is too short".to_owned())?;
+    let size = u32::from(prefix[7])
+        | u32::from(prefix[14]) << 8
+        | u32::from(prefix[5]) << 16
+        | u32::from(prefix[2]) << 24;
+    if size < RESOURCE_PREFIX_BYTES {
+        return Err("the stored resource size is too small".into());
+    }
+    Ok(size)
 }
 
 fn inflate_exact(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
@@ -789,7 +836,7 @@ fn plan_from_archive(
     source: &Path,
     archive: &RpfArchive,
 ) -> Result<(Vec<u8>, Vec<PlanEntry>), String> {
-    use std::io::Read as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
 
     if archive.header.version != RPF7_MAGIC {
         return Err("only RPF7 archives can be rewritten yet".into());
@@ -860,7 +907,18 @@ fn plan_from_archive(
                 system_flags,
                 graphics_flags,
             } => {
-                let stored = if packed_size == 0 { size } else { packed_size };
+                let stored = match packed_size {
+                    RESOURCE_EXTENDED_SIZE => {
+                        file.seek(SeekFrom::Start(offset))
+                            .map_err(|error| error.to_string())?;
+                        let mut prefix = [0u8; RESOURCE_PREFIX_BYTES as usize];
+                        file.read_exact(&mut prefix)
+                            .map_err(|error| error.to_string())?;
+                        u64::from(resource_extended_size(&prefix)?)
+                    }
+                    0 => u64::from(size) + u64::from(RESOURCE_PREFIX_BYTES),
+                    packed => u64::from(packed),
+                };
                 (
                     PlanKind::Resource {
                         packed_size,
@@ -868,10 +926,7 @@ fn plan_from_archive(
                         graphics_flags,
                         offset_flag: record[7] & 0x80 != 0,
                     },
-                    PlanData::Original {
-                        offset,
-                        stored: u64::from(stored),
-                    },
+                    PlanData::Original { offset, stored },
                 )
             }
         };
@@ -1811,6 +1866,7 @@ pub(crate) mod tests {
         let binary = RpfExtractSpec {
             offset: 0,
             stored_size: compressed.len() as u32,
+            extended_size: false,
             output_size: data.len() as u32,
             compressed: true,
             encrypted: false,
@@ -1831,6 +1887,7 @@ pub(crate) mod tests {
         let resource = RpfExtractSpec {
             offset: 0,
             stored_size: raw.len() as u32,
+            extended_size: false,
             output_size: 1024,
             compressed: false,
             encrypted: false,
@@ -2034,5 +2091,52 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("encrypted")
         );
+    }
+
+    #[test]
+    fn resource_stored_sizes_cover_uncompressed_and_extended_entries() {
+        let mut prefix = [0u8; 16];
+        prefix[7] = 0x34;
+        prefix[14] = 0x12;
+        prefix[5] = 0x56;
+        prefix[2] = 0x78;
+        assert_eq!(resource_extended_size(&prefix), Ok(0x7856_1234));
+        assert_eq!(
+            resource_extended_size(&prefix[..15]),
+            Err("the resource data is too short".into())
+        );
+        prefix[2] = 0;
+        prefix[5] = 0;
+        prefix[7] = 0;
+        prefix[14] = 0;
+        assert!(resource_extended_size(&prefix).is_err());
+
+        let mut entry = RpfEntry {
+            name: "texture.ytd".into(),
+            parent: Some(0),
+            kind: RpfEntryKind::Resource {
+                packed_size: 0,
+                size: 1000,
+                offset: 0x2000,
+                system_flags: 0,
+                graphics_flags: 0,
+            },
+        };
+        let spec = entry.extract_spec().unwrap();
+        assert_eq!(spec.stored_size, 1016);
+        assert!(!spec.compressed);
+        assert!(!spec.extended_size);
+
+        entry.kind = RpfEntryKind::Resource {
+            packed_size: RESOURCE_EXTENDED_SIZE,
+            size: 1000,
+            offset: 0x2000,
+            system_flags: 0,
+            graphics_flags: 0,
+        };
+        let spec = entry.extract_spec().unwrap();
+        assert_eq!(spec.stored_size, 0);
+        assert!(spec.compressed);
+        assert!(spec.extended_size);
     }
 }
