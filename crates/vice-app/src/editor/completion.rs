@@ -6,9 +6,10 @@ use gpui_kit::{
     component::input::{CompletionProvider, EditorState, Rope},
 };
 use lsp_types::{
-    CompletionContext, CompletionResponse, InlineCompletionContext, InlineCompletionItem,
-    InlineCompletionResponse,
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse,
+    InlineCompletionContext, InlineCompletionItem, InlineCompletionResponse,
 };
+use std::collections::HashSet;
 use unicode_ident::{is_xid_continue, is_xid_start};
 
 pub(super) fn configure(state: &mut EditorState, language: &'static str) {
@@ -21,19 +22,24 @@ struct LocalCompletion {
 
 impl CompletionProvider for LocalCompletion {
     fn is_completion_trigger(&self, _: usize, _: &str, _: &mut App) -> bool {
-        // GPUI schedules inline hints before consulting this popup trigger.
+        // The popup is explicit (Ctrl+Alt+Space) so Tab keeps accepting the
+        // inline hint instead of being captured by a menu opened while typing.
         false
     }
 
     fn completions(
         &self,
-        _: &Rope,
-        _: usize,
+        text: &Rope,
+        offset: usize,
         _: CompletionContext,
         _: &mut Window,
         _: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        Task::ready(Ok(CompletionResponse::Array(Vec::new())))
+        Task::ready(Ok(CompletionResponse::Array(completion_items(
+            &text.to_string(),
+            offset,
+            self.language,
+        ))))
     }
 
     fn inline_completion(
@@ -91,6 +97,105 @@ fn completion_suffix<'a>(text: &'a str, offset: usize, language: &str) -> Option
         })
 }
 
+/// Document words and language keywords that extend `prefix`, with only the
+/// missing suffix in `insert_text` because the popup inserts at the caret.
+fn completion_items(text: &str, offset: usize, language: &str) -> Vec<CompletionItem> {
+    let Some((before, _)) = text.split_at_checked(offset) else {
+        return Vec::new();
+    };
+    let toml = language == "toml";
+    let word_char = |ch: char| is_xid_continue(ch) || (toml && ch == '-');
+    let prefix: String = before
+        .chars()
+        .rev()
+        .take_while(|ch| word_char(*ch))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if prefix.chars().count() < 2 {
+        return Vec::new();
+    }
+    if !prefix
+        .trim_start_matches('-')
+        .starts_with(|ch| ch == '_' || is_xid_start(ch))
+    {
+        return Vec::new();
+    }
+    let lower = prefix.to_ascii_lowercase();
+    let mut words: Vec<(String, bool)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if word_char(ch) {
+            start.get_or_insert(index);
+        } else if let Some(word_start) = start.take() {
+            push_completion(
+                &text[word_start..index],
+                &prefix,
+                &lower,
+                &mut words,
+                &mut seen,
+                false,
+            );
+        }
+    }
+    if let Some(word_start) = start {
+        push_completion(
+            &text[word_start..],
+            &prefix,
+            &lower,
+            &mut words,
+            &mut seen,
+            false,
+        );
+    }
+    for keyword in keywords(language) {
+        push_completion(keyword, &prefix, &lower, &mut words, &mut seen, true);
+    }
+    words.sort_by(|left, right| {
+        left.0
+            .to_ascii_lowercase()
+            .cmp(&right.0.to_ascii_lowercase())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    words.truncate(50);
+    words
+        .into_iter()
+        .map(|(word, keyword)| CompletionItem {
+            label: word.clone(),
+            kind: Some(if keyword {
+                CompletionItemKind::KEYWORD
+            } else {
+                CompletionItemKind::TEXT
+            }),
+            sort_text: Some(word.to_ascii_lowercase()),
+            filter_text: Some(word.clone()),
+            insert_text: Some(word[prefix.len()..].to_owned()),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn push_completion(
+    word: &str,
+    prefix: &str,
+    lower_prefix: &str,
+    words: &mut Vec<(String, bool)>,
+    seen: &mut HashSet<String>,
+    keyword: bool,
+) {
+    if word.len() <= prefix.len() || !word.to_ascii_lowercase().starts_with(lower_prefix) {
+        return;
+    }
+    if !word.is_char_boundary(prefix.len()) {
+        return;
+    }
+    if seen.insert(word.to_ascii_lowercase()) {
+        words.push((word.to_owned(), keyword));
+    }
+}
+
 fn keywords(language: &str) -> &'static [&'static str] {
     match language {
         "json" => &["false", "null", "true"],
@@ -106,7 +211,7 @@ fn keywords(language: &str) -> &'static [&'static str] {
 
 #[cfg(test)]
 mod tests {
-    use super::completion_suffix;
+    use super::{completion_items, completion_suffix};
 
     #[test]
     fn searches_preceding_words_then_following_words_then_keywords() {
@@ -133,10 +238,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_async_completion_popup_never_triggers(cx: &mut gpui_kit::TestAppContext) {
+    fn the_completion_popup_is_manual_only(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::component::input::CompletionProvider;
         let provider = super::LocalCompletion { language: "json" };
-        cx.update(|cx| assert!(!provider.is_completion_trigger(0, "", cx)));
+        cx.update(|cx| {
+            assert!(!provider.is_completion_trigger(0, "t", cx));
+            assert!(!provider.is_completion_trigger(0, "_", cx));
+        });
+    }
+
+    #[test]
+    fn completion_items_extend_the_prefix_with_document_words_and_keywords() {
+        let text = "truck = 1\ntrumpet = 2\nTRUstone = 3\ntru";
+        let items = completion_items(text, text.len(), "json");
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["truck", "true", "trumpet", "TRUstone"]);
+        assert_eq!(items[0].insert_text.as_deref(), Some("ck"));
+        assert_eq!(items[1].insert_text.as_deref(), Some("e"));
+        assert_eq!(items[2].insert_text.as_deref(), Some("mpet"));
+        assert_eq!(items[3].insert_text.as_deref(), Some("stone"));
+        assert!(completion_items("truck", 1, "json").is_empty());
+        assert!(completion_items("truck = ", 8, "json").is_empty());
     }
 
     #[test]

@@ -50,6 +50,11 @@ gpui_kit::actions!(
         ToggleSoftWrap,
         ToggleWhitespace,
         SelectNextOccurrence,
+        AddCursorAbove,
+        AddCursorBelow,
+        ShowCompletions,
+        FoldAll,
+        UnfoldAll,
         ToggleLineEndings,
     ]
 );
@@ -71,6 +76,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-k", DeleteLine, Some("ViceEditor")),
         KeyBinding::new("alt-z", ToggleSoftWrap, Some("ViceEditor")),
         KeyBinding::new("ctrl-d", SelectNextOccurrence, Some("ViceEditor")),
+        KeyBinding::new("ctrl-alt-up", AddCursorAbove, Some("ViceEditor")),
+        KeyBinding::new("ctrl-alt-down", AddCursorBelow, Some("ViceEditor")),
+        KeyBinding::new("ctrl-alt-space", ShowCompletions, Some("ViceEditor")),
+        KeyBinding::new("ctrl-k ctrl-0", FoldAll, Some("ViceEditor")),
+        KeyBinding::new("ctrl-k ctrl-j", UnfoldAll, Some("ViceEditor")),
         KeyBinding::new("ctrl-shift-l", ToggleLineEndings, Some("ViceEditor")),
     ]);
 }
@@ -331,6 +341,26 @@ fn word_at(text: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+/// The byte offset for a zero-based line and character column, clamping to the
+/// line's length and returning `None` when the line does not exist.
+fn line_column_offset(text: &str, line: usize, column: usize) -> Option<usize> {
+    let mut start = 0;
+    for _ in 0..line {
+        let index = text[start..].find('\n')?;
+        start += index + 1;
+    }
+    let end = text[start..]
+        .find('\n')
+        .map_or(text.len(), |index| start + index);
+    let line_text = &text[start..end];
+    let byte = line_text
+        .char_indices()
+        .nth(column)
+        .map(|(index, _)| index)
+        .unwrap_or(line_text.len());
+    Some(start + byte)
+}
+
 struct DocumentTab {
     document: TextDocument,
     buffer: Entity<EditorState>,
@@ -345,6 +375,12 @@ struct DocumentTab {
 struct SelectNextState {
     word: String,
     next: usize,
+}
+
+/// The last line where Ctrl+Alt+Up/Down placed a cursor.
+struct VerticalCursorState {
+    line: usize,
+    column: usize,
 }
 
 impl DocumentTab {
@@ -374,6 +410,7 @@ pub struct Editor {
     pub search: Option<SearchBar>,
     search_history: Vec<String>,
     select_next: Option<SelectNextState>,
+    vertical_cursor: Option<VerticalCursorState>,
 }
 
 impl EventEmitter<DocumentSaved> for Editor {}
@@ -395,6 +432,7 @@ impl Editor {
             search: None,
             search_history: Vec::new(),
             select_next: None,
+            vertical_cursor: None,
         }
     }
 
@@ -996,6 +1034,77 @@ impl Editor {
         cx.notify();
     }
 
+    /// Adds one cursor on the line above or below the previous one, keeping the
+    /// starting column. Editing or switching tabs resets the stack.
+    fn add_vertical_cursor(&mut self, above: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
+            return;
+        };
+        let (text, cursor) = {
+            let state = buffer.read(cx);
+            (state.text().to_string(), state.cursor())
+        };
+        let current_line = text[..cursor].matches('\n').count();
+        let line_start = text[..cursor].rfind('\n').map_or(0, |index| index + 1);
+        let current_column = text[line_start..cursor].chars().count();
+        let (line, column) = match &self.vertical_cursor {
+            Some(previous) => {
+                let Some(line) = (if above {
+                    previous.line.checked_sub(1)
+                } else {
+                    Some(previous.line + 1)
+                }) else {
+                    return;
+                };
+                (line, previous.column)
+            }
+            None => {
+                let Some(line) = (if above {
+                    current_line.checked_sub(1)
+                } else {
+                    Some(current_line + 1)
+                }) else {
+                    return;
+                };
+                (line, current_column)
+            }
+        };
+        let Some(offset) = line_column_offset(&text, line, column) else {
+            return;
+        };
+        buffer.update(cx, |state, cx| state.add_selection(offset..offset, cx));
+        self.vertical_cursor = Some(VerticalCursorState { line, column });
+        window.focus(&buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn show_completions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        tab.buffer
+            .update(cx, |state, cx| state.show_completions(window, cx));
+        window.focus(&tab.buffer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn fold_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.buffer.update(cx, |state, cx| state.fold_all(cx));
+        }
+        cx.notify();
+    }
+
+    fn unfold_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.buffer.update(cx, |state, cx| state.unfold_all(cx));
+        }
+        cx.notify();
+    }
+
     fn toggle_line_endings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let read_only = self.read_only || self.confirming.is_some();
         let Some(tab) = self.tabs.get_mut(self.active) else {
@@ -1457,6 +1566,7 @@ impl Editor {
         });
         let edits = cx.subscribe(&buffer, |this, buffer, event: &InputEditsEvent, cx| {
             this.select_next = None;
+            this.vertical_cursor = None;
             if let Some((_, text)) = event.edits().last()
                 && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.buffer == buffer)
             {
@@ -1759,6 +1869,17 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &SelectNextOccurrence, window, cx| {
                 this.select_next_occurrence(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &AddCursorAbove, window, cx| {
+                this.add_vertical_cursor(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &AddCursorBelow, window, cx| {
+                this.add_vertical_cursor(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowCompletions, window, cx| {
+                this.show_completions(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FoldAll, _, cx| this.fold_all(cx)))
+            .on_action(cx.listener(|this, _: &UnfoldAll, _, cx| this.unfold_all(cx)))
             .on_action(cx.listener(|this, _: &ToggleLineEndings, window, cx| {
                 this.toggle_line_endings(window, cx)
             }))
@@ -2523,6 +2644,96 @@ print(a)
         })
         .unwrap();
         assert_eq!(fs::read_to_string(file).unwrap(), "    true");
+    }
+
+    #[gpui_kit::test]
+    fn fold_all_and_unfold_all_control_the_display_map(cx: &mut TestAppContext) {
+        use gpui_kit::component::input::FoldRange;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("block.json");
+        fs::write(project.root.join(relative), "{\n  \"a\": 1\n}\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let buffer = editor.read_with(cx, |editor, _| editor.tabs[0].buffer.clone());
+        cx.update_window(handle, |_, window, cx| {
+            buffer.update(cx, |state, cx| {
+                state.apply_highlighter_fold_candidates(vec![FoldRange::new(0, 2)], cx)
+            });
+            editor.update(cx, |editor, cx| editor.fold_all(cx));
+            assert!(buffer.update(cx, |state, cx| {
+                state.unfold_at(lsp_types::Position::new(1, 0), cx)
+            }));
+            editor.update(cx, |editor, cx| editor.fold_all(cx));
+            editor.update(cx, |editor, cx| editor.unfold_all(cx));
+            assert!(!buffer.update(cx, |state, cx| {
+                state.unfold_at(lsp_types::Position::new(1, 0), cx)
+            }));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_alt_down_adds_cursors_at_the_same_column(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("rows.txt");
+        fs::write(project.root.join(relative), "a\nb\nc\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-alt-up", cx);
+            window.press("ctrl-alt-down", cx);
+            window.press("ctrl-alt-down", cx);
+            window.input("x", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .text()
+                .to_string()),
+            "xa\nxb\nxc\n"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn show_completions_inserts_the_selected_word_on_enter(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("data.JSON");
+        let file = project.root.join(relative);
+        fs::write(&file, "").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("tru", cx);
+            window.press("ctrl-alt-space", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            let menu = editor.read(cx).tabs[0]
+                .buffer
+                .read(cx)
+                .completion_menu_state();
+            assert!(menu.open);
+            assert_eq!(menu.items[0].label, "true");
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .text()
+                .to_string()),
+            "true"
+        );
     }
 
     #[gpui_kit::test]
