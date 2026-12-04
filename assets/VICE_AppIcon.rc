@@ -1,0 +1,2 @@
+// Taskbar, window, and Explorer icon. GPUI loads resource ID 1 from the executable module.
+1 ICON "VICE_AppIcon.ico"

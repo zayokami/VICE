@@ -1,9 +1,13 @@
 //! Build-time asset work:
 //! - copies `locales/*.json` next to the executable, where VICE reads them at startup;
 //! - writes `assets/sponsor-*.svg` copies without their white background, because in-app the
-//!   page supplies the white quiet zone and GPUI tints the whole SVG one colour.
+//!   page supplies the white quiet zone and GPUI tints the whole SVG one colour;
+//! - embeds `assets/VICE_AppIcon.rc` so the executable, window, and taskbar carry the VICE icon.
 
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -34,6 +38,24 @@ fn main() {
         let svg = fs::read_to_string(&path).expect("read a sponsor code");
         fs::write(out.join(name), without_white_background(&svg)).expect("write a sponsor code");
     }
+
+    #[cfg(windows)]
+    embed_icon(&manifest);
+}
+
+/// Embeds the icon resource named `1`, which GPUI loads for the window and taskbar.
+#[cfg(windows)]
+fn embed_icon(manifest: &Path) {
+    let assets = manifest.join("../../assets");
+    let rc = assets.join("VICE_AppIcon.rc");
+    println!("cargo:rerun-if-changed={}", rc.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        assets.join("VICE_AppIcon.ico").display()
+    );
+    embed_resource::compile(rc, embed_resource::NONE)
+        .manifest_optional()
+        .expect("embed the application icon");
 }
 
 /// Removes the opaque white background rectangle, leaving only the dark modules.

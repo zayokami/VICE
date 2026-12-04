@@ -7680,6 +7680,7 @@ dependencies = [
  "aes",
  "anyhow",
  "chrono",
+ "embed-resource",
  "flate2",
  "gpui-kit",
  "image",

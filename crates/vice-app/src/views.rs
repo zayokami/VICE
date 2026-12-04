@@ -241,15 +241,9 @@ impl Shell {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
                     .mr(px(12.))
                     .text_size(px(size::TEXT))
                     .font_weight(FontWeight::BOLD)
-                    .child(
-                        Icon::new(IconName::SquareTerminal)
-                            .with_size(px(size::ICON))
-                            .text_color(ink.text),
-                    )
                     .child("VICE"),
             )
             .child(divider(ink))
