@@ -1223,6 +1223,7 @@ fn replace_archive_on_disk(
         return Err("cancelled".into());
     }
     let verified = rpf::parse_file(temp.path())?;
+    rpf::validate_data_ranges(temp.path(), &verified)?;
     let check = verified
         .entries
         .get(entry_index)
@@ -1240,7 +1241,8 @@ fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), Stri
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
 
-    rpf::parse_file(temp.path())?;
+    let parsed = rpf::parse_file(temp.path())?;
+    rpf::validate_data_ranges(temp.path(), &parsed)?;
     let backup = archive_backup_path(path);
     if backup.is_file() {
         std::fs::remove_file(&backup).map_err(|error| error.to_string())?;
@@ -1275,7 +1277,8 @@ fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), Stri
 
 #[cfg(not(windows))]
 fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
-    rpf::parse_file(temp.path())?;
+    let parsed = rpf::parse_file(temp.path())?;
+    rpf::validate_data_ranges(temp.path(), &parsed)?;
     let backup = archive_backup_path(path);
     if backup.is_file() {
         std::fs::remove_file(&backup).map_err(|error| error.to_string())?;
@@ -1606,6 +1609,7 @@ impl Shell {
                     {
                         workspace = pending.workspace.clone();
                     }
+                    workspace.root = Some(project.root.clone());
                     Some((
                         project.id,
                         shell.store.0.clone(),
@@ -2194,7 +2198,14 @@ impl Shell {
                         this.clear_recovery_checkpoint(cx);
                         Recent::record(&mut this.history, &project, new_game.is_some());
                         this.feedback = this.persist_history(Feedback::Idle);
-                        let recovered = recovery::load(&this.store.0, project.id);
+                        let recovered =
+                            recovery::load(&this.store.0, project.id).filter(|snapshot| {
+                                snapshot
+                                    .workspace
+                                    .root
+                                    .as_ref()
+                                    .is_none_or(|root| root == &project.root)
+                            });
                         this.selected_game = Some(project.game);
                         this.project = Some(project);
                         this.navigation_epoch += 1;

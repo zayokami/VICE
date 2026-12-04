@@ -33,6 +33,9 @@ pub struct Draft {
 pub struct Workspace {
     pub open: Vec<PathBuf>,
     pub active: Option<PathBuf>,
+    /// The project root at save time, so a copied project does not adopt the
+    /// original's drafts.
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +52,8 @@ struct File {
     open: Vec<PathBuf>,
     #[serde(default)]
     active: Option<PathBuf>,
+    #[serde(default)]
+    root: Option<PathBuf>,
 }
 
 fn directory(root: &Path) -> PathBuf {
@@ -92,6 +97,7 @@ pub fn load(root: &Path, project: Uuid) -> Option<Snapshot> {
         workspace: Workspace {
             open,
             active: file.active,
+            root: file.root,
         },
     })
 }
@@ -134,6 +140,7 @@ pub fn save_cancellable(
         drafts: selected,
         open,
         active: workspace.active.clone(),
+        root: workspace.root.clone(),
     };
     let bytes = loop {
         let bytes = serde_json::to_vec(&file)?;
@@ -197,6 +204,7 @@ mod tests {
         let workspace = Workspace {
             open: vec![PathBuf::from("a.txt"), PathBuf::from("nested/b.txt")],
             active: Some(PathBuf::from("nested/b.txt")),
+            root: None,
         };
         save(root.path(), project, &drafts, &workspace).unwrap();
         let loaded = load(root.path(), project).unwrap();

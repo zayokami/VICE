@@ -2117,6 +2117,7 @@ impl Editor {
                 .tabs
                 .get(self.active)
                 .map(|tab| tab.document.relative.clone()),
+            root: None,
         }
     }
 

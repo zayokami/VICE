@@ -20,6 +20,17 @@ impl Project {
     /// folder and are moved into place with a no-clobber rename.
     pub fn export_asset(&self, relative: &Path, destination: &Path) -> io::Result<u64> {
         let (_, file) = self.open_asset_reader(relative)?;
+        #[cfg(unix)]
+        let opened_identity = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = regular_metadata(&file)?;
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        };
         let len = regular_metadata(&file)?.len();
         let parent = destination
             .parent()
@@ -34,6 +45,25 @@ impl Project {
                 "core.asset_changed",
                 "The asset changed while exporting.",
             ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (_, current) = self.open_asset_reader(relative)?;
+            let metadata = regular_metadata(&current)?;
+            if (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ) != opened_identity
+            {
+                return Err(problem(
+                    io::ErrorKind::InvalidData,
+                    "core.asset_changed",
+                    "The asset changed while exporting.",
+                ));
+            }
         }
         out.as_file().sync_all()?;
         out.persist_noclobber(destination)

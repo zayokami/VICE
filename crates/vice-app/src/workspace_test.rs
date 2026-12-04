@@ -432,6 +432,26 @@ fn edit_mode_off_keeps_the_editor_read_only(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn about_window_fits_at_the_minimum_window_size(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.simulate_window_resize(handle, size(px(660.), px(440.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Settings", cx);
+        window.render_frame(cx);
+        shell.update(cx, |shell, cx| shell.open_about(window, cx));
+    })
+    .unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    let bounds = view.debug_bounds("about-window").expect("about window");
+    assert!(bounds.top() >= px(0.));
+    assert!(bounds.bottom() <= px(440.));
+    assert!(bounds.left() >= px(0.));
+    assert!(bounds.right() <= px(660.));
+}
+
+#[gpui_kit::test]
 fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_shell(cx, temp.path());
@@ -4038,6 +4058,7 @@ fn recovery_reopens_the_tabs_that_were_open(cx: &mut TestAppContext) {
                 Path::new("draft.txt").to_owned(),
             ],
             active: Some(Path::new("clean.txt").to_owned()),
+            root: None,
         },
     )
     .unwrap();

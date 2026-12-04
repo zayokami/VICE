@@ -231,6 +231,12 @@ impl Project {
                     e
                 }
             })?;
+        #[cfg(unix)]
+        let opened_identity = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = regular_metadata(&file)?;
+            (metadata.dev(), metadata.ino())
+        };
         let current = read_bytes(&mut file)?;
         if current != document.baseline {
             return Err(problem(
@@ -258,6 +264,21 @@ impl Project {
                     ));
                 }
                 return Err(write_error);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = document.root.join(&document.opened_relative);
+            let still_ours = std::fs::metadata(&path)
+                .map(|metadata| (metadata.dev(), metadata.ino()) == opened_identity)
+                .unwrap_or(false);
+            if !still_ours {
+                return Err(problem(
+                    io::ErrorKind::Other,
+                    "core.changed_on_disk",
+                    "The file has changed on disk. Copy your edits somewhere safe before closing this draft, then reopen the file and merge your changes.",
+                ));
             }
         }
         document.baseline = bytes;

@@ -2046,6 +2046,7 @@ impl Shell {
             "about-group-crates",
             "about-group-grammars",
         ];
+        let max_height = (f32::from(window.viewport_size().height) - 32.).max(240.);
         let row = |label: String, value: String| {
             div()
                 .flex()
@@ -2331,7 +2332,7 @@ impl Shell {
                         .track_focus(&self.about_focus)
                         .w(px(560.))
                         .max_w(px(640.))
-                        .max_h(px(520.))
+                        .max_h(px(max_height))
                         .flex()
                         .flex_col()
                         .gap(px(12.))

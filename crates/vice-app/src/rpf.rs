@@ -760,6 +760,58 @@ fn be_u32_at(data: &[u8], offset: usize) -> u32 {
 
 /// Jenkins one-at-a-time, the 32-bit hash RAGE uses for names. The default
 /// form ignores ASCII case, as the game's own lookups do.
+/// Checks that every non-directory entry's stored bytes fit in the file. The
+/// TOC-only parser cannot catch a truncated payload; this does.
+pub fn validate_data_ranges(path: &Path, archive: &RpfArchive) -> Result<(), String> {
+    let length = std::fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .len();
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    for entry in &archive.entries {
+        let (offset, stored) = match entry.kind {
+            RpfEntryKind::Directory { .. } => continue,
+            RpfEntryKind::Binary {
+                packed_size,
+                unpacked_size,
+                offset,
+                ..
+            } => (
+                offset,
+                u64::from(if packed_size == 0 {
+                    unpacked_size
+                } else {
+                    packed_size
+                }),
+            ),
+            RpfEntryKind::Resource {
+                packed_size,
+                size,
+                offset,
+                ..
+            } => {
+                let stored = if packed_size == RESOURCE_EXTENDED_SIZE {
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    file.seek(SeekFrom::Start(offset))
+                        .map_err(|error| error.to_string())?;
+                    let mut prefix = [0u8; RESOURCE_PREFIX_BYTES as usize];
+                    file.read_exact(&mut prefix)
+                        .map_err(|error| error.to_string())?;
+                    u64::from(resource_extended_size(&prefix)?)
+                } else if packed_size == 0 {
+                    u64::from(size) + u64::from(RESOURCE_PREFIX_BYTES)
+                } else {
+                    u64::from(packed_size)
+                };
+                (offset, stored)
+            }
+        };
+        if offset.checked_add(stored).is_none_or(|end| end > length) {
+            return Err("an entry's data range is outside the archive".into());
+        }
+    }
+    Ok(())
+}
+
 /// Reads an RPF7 header and table of contents from disk and parses it. Used to
 /// verify a rewritten archive before it replaces the original.
 pub fn parse_file(path: &Path) -> Result<RpfArchive, String> {
