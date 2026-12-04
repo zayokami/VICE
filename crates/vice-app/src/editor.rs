@@ -1548,7 +1548,7 @@ impl Editor {
             .as_mut()
             .and_then(|search| search.decorations.take())
         {
-            collection.clear(cx);
+            collection.dispose(cx);
         }
         self.search = None;
         self.focus_active(window, cx);
@@ -2174,7 +2174,7 @@ impl Editor {
                 .as_mut()
                 .and_then(|search| search.decorations.take())
             {
-                collection.clear(cx);
+                collection.dispose(cx);
             }
             if let Some(search) = &mut self.search {
                 search.scope = None;
@@ -2296,7 +2296,7 @@ impl Editor {
                 .as_mut()
                 .and_then(|search| search.decorations.take())
             {
-                collection.clear(cx);
+                collection.dispose(cx);
             }
             if let Some(search) = &mut self.search {
                 search.scope = None;

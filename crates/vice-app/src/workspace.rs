@@ -1140,7 +1140,7 @@ impl Shell {
             return div().into_any_element();
         };
         let len = view.len.unwrap_or(0);
-        let start = row * ROW_BYTES;
+        let start = row.saturating_mul(ROW_BYTES);
         let end = (start + ROW_BYTES).min(len);
         let selected = view.mark.is_some_and(|mark| mark / ROW_BYTES == row);
         // One text run per column: far fewer elements to lay out than a cell per byte.
@@ -1228,7 +1228,7 @@ impl Shell {
             .on_click(cx.listener(move |shell, _, window, cx| {
                 if let Some(view) = &mut shell.hex {
                     // Clicking a row marks its first byte and keeps the row highlighted.
-                    view.mark = Some(row * ROW_BYTES);
+                    view.mark = Some(row.saturating_mul(ROW_BYTES));
                     window.focus(&view.focus, cx);
                 }
                 cx.notify();
@@ -2574,7 +2574,23 @@ impl Shell {
                         .child(meta(inner.clone()).min_w_0().truncate()),
                 )
                 .when(surface.visible.is_empty(), |body| {
-                    body.child(notice(ink).text_color(ink.quiet).child(t("rpf.empty")))
+                    if surface.query.is_empty() {
+                        body.child(notice(ink).text_color(ink.quiet).child(t("rpf.empty")))
+                    } else {
+                        body.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(notice(ink).text_color(ink.quiet).child(t("rpf.no_matches")))
+                                .child(action(
+                                    "clear-rpf-filter",
+                                    t("assets.clear_filter"),
+                                    cx,
+                                    |shell, _, cx| shell.clear_archive_filter(cx),
+                                )),
+                        )
+                    }
                 })
                 .when(!surface.visible.is_empty(), |body| {
                     body.children(rows).children(details)
@@ -4046,7 +4062,7 @@ impl Shell {
                             .child(t("props.resource_rsc8")),
                     )
                     .into_any_element(),
-                ResourceHeader::IncompleteRsc7 => div()
+                ResourceHeader::IncompleteRsc7 | ResourceHeader::IncompleteRsc8 => div()
                     .text_color(ink.warning)
                     .whitespace_normal()
                     .child(t("props.resource_incomplete"))

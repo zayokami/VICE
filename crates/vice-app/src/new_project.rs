@@ -46,8 +46,12 @@ impl NewProjectRow {
 pub fn read_folders(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut folders = Vec::new();
     for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if file_type.is_dir() && !file_type.is_symlink() {
             folders.push(entry.path());
         }

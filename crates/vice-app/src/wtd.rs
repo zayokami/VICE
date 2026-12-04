@@ -356,12 +356,23 @@ fn u32_at(data: &[u8], offset: usize) -> u32 {
 
 fn write_dds(texture: &WtdTexture, pixels: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
+    let compressed = matches!(
+        texture.format,
+        WtdFormat::Dxt1 | WtdFormat::Dxt3 | WtdFormat::Dxt5
+    );
+    let flags: u32 = 0x1 | 0x2 | 0x4 | 0x1000 | if compressed { 0x80000 } else { 0x8 };
+    let pitch = if compressed {
+        texture.format.base_size(texture.width, texture.height)
+    } else {
+        texture.format.base_size(texture.width, 1)
+    }
+    .unwrap_or(texture.data_size) as u32;
     out.extend_from_slice(b"DDS ");
     out.extend_from_slice(&124u32.to_le_bytes());
-    out.extend_from_slice(&(0x1 | 0x2 | 0x4 | 0x1000u32).to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&(texture.height as u32).to_le_bytes());
     out.extend_from_slice(&(texture.width as u32).to_le_bytes());
-    out.extend_from_slice(&(texture.data_size as u32).to_le_bytes());
+    out.extend_from_slice(&pitch.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&[0u8; 44]);

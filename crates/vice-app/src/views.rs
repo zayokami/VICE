@@ -1598,13 +1598,12 @@ impl Shell {
             return None;
         }
         let progress = sample.progress;
-        let leaving = crate::motion::is_leaving(sample);
         Some(
             div()
                 .id("sponsor-backdrop")
                 .absolute()
                 .inset_0()
-                .when(!leaving, |backdrop| backdrop.occlude())
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()

@@ -19,9 +19,12 @@ pub fn record_attempt(root: &Path) -> bool {
     let next = previous.saturating_add(1);
     let triggered = next >= THRESHOLD;
     let stored = if triggered { 0 } else { next };
-    let _ = fs::create_dir_all(root);
-    let _ = fs::write(&path, stored.to_string());
-    triggered
+    let written = fs::create_dir_all(root)
+        .and_then(|()| fs::write(&path, stored.to_string()))
+        .is_ok();
+    // If the reset cannot be persisted, stay quiet rather than raising the
+    // same six-star celebration on every later detection.
+    triggered && written
 }
 
 #[cfg(test)]

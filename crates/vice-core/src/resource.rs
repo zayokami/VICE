@@ -35,6 +35,8 @@ pub enum ResourceHeader {
     },
     /// The magic is RSC7 but the file is shorter than the header.
     IncompleteRsc7,
+    /// The magic is RSC8 but the version byte is missing.
+    IncompleteRsc8,
 }
 
 /// Decodes one RSC7 size word into the uncompressed byte size of its section.
@@ -74,9 +76,11 @@ pub fn parse_resource_header(head: &[u8], file_len: u64) -> Option<ResourceHeade
                 body_size: file_len.saturating_sub(RSC7_HEADER_BYTES as u64),
             }))
         }
-        RSC8_MAGIC => head
-            .get(4)
-            .map(|version| ResourceHeader::Rsc8 { version: *version }),
+        RSC8_MAGIC => Some(
+            head.get(4)
+                .map(|version| ResourceHeader::Rsc8 { version: *version })
+                .unwrap_or(ResourceHeader::IncompleteRsc8),
+        ),
         _ => None,
     }
 }
@@ -155,6 +159,10 @@ mod tests {
         assert_eq!(
             parse_resource_header(b"RSC7", 4),
             Some(ResourceHeader::IncompleteRsc7)
+        );
+        assert_eq!(
+            parse_resource_header(b"RSC8", 4),
+            Some(ResourceHeader::IncompleteRsc8)
         );
         let mut rsc8 = b"RSC8".to_vec();
         rsc8.push(0xA2);

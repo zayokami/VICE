@@ -8,9 +8,11 @@
 //!
 //! Panels rise and fade in by a few pixels; nothing scales or bounces.
 
+#[cfg(test)]
+use gpui_kit::base::motion::PresencePhase;
 use gpui_kit::{
     AnyElement, App, Hsla, IntoElement, Pixels, Styled, Window,
-    base::motion::{Easing, Presence, PresencePhase, PresenceSample, Transition, TransitionId},
+    base::motion::{Easing, Presence, PresenceSample, Transition, TransitionId},
     px,
 };
 use std::time::Duration;
@@ -88,6 +90,7 @@ pub fn presence(
         .sample(window, cx)
 }
 
+#[cfg(test)]
 pub fn is_leaving(sample: PresenceSample) -> bool {
     sample.phase == PresencePhase::Exiting
 }
@@ -105,7 +108,7 @@ pub fn leaving_offset(sample: PresenceSample, rise: f32) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::base::motion::MotionStatus;
+    use gpui_kit::base::motion::{MotionStatus, PresencePhase};
 
     fn sample(phase: PresencePhase, progress: f32) -> PresenceSample {
         PresenceSample {

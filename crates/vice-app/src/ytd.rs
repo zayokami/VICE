@@ -394,7 +394,12 @@ fn write_dds(texture: &YtdTexture, pixels: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&(texture.height as u32).to_le_bytes());
     out.extend_from_slice(&(texture.width as u32).to_le_bytes());
-    out.extend_from_slice(&(texture.stride as u32 * texture.height as u32).to_le_bytes());
+    let pitch = if compressed {
+        texture.format.level_size(texture.width, texture.height) as u32
+    } else {
+        texture.stride as u32
+    };
+    out.extend_from_slice(&pitch.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&(levels as u32).to_le_bytes());
     out.extend_from_slice(&[0u8; 44]);

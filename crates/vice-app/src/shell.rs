@@ -1117,6 +1117,8 @@ pub struct Shell {
     recovery_write_failed: bool,
     pub store: SettingsStore,
     pub prefs_writable: bool,
+    /// A failed load may be retried unless the file is actually corrupt.
+    prefs_retryable: bool,
     history_writable: bool,
     generation: u64,
     open_request: u64,
@@ -1141,7 +1143,7 @@ fn write_export_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    file.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -1152,6 +1154,12 @@ fn read_dds_export(project: &Project, path: &Path) -> Result<Vec<u8>, ExportFail
         .map_err(ExportFailure::Read)?;
     if range.len > texture::MAX_TEXTURE_BYTES {
         return Err(ExportFailure::TooLarge);
+    }
+    if range.bytes.len() as u64 != range.len {
+        return Err(ExportFailure::Read(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the asset changed while exporting",
+        )));
     }
     Ok(range.bytes)
 }
@@ -1365,6 +1373,9 @@ impl Shell {
         self.scheduler.cancel_prefix("report-");
         self.scheduler.cancel_prefix("hex:");
         self.scheduler.cancel_prefix("text-open:");
+        // Invalidate the request id as well, so a cancelled read cannot post
+        // a stale "cancelled" error over the surface that just opened.
+        self.text_request += 1;
         self.scheduler.cancel_key("archive-read");
         self.scheduler.cancel_key("extract-all");
         self.scheduler.cancel_prefix("extract:");
@@ -1550,6 +1561,12 @@ impl Shell {
             hide_inspector: false,
             hide_tree: false,
             prefs_writable: prefs.is_ok(),
+            prefs_retryable: prefs.as_ref().err().is_some_and(|error| {
+                !matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                )
+            }),
             history_writable: history.is_ok(),
             prefs: prefs.map(|(prefs, _)| prefs).unwrap_or_default(),
             history: history.map(|(history, _)| history).unwrap_or_default(),
@@ -1669,19 +1686,29 @@ impl Shell {
     }
 
     pub fn save_prefs(&mut self, cx: &mut Context<Self>) {
-        self.feedback = if self.prefs_writable {
-            match self.store.save_preferences(&self.prefs) {
-                Ok(()) => Feedback::Status("status.prefs_saved"),
-                Err(err) => storage_write_error(&self.store.0.join("settings.json"), &err),
-            }
-        } else {
-            Feedback::error(tf(
+        if !self.prefs_writable && !self.prefs_retryable {
+            self.feedback = Feedback::error(tf(
                 "error.prefs_session_only",
                 &[(
                     "path",
                     &self.store.0.join("settings.json").display().to_string(),
                 )],
-            ))
+            ));
+            cx.notify();
+            return;
+        }
+        // Retry after a transient lock; a corrupt file stays protected.
+        self.feedback = match self.store.save_preferences(&self.prefs) {
+            Ok(()) => {
+                self.prefs_writable = true;
+                self.prefs_retryable = false;
+                Feedback::Status("status.prefs_saved")
+            }
+            Err(err) => {
+                self.prefs_writable = false;
+                self.prefs_retryable = true;
+                storage_write_error(&self.store.0.join("settings.json"), &err)
+            }
         };
         cx.notify();
     }
@@ -1800,6 +1827,7 @@ impl Shell {
             self.project = None;
             self.selected_game = Some(game);
         }
+        self.scheduler.cancel_key("project-open");
         self.open_request += 1;
         self.navigation_epoch += 1;
         self.page = Page::Workspace;
@@ -2003,6 +2031,13 @@ impl Shell {
             self.new_project_load(None, window, cx);
             return;
         }
+        if value.ends_with(':') {
+            if let Some(dialog) = &mut self.new_project {
+                dialog.error = Some(t("newproject.invalid_path"));
+            }
+            cx.notify();
+            return;
+        }
         let path = PathBuf::from(value);
         if path.is_dir() {
             self.new_project_load(Some(path), window, cx);
@@ -2157,21 +2192,21 @@ impl Shell {
         if self.keep_unsaved_project(cx) {
             return;
         }
+        self.scheduler.cancel_key("project-open");
         self.open_request += 1;
         let request = self.open_request;
         let navigation_epoch = self.navigation_epoch;
         let scheduler = self.scheduler.clone();
-        let task = scheduler.submit(
-            Priority::High,
-            Some("project-open".into()),
-            move |_cancel| {
-                let result = match new_game {
-                    Some(game) => Project::create_for_game(&path, game),
-                    None => Project::open(&path),
-                };
-                result.map_err(|err| (path, err))
-            },
-        );
+        let task = scheduler.submit(Priority::High, Some("project-open".into()), move |cancel| {
+            if cancel.is_cancelled() {
+                return Err((path, io::Error::from(io::ErrorKind::Interrupted)));
+            }
+            let result = match new_game {
+                Some(game) => Project::create_for_game(&path, game),
+                None => Project::open(&path),
+            };
+            result.map_err(|err| (path, err))
+        });
         cx.spawn(async move |this, cx| {
             let result = match task.await {
                 Ok(result) => result,
@@ -3484,6 +3519,8 @@ impl Shell {
             && !self.debug_menu
             && !self.unlock_prompt
             && !self.crime_reported
+            && !self.debug_busted
+            && !self.debug_game_block
             && self.new_project.is_none()
             && self.file_prompt.is_none()
             && self.delete_prompt.is_none()
@@ -4028,8 +4065,10 @@ impl Shell {
         let (first_byte, last_byte) = match view.len {
             Some(0) => return,
             Some(len) => (
-                first * ROW_BYTES,
-                ((last.saturating_add(LOOKAHEAD_ROWS)) * ROW_BYTES).min(len - 1),
+                first.saturating_mul(ROW_BYTES),
+                (last.saturating_add(LOOKAHEAD_ROWS))
+                    .saturating_mul(ROW_BYTES)
+                    .min(len - 1),
             ),
             // Until the first chunk reports the length, read only the start.
             None => (0, 0),
@@ -4288,6 +4327,11 @@ impl Shell {
         cx.notify();
     }
 
+    pub fn clear_archive_filter(&mut self, cx: &mut Context<Self>) {
+        self.archive_filter = None;
+        self.apply_archive_filter("", cx);
+    }
+
     pub fn close_archive_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.archive_filter = None;
         self.apply_archive_filter("", cx);
@@ -4301,6 +4345,7 @@ impl Shell {
             return;
         }
         self.clear_recovery_checkpoint(cx);
+        self.scheduler.cancel_key("project-open");
         self.open_request += 1;
         self.navigation_epoch += 1;
         self.reset_browser();
@@ -4590,6 +4635,9 @@ impl Shell {
         match result {
             Ok(relative) => {
                 self.file_prompt = None;
+                if kind == FilePromptKind::NewFolder && parent != self.browser.current {
+                    self.navigate(parent.clone(), window, cx);
+                }
                 if kind == FilePromptKind::Rename
                     && let Some(old) = old_target.as_ref()
                     && let Some(editor) = &self.editor
@@ -7082,12 +7130,13 @@ mod export_tests {
     }
 
     #[test]
-    fn exporting_replaces_the_destination_through_a_temporary_file() {
+    fn exporting_never_replaces_an_existing_file() {
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("out.dds");
         fs::write(&destination, "old, longer contents").unwrap();
-        write_export_file(&destination, b"DDS new").unwrap();
-        assert_eq!(fs::read(&destination).unwrap(), b"DDS new");
+        let error = write_export_file(&destination, b"DDS new").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&destination).unwrap(), b"old, longer contents");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 

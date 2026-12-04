@@ -282,6 +282,12 @@ impl<'a> VicepfView<'a> {
                 invalid_manifest("core.vicepf_game", "Unknown VICEPF game identifier.")
             })?;
         let id = Uuid::from_bytes_ref(header[8..24].try_into().unwrap());
+        if id.is_nil() {
+            return Err(invalid_manifest(
+                "core.vicepf_id",
+                "The project ID is empty.",
+            ));
+        }
         if name.len() != usize::from(u16::from_le_bytes([header[24], header[25]])) {
             return Err(invalid_manifest(
                 "core.vicepf_name_length",
@@ -372,7 +378,9 @@ impl Project {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        let legacy = path.file_name() == Some(OsStr::new(LEGACY_MANIFEST));
+        let legacy = path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new(LEGACY_MANIFEST)));
         if !legacy
             && !path
                 .extension()

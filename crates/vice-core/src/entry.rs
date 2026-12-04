@@ -15,7 +15,11 @@ fn checked_name(name: &str) -> io::Result<()> {
             "Enter a name.",
         ));
     }
-    if name.encode_utf16().count() > 255 {
+    #[cfg(windows)]
+    let too_long = name.encode_utf16().count() > 255;
+    #[cfg(not(windows))]
+    let too_long = name.len() > 255;
+    if too_long {
         return Err(problem(
             io::ErrorKind::InvalidInput,
             "core.name_too_long",

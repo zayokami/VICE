@@ -145,13 +145,14 @@ pub fn set_language(language: Language, dir: Option<&Path>) -> Result<(), String
         (_, Some(dir)) => read_table(dir, language),
         (_, None) => Err("The application folder could not be located.".into()),
     };
+    let table = table?;
     ACTIVE.with_borrow_mut(|active| {
         active.language = language;
-        active.table = table.as_ref().cloned().unwrap_or_default();
+        active.table = table;
     });
     // Keep the kit's own strings (dialogs, menus) in step where it has a translation.
     gpui_kit::component::set_locale(language.code());
-    table.map(|_| ())
+    Ok(())
 }
 
 pub fn language() -> Language {
@@ -175,11 +176,31 @@ pub fn tf(key: &str, args: &[(&str, &str)]) -> String {
     fill(lookup(key), args)
 }
 
-fn fill(mut text: String, args: &[(&str, &str)]) -> String {
-    for (name, value) in args {
-        text = text.replace(&format!("{{{name}}}"), value);
+fn fill(text: String, args: &[(&str, &str)]) -> String {
+    // Replace in one pass so a value that itself contains `{name}` is not
+    // rewritten by a later argument.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 1..];
+        let Some(end) = tail.find('}') else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let name = &tail[..end];
+        if let Some((_, value)) = args.iter().find(|(key, _)| *key == name) {
+            out.push_str(value);
+        } else {
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = &tail[end + 1..];
     }
-    text
+    out.push_str(rest);
+    out
 }
 
 /// Translates a VICE-authored error reason; other errors keep the system's text.
@@ -293,6 +314,12 @@ mod tests {
         ] {
             assert_eq!(Language::from_system_locale(locale), expected, "{locale}");
         }
+    }
+
+    #[test]
+    fn placeholder_values_are_not_rescanned() {
+        assert_eq!(fill("{a} {b}".into(), &[("a", "{b}"), ("b", "X")]), "{b} X");
+        assert_eq!(fill("{missing}".into(), &[]), "{missing}");
     }
 
     #[test]

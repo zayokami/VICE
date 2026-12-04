@@ -375,10 +375,14 @@ pub fn resource_extended_size(prefix: &[u8]) -> Result<u32, String> {
 }
 
 fn inflate_exact(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
-    if expected == 0 || expected as u64 > MAX_EXTRACT_BYTES {
+    if expected == 0 {
+        return Ok(Vec::new());
+    }
+    if expected as u64 > MAX_EXTRACT_BYTES {
         return Err("the entry is too large".into());
     }
-    let mut out = Vec::with_capacity(expected);
+    // Do not trust the header for a full-size allocation; grow as needed.
+    let mut out = Vec::with_capacity(expected.min(1024 * 1024));
     let mut decoder = DeflateDecoder::new(raw).take(expected as u64 + 1);
     decoder
         .read_to_end(&mut out)
@@ -727,6 +731,17 @@ fn link_tree(entries: &mut [RpfEntry]) -> Result<(), RpfError> {
             }
         }
     }
+    // Validate ranges of unreachable directories too; an unrelated delete
+    // would otherwise fail later.
+    for entry in entries.iter() {
+        if let RpfEntryKind::Directory { first, count } = entry.kind
+            && first
+                .checked_add(count)
+                .is_none_or(|end| end > entries.len())
+        {
+            return Err(RpfError::Malformed("a directory range is out of bounds"));
+        }
+    }
     Ok(())
 }
 
@@ -1015,6 +1030,14 @@ fn write_rpf7_plan(
 ) -> Result<(), String> {
     use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 
+    if source
+        .canonicalize()
+        .ok()
+        .zip(destination.canonicalize().ok())
+        .is_some_and(|(source, destination)| source == destination)
+    {
+        return Err("the destination must differ from the source archive".into());
+    }
     if plans.is_empty() || !plans[0].is_dir() {
         return Err("the root entry must be a directory".into());
     }

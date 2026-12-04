@@ -2,7 +2,7 @@
 //! layered and read-only; the caller only warns and exits VICE, never deletes
 //! files.
 //!
-//! Three layers run over every project, whatever game it declares:
+//! Three layers run only for projects that declare GTA VI:
 //! - exact SHA-256 of the five original media files;
 //! - media metadata that survives re-encoding: the two known video durations
 //!   and resolutions, and perceptual hashes of the three map images;

@@ -171,7 +171,14 @@ impl SettingsStore {
     /// Copy the current file to `<name>.bak` when it is still a readable
     /// version-1 record. Backup failures must not block the save itself.
     fn back_up<T: DeserializeOwned>(&self, name: &str) {
-        let Ok(bytes) = fs::read(self.0.join(name)) else {
+        let path = self.0.join(name);
+        if fs::metadata(&path)
+            .map(|metadata| metadata.len() > 8 * 1024 * 1024)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let Ok(bytes) = fs::read(path) else {
             return;
         };
         let Ok(record) = serde_json::from_slice::<Versioned<T>>(&bytes) else {

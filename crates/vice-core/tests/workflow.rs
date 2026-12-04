@@ -211,13 +211,18 @@ fn opens_and_records_the_exact_legacy_manifest_without_migration() {
     assert_eq!(Project::open(&recent.path).unwrap().id, project.id);
     assert_eq!(fs::read(&path).unwrap(), LEGACY_JSON);
     assert!(!home.path().join(MANIFEST).exists());
-    for other in ["Vice.Project.json", "other.json"] {
-        let other = home.path().join(other);
-        assert_eq!(
-            Project::open(&other).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
-    }
+    #[cfg(windows)]
+    assert_eq!(
+        Project::open(&home.path().join("Vice.Project.json"))
+            .unwrap()
+            .id,
+        project.id
+    );
+    let other = home.path().join("other.json");
+    assert_eq!(
+        Project::open(&other).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
     let disguised = home.path().join("other.vicepf");
     fs::write(&disguised, LEGACY_JSON).unwrap();
     assert_eq!(
