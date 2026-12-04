@@ -190,8 +190,12 @@ fn open_manifest(path: &Path, mut options: fs::OpenOptions) -> io::Result<(fs::F
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        // Legacy JSON manifests get the same read-only sharing as VICEPF.
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
     }
     #[cfg(unix)]
     {
@@ -351,6 +355,7 @@ impl Project {
                     "Choose a valid name for the project folder.",
                 )
             })?;
+        crate::text::platform::check_name(OsStr::new(name))?;
         fs::create_dir(directory)?;
         let id = Uuid::new_v4();
         let manifest_path = directory.join(MANIFEST);

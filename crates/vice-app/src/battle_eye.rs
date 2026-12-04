@@ -74,14 +74,16 @@ fn read_log_tail(path: &Path) -> Option<String> {
 }
 
 fn is_launcher_log(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    name.eq_ignore_ascii_case("launcher.log")
-        || (bytes.len() == 15
-            && bytes[..8].eq_ignore_ascii_case(b"launcher")
-            && bytes[8] == b'.'
-            && bytes[9].is_ascii_digit()
-            && bytes[10].is_ascii_digit()
-            && bytes[11..].eq_ignore_ascii_case(b".log"))
+    let lower = name.to_ascii_lowercase();
+    lower == "launcher.log"
+        || lower
+            .strip_prefix("launcher.")
+            .and_then(|rest| rest.strip_suffix(".log"))
+            .is_some_and(|number| {
+                !number.is_empty()
+                    && number.len() <= 2
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
 }
 
 /// The last launch record for this game folder. `GTA5_Enhanced_BE.exe` means

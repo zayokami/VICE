@@ -471,8 +471,8 @@ fn pick(state: &State, aging: Duration, now: Instant) -> Option<usize> {
             Some((_, best_effective, best_priority, best_enqueued)) => {
                 effective > best_effective
                     || (effective == best_effective
-                        && (job.priority > best_priority
-                            || (job.priority == best_priority && job.enqueued < best_enqueued)))
+                        && (job.enqueued < best_enqueued
+                            || (job.enqueued == best_enqueued && job.priority > best_priority)))
             }
         };
         if better {

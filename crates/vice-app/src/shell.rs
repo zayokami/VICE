@@ -1196,6 +1196,21 @@ pub(crate) fn archive_has_backup(path: &Path) -> bool {
     archive_backup_path(path).is_file()
 }
 
+/// Removes the previous backup, refusing to delete an unrelated file that
+/// happens to share the reserved name.
+fn remove_old_backup(backup: &Path) -> Result<(), String> {
+    if !backup.is_file() {
+        return Ok(());
+    }
+    rpf::parse_file(backup).map_err(|reason| {
+        format!(
+            "{} already exists and is not a VICE backup ({reason})",
+            backup.display()
+        )
+    })?;
+    std::fs::remove_file(backup).map_err(|error| error.to_string())
+}
+
 /// Rewrites the archive beside itself, verifies the result, and swaps it in
 /// after keeping the original as `<archive>.vice.bak`.
 fn replace_archive_on_disk(
@@ -1252,9 +1267,7 @@ fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), Stri
     let parsed = rpf::parse_file(temp.path())?;
     rpf::validate_data_ranges(temp.path(), &parsed)?;
     let backup = archive_backup_path(path);
-    if backup.is_file() {
-        std::fs::remove_file(&backup).map_err(|error| error.to_string())?;
-    }
+    remove_old_backup(&backup)?;
     let wide = |value: &Path| {
         value
             .as_os_str()
@@ -1288,9 +1301,7 @@ fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), Stri
     let parsed = rpf::parse_file(temp.path())?;
     rpf::validate_data_ranges(temp.path(), &parsed)?;
     let backup = archive_backup_path(path);
-    if backup.is_file() {
-        std::fs::remove_file(&backup).map_err(|error| error.to_string())?;
-    }
+    remove_old_backup(&backup)?;
     std::fs::rename(path, &backup).map_err(|error| error.to_string())?;
     match temp.persist(path) {
         Ok(_) => Ok(()),

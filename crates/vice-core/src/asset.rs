@@ -143,7 +143,7 @@ impl Project {
         check_cancelled()?;
         // Unix writers can ignore the advisory lock or replace a parent directory.
         #[cfg(unix)]
-        let (_, current_file) = self.open_asset_reader(relative)?;
+        let (_, current_file) = self.open_asset_reader(relative).map_err(|_| changed())?;
         #[cfg(unix)]
         let after = regular_metadata(&current_file)?;
         #[cfg(unix)]

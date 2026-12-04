@@ -59,14 +59,24 @@ fn embed_icon(manifest: &Path) {
 }
 
 /// Removes the opaque white background rectangle, leaving only the dark modules.
+/// The fill attribute is matched case-insensitively and in any attribute order.
 fn without_white_background(svg: &str) -> String {
-    let Some(start) = svg.find("<path fill=\"#fff\"") else {
-        return svg.to_owned();
-    };
-    let Some(length) = svg[start..].find("/>") else {
-        return svg.to_owned();
-    };
-    let mut out = svg.to_owned();
-    out.replace_range(start..start + length + 2, "");
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(start) = rest.find("<path") {
+        let Some(end) = rest[start..].find('>').map(|index| start + index) else {
+            break;
+        };
+        let tag = &rest[start..=end];
+        let lower = tag.to_ascii_lowercase();
+        let white = lower.contains("fill=\"#fff\"") || lower.contains("fill=\"#ffffff\"");
+        if white && tag.trim_end().ends_with("/>") {
+            out.push_str(&rest[..start]);
+        } else {
+            out.push_str(&rest[..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
     out
 }
