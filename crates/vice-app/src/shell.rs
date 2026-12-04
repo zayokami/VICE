@@ -276,6 +276,7 @@ impl DebugTarget {
             Self::Unlock => {
                 shell.unlock_prompt = true;
                 shell.unlock_prompt_dont_ask = false;
+                shell.unlock_focus_pending = true;
             }
             Self::ErrorBanner => {
                 shell.feedback = Feedback::Error {
@@ -1056,6 +1057,11 @@ pub struct Shell {
     /// The license box scrolls only after a click, and the click locks it.
     pub about_license_scroll: bool,
     pub about_focus: FocusHandle,
+    pub delete_focus: FocusHandle,
+    pub delete_focus_pending: bool,
+    pub unlock_focus: FocusHandle,
+    pub unlock_focus_pending: bool,
+    pub focus_list_pending: bool,
     /// The hidden Magic 8-Ball window is open.
     pub eight_ball_open: bool,
     /// The reply shown by the Magic 8-Ball, as an index into its answer keys.
@@ -1506,6 +1512,11 @@ impl Shell {
             about_groups: [true; 4],
             about_license_scroll: false,
             about_focus: cx.focus_handle().tab_stop(true),
+            delete_focus: cx.focus_handle().tab_stop(true),
+            delete_focus_pending: false,
+            unlock_focus: cx.focus_handle().tab_stop(true),
+            unlock_focus_pending: false,
+            focus_list_pending: false,
             eight_ball_open: false,
             eight_ball_answer: 0,
             eight_ball_focus: cx.focus_handle().tab_stop(true),
@@ -2057,7 +2068,7 @@ impl Shell {
 
     pub fn close_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_project = None;
-        window.focus(&self.focus, cx);
+        self.focus_main_surface(window, cx);
         cx.notify();
     }
 
@@ -2158,6 +2169,7 @@ impl Shell {
                         this.project = Some(project);
                         this.navigation_epoch += 1;
                         this.reset_browser();
+                        this.focus_list_pending = true;
                         this.recovery = recovered;
                         this.browser.set_expanded(Path::new(""), true);
                         if same_epoch {
@@ -3188,7 +3200,7 @@ impl Shell {
 
     pub fn close_debug_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.debug_menu = false;
-        window.focus(&self.focus, cx);
+        self.focus_main_surface(window, cx);
         cx.notify();
     }
 
@@ -3268,6 +3280,7 @@ impl Shell {
             if self.prefs.edit_lock_prompt {
                 self.unlock_prompt = true;
                 self.unlock_prompt_dont_ask = false;
+                self.unlock_focus_pending = true;
             } else {
                 self.set_edit_locked(false, cx);
             }
@@ -3282,17 +3295,19 @@ impl Shell {
         cx.notify();
     }
 
-    pub fn confirm_unlock(&mut self, cx: &mut Context<Self>) {
+    pub fn confirm_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.unlock_prompt_dont_ask {
             self.prefs.edit_lock_prompt = false;
         }
         self.unlock_prompt = false;
         self.set_edit_locked(false, cx);
+        self.focus_main_surface(window, cx);
         cx.notify();
     }
 
-    pub fn cancel_unlock(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.unlock_prompt = false;
+        self.focus_main_surface(window, cx);
         cx.notify();
     }
 
@@ -3302,10 +3317,26 @@ impl Shell {
         cx.notify();
     }
 
+    /// Returns focus to whatever surface was underneath a modal.
+    fn focus_main_surface(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Workspace {
+            if self.show_editor
+                && let Some(editor) = &self.editor
+                && editor.read(cx).has_tabs()
+            {
+                editor.update(cx, |editor, cx| editor.focus_active(window, cx));
+                return;
+            }
+            window.focus(&self.list_focus, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
     pub fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.about_open = false;
         self.about_license_scroll = false;
-        window.focus(&self.focus, cx);
+        self.focus_main_surface(window, cx);
         cx.notify();
     }
 
@@ -3319,7 +3350,7 @@ impl Shell {
 
     pub fn close_eight_ball(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.eight_ball_open = false;
-        window.focus(&self.focus, cx);
+        self.focus_main_surface(window, cx);
         cx.notify();
     }
 
@@ -3420,7 +3451,7 @@ impl Shell {
 
     pub fn close_sponsor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sponsor_open = false;
-        window.focus(&self.focus, cx);
+        self.focus_main_surface(window, cx);
         cx.notify();
     }
 
@@ -4535,6 +4566,7 @@ impl Shell {
             name,
             is_dir: kind == EntryKind::Directory,
         });
+        self.delete_focus_pending = true;
         cx.notify();
     }
 
@@ -4568,6 +4600,7 @@ impl Shell {
             name: entry.name.clone(),
             is_dir: entry.is_dir(),
         });
+        self.delete_focus_pending = true;
         cx.notify();
     }
 
@@ -6880,6 +6913,18 @@ impl Shell {
                 .editor
                 .as_ref()
                 .is_some_and(|editor| editor.read(cx).has_tabs());
+        if !self.show_editor {
+            // The button says "Back to assets", so no other centre surface may
+            // remain selected behind the list.
+            self.search = None;
+            self.hex = None;
+            self.report = None;
+            self.hashgen = None;
+            self.texture_preview = None;
+            self.ytd = None;
+            self.rpf = None;
+            self.wtd = None;
+        }
         self.compact_pane = CompactPane::Content;
         if self.show_editor {
             self.editor

@@ -2535,13 +2535,17 @@ impl Shell {
 
     /// The Edit Mode confirmation: turning writes back on asks first.
     fn unlock_edit_window(
-        &self,
+        &mut self,
         ink: Ink,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.unlock_prompt {
             return None;
+        }
+        if self.unlock_focus_pending {
+            self.unlock_focus_pending = false;
+            window.focus(&self.unlock_focus, cx);
         }
         let dont_ask = self.unlock_prompt_dont_ask;
         Some(
@@ -2554,12 +2558,27 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.cancel_unlock(window, cx)),
+                )
                 .child(crate::motion::reveal(
                     "unlock-edit",
                     div()
                         .id("unlock-edit")
                         .debug_selector(|| "unlock-edit".into())
                         .role(Role::Alert)
+                        .track_focus(&self.unlock_focus)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.cancel_unlock(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .w(px(460.))
                         .flex()
                         .flex_col()
@@ -2601,7 +2620,7 @@ impl Shell {
                                         "stay-locked",
                                         t("editmode.stay_locked"),
                                         cx,
-                                        |shell, _, cx| shell.cancel_unlock(cx),
+                                        |shell, window, cx| shell.cancel_unlock(window, cx),
                                     )
                                     .small()
                                     .h(px(size::BUTTON)),
@@ -2611,7 +2630,7 @@ impl Shell {
                                         "unlock-edit-confirm",
                                         t("editmode.unlock_button"),
                                         cx,
-                                        |shell, _, cx| shell.confirm_unlock(cx),
+                                        |shell, window, cx| shell.confirm_unlock(window, cx),
                                     )
                                     .primary()
                                     .small()
@@ -2727,12 +2746,16 @@ impl Shell {
 
     /// The Recycle Bin confirmation for one asset entry.
     fn delete_prompt_window(
-        &self,
+        &mut self,
         ink: Ink,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let prompt = self.delete_prompt.as_ref()?;
+        if self.delete_focus_pending {
+            self.delete_focus_pending = false;
+            window.focus(&self.delete_focus, cx);
+        }
         let (title, body) = match &prompt.target {
             DeleteTarget::Project(_) => (
                 tf("fileops.delete_title", &[("name", &prompt.name)]),
@@ -2762,12 +2785,27 @@ impl Shell {
                 .justify_center()
                 .bg(cx.theme().overlay)
                 .on_action(cx.listener(|shell, _: &Escape, _, cx| shell.cancel_delete(cx)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, _, cx| shell.cancel_delete(cx)),
+                )
                 .child(crate::motion::reveal(
                     "delete-prompt",
                     div()
                         .id("delete-prompt")
                         .debug_selector(|| "delete-prompt".into())
                         .role(Role::Alert)
+                        .track_focus(&self.delete_focus)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.cancel_delete(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .w(px(440.))
                         .flex()
                         .flex_col()
@@ -3536,6 +3574,14 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_list_pending {
+            self.focus_list_pending = false;
+            if self.page == Page::Workspace {
+                cx.defer_in(window, |shell, window, cx| {
+                    window.focus(&shell.list_focus, cx);
+                });
+            }
+        }
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
         let scale = window.scale_factor();
@@ -3593,9 +3639,19 @@ impl Render for Shell {
                     return;
                 }
                 if shell.rpf.is_some() {
-                    shell.focus_archive_filter(window, cx)
-                } else {
-                    shell.focus_asset_filter(window, cx)
+                    shell.focus_archive_filter(window, cx);
+                    return;
+                }
+                let assets_visible = !shell.show_editor
+                    && shell.search.is_none()
+                    && shell.hex.is_none()
+                    && shell.report.is_none()
+                    && shell.hashgen.is_none()
+                    && shell.wtd.is_none()
+                    && shell.ytd.is_none()
+                    && shell.texture_preview.is_none();
+                if assets_visible {
+                    shell.focus_asset_filter(window, cx);
                 }
             }))
             .on_action(cx.listener(|shell, _: &SearchProject, window, cx| {

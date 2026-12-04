@@ -507,6 +507,46 @@ fn global_shortcuts_stay_inert_while_a_modal_is_open(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn delete_and_unlock_prompts_close_with_escape(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let project = Project::create(&temp.path().join("demo")).unwrap();
+    fs::write(project.root.join("file.txt"), b"x").unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_delete_at(
+                Path::new("file.txt").to_owned(),
+                vice_core::EntryKind::File,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    });
+    assert!(cx.read(|cx| shell.read(cx).delete_prompt.is_some()));
+    view.update(|window, cx| window.press("escape", cx));
+    assert!(cx.read(|cx| shell.read(cx).delete_prompt.is_none()));
+
+    view.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.prefs.edit_locked = true;
+            shell.toggle_edit_lock(cx);
+        });
+        window.render_frame(cx);
+    });
+    assert!(cx.read(|cx| shell.read(cx).unlock_prompt));
+    view.update(|window, cx| window.press("escape", cx));
+    assert!(cx.read(|cx| !shell.read(cx).unlock_prompt));
+}
+
+#[gpui_kit::test]
 fn switching_projects_clears_open_file_prompts(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let first = Project::create(&temp.path().join("first")).unwrap();
