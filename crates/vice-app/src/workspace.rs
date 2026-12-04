@@ -2420,6 +2420,21 @@ impl Shell {
                         .px(px(8.)),
                     );
                 }
+                if archive.is_some_and(|archive| {
+                    archive.header.version == rpf::RPF7_MAGIC && rpf::is_readable(&archive.header)
+                }) {
+                    panel = panel.child(
+                        action(
+                            "rpf-delete-entry",
+                            t("rpf.delete_entry"),
+                            cx,
+                            |shell, _, cx| shell.open_archive_delete_prompt(cx),
+                        )
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.)),
+                    );
+                }
             }
             panel
         });
@@ -2503,6 +2518,26 @@ impl Shell {
                             .h(px(size::BUTTON))
                             .px(px(8.))
                             .disabled(surface.selection.is_empty()),
+                        )
+                        .when(
+                            archive.is_some_and(|archive| {
+                                archive.header.version == rpf::RPF7_MAGIC
+                                    && rpf::is_readable(&archive.header)
+                            }),
+                            |bar| {
+                                bar.child(
+                                    action(
+                                        "rpf-add-file",
+                                        t("rpf.add_file"),
+                                        cx,
+                                        |shell, _, cx| shell.add_archive_file(cx),
+                                    )
+                                    .icon(Icon::new(IconName::Plus).with_size(px(size::ICON_SMALL)))
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .px(px(8.)),
+                                )
+                            },
                         )
                         .when(
                             self.project.as_ref().is_some_and(|project| {

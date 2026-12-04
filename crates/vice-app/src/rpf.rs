@@ -737,6 +737,313 @@ fn align_512(value: u64) -> u64 {
     (value + 511) & !511
 }
 
+/// The structured form of one RPF7 entry used while rebuilding an archive.
+enum PlanKind {
+    Directory {
+        first: u32,
+        count: u32,
+    },
+    Binary {
+        packed_size: u32,
+        unpacked_size: u32,
+        encrypted: bool,
+    },
+    Resource {
+        packed_size: u32,
+        system_flags: u32,
+        graphics_flags: u32,
+        offset_flag: bool,
+    },
+}
+
+enum PlanData {
+    None,
+    Original { offset: u64, stored: u64 },
+    New(Vec<u8>),
+}
+
+impl PlanData {
+    fn stored(&self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Original { stored, .. } => *stored,
+            Self::New(bytes) => bytes.len() as u64,
+        }
+    }
+}
+
+struct PlanEntry {
+    name_offset: usize,
+    kind: PlanKind,
+    data: PlanData,
+}
+
+impl PlanEntry {
+    fn is_dir(&self) -> bool {
+        matches!(self.kind, PlanKind::Directory { .. })
+    }
+}
+
+/// Reads an RPF7 archive's entry table and names into a mutable plan.
+fn plan_from_archive(
+    source: &Path,
+    archive: &RpfArchive,
+) -> Result<(Vec<u8>, Vec<PlanEntry>), String> {
+    use std::io::Read as _;
+
+    if archive.header.version != RPF7_MAGIC {
+        return Err("only RPF7 archives can be rewritten yet".into());
+    }
+    let count = usize::try_from(archive.header.entries)
+        .map_err(|_| "the entry table is too large".to_owned())?;
+    if archive.entries.len() != count {
+        return Err("the parsed entry count does not match the header".into());
+    }
+    let entries_len = count
+        .checked_mul(16)
+        .ok_or_else(|| "the entry table is too large".to_owned())?;
+    let names_start = 16usize
+        .checked_add(entries_len)
+        .ok_or_else(|| "the entry table is too large".to_owned())?;
+    let names_end = names_start
+        .checked_add(archive.header.size as usize)
+        .ok_or_else(|| "the name table is too large".to_owned())?;
+    let mut file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let mut toc = vec![0u8; names_end];
+    file.read_exact(&mut toc)
+        .map_err(|error| error.to_string())?;
+    let names = toc[names_start..names_end].to_vec();
+    let mut plans = Vec::with_capacity(count);
+    for index in 0..count {
+        let record = &toc[16 + index * 16..16 + (index + 1) * 16];
+        let second = u32_at(record, 4);
+        let name_offset = if second == DIRECTORY_TAG {
+            u32_at(record, 0) as usize
+        } else {
+            u16_at(record, 0) as usize
+        };
+        let (kind, data) = match archive.entries[index].kind {
+            RpfEntryKind::Directory { first, count } => (
+                PlanKind::Directory {
+                    first: first as u32,
+                    count: count as u32,
+                },
+                PlanData::None,
+            ),
+            RpfEntryKind::Binary {
+                packed_size,
+                unpacked_size,
+                offset,
+                encrypted,
+            } => {
+                let stored = if packed_size == 0 {
+                    unpacked_size
+                } else {
+                    packed_size
+                };
+                (
+                    PlanKind::Binary {
+                        packed_size,
+                        unpacked_size,
+                        encrypted,
+                    },
+                    PlanData::Original {
+                        offset,
+                        stored: u64::from(stored),
+                    },
+                )
+            }
+            RpfEntryKind::Resource {
+                packed_size,
+                size,
+                offset,
+                system_flags,
+                graphics_flags,
+            } => {
+                let stored = if packed_size == 0 { size } else { packed_size };
+                (
+                    PlanKind::Resource {
+                        packed_size,
+                        system_flags,
+                        graphics_flags,
+                        offset_flag: record[7] & 0x80 != 0,
+                    },
+                    PlanData::Original {
+                        offset,
+                        stored: u64::from(stored),
+                    },
+                )
+            }
+        };
+        plans.push(PlanEntry {
+            name_offset,
+            kind,
+            data,
+        });
+    }
+    Ok((names, plans))
+}
+
+/// Serializes a plan into a new RPF7 archive. Untouched entries are copied
+/// byte-for-byte from `source`; new entries are stored uncompressed.
+fn write_rpf7_plan(
+    source: &Path,
+    destination: &Path,
+    encryption: u32,
+    names: &[u8],
+    plans: &[PlanEntry],
+) -> Result<(), String> {
+    use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+
+    if plans.is_empty() || !plans[0].is_dir() {
+        return Err("the root entry must be a directory".into());
+    }
+    let count = u32::try_from(plans.len()).map_err(|_| "too many entries".to_owned())?;
+    let names_len =
+        u32::try_from(names.len()).map_err(|_| "the name table is too large".to_owned())?;
+    let entries_len = plans
+        .len()
+        .checked_mul(16)
+        .ok_or_else(|| "the entry table is too large".to_owned())?;
+    let toc_len = 16usize
+        .checked_add(entries_len)
+        .and_then(|value| value.checked_add(names.len()))
+        .ok_or_else(|| "the table of contents is too large".to_owned())?;
+    let mut records = vec![0u8; entries_len];
+    let mut ranges = Vec::with_capacity(plans.len());
+    let mut position = align_512(toc_len as u64);
+    for (index, plan) in plans.iter().enumerate() {
+        let stored = plan.data.stored();
+        let offset = position;
+        let blocks = offset / 512;
+        let record = &mut records[index * 16..index * 16 + 16];
+        match &plan.kind {
+            PlanKind::Directory { first, count } => {
+                if plan.name_offset > u32::MAX as usize {
+                    return Err("a directory name offset is too large".into());
+                }
+                record[0..4].copy_from_slice(&(plan.name_offset as u32).to_le_bytes());
+                record[4..8].copy_from_slice(&DIRECTORY_TAG.to_le_bytes());
+                record[8..12].copy_from_slice(&first.to_le_bytes());
+                record[12..16].copy_from_slice(&count.to_le_bytes());
+            }
+            PlanKind::Binary {
+                packed_size,
+                unpacked_size,
+                encrypted,
+            } => {
+                if plan.name_offset > u16::MAX as usize {
+                    return Err("the name table is too large for a binary entry".into());
+                }
+                if blocks > 0x00FF_FFFF {
+                    return Err("the archive is too large for 24-bit entry offsets".into());
+                }
+                let packed =
+                    (plan.name_offset as u64) | ((*packed_size as u64) << 16) | (blocks << 40);
+                record[0..8].copy_from_slice(&packed.to_le_bytes());
+                record[8..12].copy_from_slice(&unpacked_size.to_le_bytes());
+                record[12..16].copy_from_slice(&u32::from(*encrypted).to_le_bytes());
+            }
+            PlanKind::Resource {
+                packed_size,
+                system_flags,
+                graphics_flags,
+                offset_flag,
+            } => {
+                if plan.name_offset > u16::MAX as usize {
+                    return Err("the name table is too large for a resource entry".into());
+                }
+                if blocks > 0x7F_FFFF {
+                    return Err("the archive is too large for 23-bit resource offsets".into());
+                }
+                record[0..2].copy_from_slice(&(plan.name_offset as u16).to_le_bytes());
+                record[2] = *packed_size as u8;
+                record[3] = (*packed_size >> 8) as u8;
+                record[4] = (*packed_size >> 16) as u8;
+                record[5] = blocks as u8;
+                record[6] = (blocks >> 8) as u8;
+                record[7] = (u8::from(*offset_flag) << 7) | ((blocks >> 16) as u8 & 0x7F);
+                record[8..12].copy_from_slice(&system_flags.to_le_bytes());
+                record[12..16].copy_from_slice(&graphics_flags.to_le_bytes());
+            }
+        }
+        let old_offset = match &plan.data {
+            PlanData::Original { offset, .. } => Some(*offset),
+            _ => None,
+        };
+        ranges.push((offset, stored, old_offset));
+        position = align_512(offset.saturating_add(stored));
+    }
+
+    let mut header = [0u8; 16];
+    header[0..4].copy_from_slice(&RPF7_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&count.to_le_bytes());
+    header[8..12].copy_from_slice(&names_len.to_le_bytes());
+    header[12..16].copy_from_slice(&encryption.to_le_bytes());
+
+    let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let source_len = source_file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .len();
+    let file = std::fs::File::create(destination).map_err(|error| error.to_string())?;
+    let mut out = BufWriter::new(file);
+    out.write_all(&header).map_err(|error| error.to_string())?;
+    out.write_all(&records).map_err(|error| error.to_string())?;
+    out.write_all(names).map_err(|error| error.to_string())?;
+    let data_start = align_512(toc_len as u64);
+    let mut written = toc_len as u64;
+    let padding = data_start - written;
+    if padding > 0 {
+        out.write_all(&vec![0u8; padding as usize])
+            .map_err(|error| error.to_string())?;
+        written = data_start;
+    }
+    let mut buffer = vec![0u8; 64 * 1024];
+    for (index, (offset, stored, old_offset)) in ranges.iter().enumerate() {
+        if plans[index].is_dir() {
+            continue;
+        }
+        if *offset > written {
+            let padding = *offset - written;
+            out.write_all(&vec![0u8; padding as usize])
+                .map_err(|error| error.to_string())?;
+            written = *offset;
+        }
+        match &plans[index].data {
+            PlanData::New(bytes) => {
+                out.write_all(bytes).map_err(|error| error.to_string())?;
+            }
+            PlanData::Original { stored, .. } => {
+                let old_offset =
+                    old_offset.ok_or_else(|| "a source range is missing".to_owned())?;
+                if old_offset.saturating_add(*stored) > source_len {
+                    return Err("an entry points past the end of the archive".into());
+                }
+                source_file
+                    .seek(SeekFrom::Start(old_offset))
+                    .map_err(|error| error.to_string())?;
+                let mut remaining = *stored;
+                while remaining > 0 {
+                    let chunk = remaining.min(buffer.len() as u64) as usize;
+                    source_file
+                        .read_exact(&mut buffer[..chunk])
+                        .map_err(|error| error.to_string())?;
+                    out.write_all(&buffer[..chunk])
+                        .map_err(|error| error.to_string())?;
+                    remaining -= chunk as u64;
+                }
+            }
+            PlanData::None => {}
+        }
+        written = written.saturating_add(*stored);
+    }
+    out.flush().map_err(|error| error.to_string())?;
+    let file = out.into_inner().map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Rebuilds an unencrypted RPF7 archive into `destination`, replacing one
 /// binary entry with `bytes`. All other entry data is copied byte-for-byte.
 /// The new entry is stored uncompressed, so no codec is needed.
@@ -747,189 +1054,195 @@ pub fn replace_rpf7_entry(
     entry_index: usize,
     bytes: &[u8],
 ) -> Result<(), String> {
-    use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
-
-    if archive.header.version != RPF7_MAGIC {
-        return Err("only RPF7 archives can be rewritten yet".into());
-    }
     if !matches!(archive.header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
         return Err("the archive table of contents is encrypted".into());
     }
     if bytes.len() > u32::MAX as usize {
         return Err("the replacement file is too large".into());
     }
-    let target = archive
-        .entries
-        .get(entry_index)
-        .ok_or_else(|| "the entry index is out of range".to_owned())?;
-    match target.kind {
-        RpfEntryKind::Binary { encrypted, .. } if !encrypted => {}
-        RpfEntryKind::Binary { .. } => return Err("encrypted entries cannot be replaced".into()),
+    match archive.entries.get(entry_index).map(|entry| entry.kind) {
+        Some(RpfEntryKind::Binary { encrypted, .. }) if !encrypted => {}
+        Some(RpfEntryKind::Binary { .. }) => {
+            return Err("encrypted entries cannot be replaced".into());
+        }
         _ => return Err("only binary entries can be replaced yet".into()),
     }
+    let (names, mut plans) = plan_from_archive(source, archive)?;
+    plans[entry_index].kind = PlanKind::Binary {
+        packed_size: 0,
+        unpacked_size: bytes.len() as u32,
+        encrypted: false,
+    };
+    plans[entry_index].data = PlanData::New(bytes.to_vec());
+    write_rpf7_plan(
+        source,
+        destination,
+        archive.header.encryption,
+        &names,
+        &plans,
+    )
+}
 
-    let entries_len = usize::try_from(archive.header.entries)
-        .ok()
-        .and_then(|count| count.checked_mul(16))
-        .ok_or_else(|| "the entry table is too large".to_owned())?;
-    if archive.entries.len() != archive.header.entries as usize {
-        return Err("the parsed entry count does not match the header".into());
+/// Removes one entry, or a directory and its whole subtree, and rebuilds the
+/// archive. Names are left in the name pool even when unused.
+pub fn delete_rpf7_entry(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    entry_index: usize,
+) -> Result<(), String> {
+    if !matches!(archive.header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
+        return Err("the archive table of contents is encrypted".into());
     }
-    let names_start = 16usize
-        .checked_add(entries_len)
-        .ok_or_else(|| "the entry table is too large".to_owned())?;
-    let names_end = names_start
-        .checked_add(archive.header.size as usize)
-        .ok_or_else(|| "the name table is too large".to_owned())?;
-    let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
-    let source_len = source_file
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .len();
-    if source_len < names_end as u64 {
-        return Err("the archive table of contents is incomplete".into());
+    let count = archive.entries.len();
+    if entry_index == 0 || entry_index >= count {
+        return Err("the root entry cannot be deleted".into());
     }
-    let mut toc = vec![0u8; names_end];
-    source_file
-        .read_exact(&mut toc)
-        .map_err(|error| error.to_string())?;
-    let mut records = toc[16..names_start].to_vec();
-
-    struct DataRange {
-        offset: u64,
-        stored: u64,
-        old_offset: Option<u64>,
-    }
-    let mut ranges = Vec::with_capacity(archive.entries.len());
-    let mut position = align_512(names_end as u64);
+    let mut children = vec![Vec::new(); count];
     for (index, entry) in archive.entries.iter().enumerate() {
-        let stored = match entry.kind {
-            RpfEntryKind::Directory { .. } => {
-                ranges.push(DataRange {
-                    offset: 0,
-                    stored: 0,
-                    old_offset: None,
-                });
-                continue;
-            }
-            RpfEntryKind::Binary {
-                packed_size,
-                unpacked_size,
-                ..
-            } => u64::from(if packed_size == 0 {
-                unpacked_size
-            } else {
-                packed_size
-            }),
-            RpfEntryKind::Resource {
-                packed_size, size, ..
-            } => u64::from(if packed_size == 0 { size } else { packed_size }),
-        };
-        let offset = position;
-        if !offset.is_multiple_of(512) {
-            return Err("an entry offset is not block aligned".into());
+        if let Some(parent) = entry.parent
+            && parent < count
+        {
+            children[parent].push(index);
         }
-        let blocks = offset / 512;
-        let record = &mut records[index * 16..index * 16 + 16];
-        match entry.kind {
-            RpfEntryKind::Binary { .. } => {
-                if blocks > 0x00FF_FFFF {
-                    return Err("the archive is too large for 24-bit entry offsets".into());
-                }
-                let name_offset = u64::from(u16::from_le_bytes([record[0], record[1]]));
-                if index == entry_index {
-                    let packed = name_offset | (blocks << 40);
-                    record[0..8].copy_from_slice(&packed.to_le_bytes());
-                    record[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    record[12..16].copy_from_slice(&0u32.to_le_bytes());
-                } else {
-                    let packed = u64::from_le_bytes(record[0..8].try_into().unwrap());
-                    let packed_size = (packed >> 16) & 0x00FF_FFFF;
-                    let packed = name_offset | (packed_size << 16) | (blocks << 40);
-                    record[0..8].copy_from_slice(&packed.to_le_bytes());
-                }
-            }
-            RpfEntryKind::Resource { .. } => {
-                if blocks > 0x7F_FFFF {
-                    return Err("the archive is too large for 23-bit resource offsets".into());
-                }
-                record[5] = blocks as u8;
-                record[6] = (blocks >> 8) as u8;
-                record[7] = (record[7] & 0x80) | ((blocks >> 16) as u8 & 0x7F);
-            }
-            RpfEntryKind::Directory { .. } => unreachable!(),
-        }
-        let old_offset = match entry.kind {
-            RpfEntryKind::Binary { offset, .. } | RpfEntryKind::Resource { offset, .. } => offset,
-            RpfEntryKind::Directory { .. } => unreachable!(),
-        };
-        ranges.push(DataRange {
-            offset,
-            stored,
-            old_offset: (index != entry_index).then_some(old_offset),
-        });
-        position = align_512(offset.saturating_add(stored));
     }
-
-    let file = std::fs::File::create(destination).map_err(|error| error.to_string())?;
-    let mut out = BufWriter::new(file);
-    out.write_all(&toc[..16])
-        .map_err(|error| error.to_string())?;
-    out.write_all(&records).map_err(|error| error.to_string())?;
-    out.write_all(&toc[names_start..names_end])
-        .map_err(|error| error.to_string())?;
-    let data_start = align_512(names_end as u64);
-    let mut written = names_end as u64;
-    let padding = data_start - written;
-    if padding > 0 {
-        out.write_all(&vec![0u8; padding as usize])
-            .map_err(|error| error.to_string())?;
-        written = data_start;
-    }
-    let mut buffer = vec![0u8; 64 * 1024];
-    for (index, range) in ranges.iter().enumerate() {
-        if matches!(archive.entries[index].kind, RpfEntryKind::Directory { .. }) {
+    let mut remove = vec![false; count];
+    let mut stack = vec![entry_index];
+    while let Some(index) = stack.pop() {
+        if remove[index] {
             continue;
         }
-        if range.offset > written {
-            let padding = range.offset - written;
-            out.write_all(&vec![0u8; padding as usize])
-                .map_err(|error| error.to_string())?;
-            written = range.offset;
-        }
-        if index == entry_index {
-            out.write_all(bytes).map_err(|error| error.to_string())?;
-        } else {
-            let old_offset = range
-                .old_offset
-                .ok_or_else(|| "a source range is missing".to_owned())?;
-            if old_offset.saturating_add(range.stored) > source_len {
-                return Err("an entry points past the end of the archive".into());
-            }
-            source_file
-                .seek(SeekFrom::Start(old_offset))
-                .map_err(|error| error.to_string())?;
-            let mut remaining = range.stored;
-            while remaining > 0 {
-                let chunk = remaining.min(buffer.len() as u64) as usize;
-                source_file
-                    .read_exact(&mut buffer[..chunk])
-                    .map_err(|error| error.to_string())?;
-                out.write_all(&buffer[..chunk])
-                    .map_err(|error| error.to_string())?;
-                remaining -= chunk as u64;
-            }
-        }
-        written = written.saturating_add(if index == entry_index {
-            bytes.len() as u64
-        } else {
-            range.stored
-        });
+        remove[index] = true;
+        stack.extend(children[index].iter().copied());
     }
-    out.flush().map_err(|error| error.to_string())?;
-    let file = out.into_inner().map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
-    Ok(())
+    let mut kept_prefix = vec![0usize; count + 1];
+    for index in 0..count {
+        kept_prefix[index + 1] = kept_prefix[index] + usize::from(!remove[index]);
+    }
+    let (names, plans) = plan_from_archive(source, archive)?;
+    let mut kept = Vec::with_capacity(kept_prefix[count]);
+    for (index, plan) in plans.into_iter().enumerate() {
+        if remove[index] {
+            continue;
+        }
+        let PlanEntry {
+            name_offset,
+            kind,
+            data,
+        } = plan;
+        match kind {
+            PlanKind::Directory { first, count } => {
+                let start = first as usize;
+                let end = start
+                    .checked_add(count as usize)
+                    .filter(|end| *end <= archive.entries.len())
+                    .ok_or_else(|| "a directory range is out of bounds".to_owned())?;
+                kept.push(PlanEntry {
+                    name_offset,
+                    kind: PlanKind::Directory {
+                        first: kept_prefix[start] as u32,
+                        count: (kept_prefix[end] - kept_prefix[start]) as u32,
+                    },
+                    data: PlanData::None,
+                });
+            }
+            kind => kept.push(PlanEntry {
+                name_offset,
+                kind,
+                data,
+            }),
+        }
+    }
+    write_rpf7_plan(
+        source,
+        destination,
+        archive.header.encryption,
+        &names,
+        &kept,
+    )
+}
+
+/// Adds one uncompressed binary file to a directory and rebuilds the archive.
+/// Returns the new entry's index.
+pub fn add_rpf7_file(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    parent: usize,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<usize, String> {
+    if !matches!(archive.header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
+        return Err("the archive table of contents is encrypted".into());
+    }
+    if bytes.len() > u32::MAX as usize {
+        return Err("the file is too large".into());
+    }
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().any(|ch| {
+            ch == '/'
+                || ch == '\\'
+                || ch == '\0'
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return Err("choose a valid entry name".into());
+    }
+    let (first, count) = match archive.entries.get(parent).map(|entry| entry.kind) {
+        Some(RpfEntryKind::Directory { first, count }) => (first, count),
+        _ => return Err("the target is not a directory".into()),
+    };
+    if archive
+        .entries
+        .iter()
+        .any(|entry| entry.parent == Some(parent) && entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err("an entry with that name already exists".into());
+    }
+    let (mut names, mut plans) = plan_from_archive(source, archive)?;
+    let name_offset = names.len();
+    if name_offset > u16::MAX as usize {
+        return Err("the name table is too large".into());
+    }
+    names.extend_from_slice(name.as_bytes());
+    names.push(0);
+    let insert_at = first
+        .checked_add(count)
+        .filter(|index| *index <= plans.len())
+        .ok_or_else(|| "the directory range is out of bounds".to_owned())?;
+    for plan in &mut plans {
+        if let PlanKind::Directory { first, count } = &mut plan.kind {
+            let start = *first as usize;
+            let length = *count as usize;
+            let shifted = start + usize::from(start >= insert_at);
+            let grown = length + usize::from(insert_at > start && insert_at <= start + length);
+            *first = shifted as u32;
+            *count = grown as u32;
+        }
+    }
+    plans.insert(
+        insert_at,
+        PlanEntry {
+            name_offset,
+            kind: PlanKind::Binary {
+                packed_size: 0,
+                unpacked_size: bytes.len() as u32,
+                encrypted: false,
+            },
+            data: PlanData::New(bytes),
+        },
+    );
+    write_rpf7_plan(
+        source,
+        destination,
+        archive.header.encryption,
+        &names,
+        &plans,
+    )?;
+    Ok(insert_at)
 }
 
 pub fn joaat(text: &str) -> u32 {
@@ -1597,6 +1910,108 @@ pub(crate) mod tests {
                 assert_eq!(offset % 512, 0);
             }
         }
+    }
+
+    fn extract_entry(path: &std::path::Path, entry: &RpfEntry) -> Vec<u8> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let spec = entry.extract_spec().unwrap();
+        let mut file = std::fs::File::open(path).unwrap();
+        file.seek(SeekFrom::Start(spec.offset)).unwrap();
+        let mut stored = vec![0u8; spec.stored_size as usize];
+        file.read_exact(&mut stored).unwrap();
+        prepare_extracted(&spec, &stored, RPF7_MAGIC).unwrap()
+    }
+
+    #[test]
+    fn deletes_files_and_repairs_directory_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let archive = parse(&sample_rpf()).unwrap();
+        let destination = dir.path().join("out.rpf");
+        delete_rpf7_entry(&source, &destination, &archive, 2).unwrap();
+
+        let rewritten = parse_file(&destination).unwrap();
+        assert_eq!(rewritten.entries.len(), 4);
+        assert!(
+            rewritten
+                .entries
+                .iter()
+                .all(|entry| entry.name != "hello.txt")
+        );
+        assert_eq!(sorted_children(&rewritten, 0), vec![1, 2]);
+        assert_eq!(sorted_children(&rewritten, 1), vec![3]);
+        assert_eq!(
+            extract_entry(&destination, &rewritten.entries[3]),
+            b"compressed data"
+        );
+
+        let destination = dir.path().join("folder-out.rpf");
+        delete_rpf7_entry(&source, &destination, &archive, 1).unwrap();
+        let rewritten = parse_file(&destination).unwrap();
+        assert_eq!(rewritten.entries.len(), 3);
+        assert_eq!(sorted_children(&rewritten, 0), vec![1, 2]);
+        assert_eq!(extract_entry(&destination, &rewritten.entries[1]), b"hello");
+    }
+
+    #[test]
+    fn adds_a_binary_file_to_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let archive = parse(&sample_rpf()).unwrap();
+        let destination = dir.path().join("out.rpf");
+        let payload = b"added data".to_vec();
+        let index = add_rpf7_file(
+            &source,
+            &destination,
+            &archive,
+            1,
+            "added.bin",
+            payload.clone(),
+        )
+        .unwrap();
+        assert_eq!(index, 5);
+
+        let rewritten = parse_file(&destination).unwrap();
+        assert_eq!(rewritten.entries.len(), 6);
+        assert_eq!(rewritten.entries[5].name, "added.bin");
+        assert_eq!(sorted_children(&rewritten, 0), vec![1, 2, 3]);
+        assert_eq!(sorted_children(&rewritten, 1), vec![5, 4]);
+        assert_eq!(extract_entry(&destination, &rewritten.entries[5]), payload);
+        assert_eq!(extract_entry(&destination, &rewritten.entries[2]), b"hello");
+        assert_eq!(
+            extract_entry(&destination, &rewritten.entries[4]),
+            b"compressed data"
+        );
+    }
+
+    #[test]
+    fn adding_refuses_duplicate_names_and_bad_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let archive = parse(&sample_rpf()).unwrap();
+        let destination = dir.path().join("out.rpf");
+        assert!(
+            add_rpf7_file(
+                &source,
+                &destination,
+                &archive,
+                0,
+                "hello.txt",
+                b"x".to_vec()
+            )
+            .unwrap_err()
+            .contains("already exists")
+        );
+        assert!(
+            add_rpf7_file(&source, &destination, &archive, 0, "a/b", b"x".to_vec())
+                .unwrap_err()
+                .contains("valid entry name")
+        );
+        assert!(add_rpf7_file(&source, &destination, &archive, 2, "x", b"x".to_vec()).is_err());
+        assert!(delete_rpf7_entry(&source, &destination, &archive, 0).is_err());
     }
 
     #[test]

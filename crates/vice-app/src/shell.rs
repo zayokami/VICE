@@ -361,9 +361,15 @@ pub(crate) struct FilePrompt {
     _events: Subscription,
 }
 
-/// A delete confirmation for one asset entry.
+pub(crate) enum DeleteTarget {
+    Project(PathBuf),
+    Archive { archive: PathBuf, entry: usize },
+}
+
+/// A delete confirmation for one project entry or archive entry.
 pub(crate) struct DeleteEntryPrompt {
-    pub relative: PathBuf,
+    pub target: DeleteTarget,
+    pub name: String,
     pub is_dir: bool,
 }
 
@@ -1148,6 +1154,13 @@ fn replace_archive_on_disk(
     if check.name != expected_name || check.size() != Some(bytes.len() as u32) {
         return Err("the rewritten archive did not verify".into());
     }
+    commit_archive(temp, path)
+}
+
+/// Verifies a rewritten archive and swaps it into place after keeping the
+/// previous archive as `<archive>.vice.bak`.
+fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
+    rpf::parse_file(temp.path())?;
     let backup = archive_backup_path(path);
     if backup.is_file() {
         std::fs::remove_file(&backup).map_err(|error| error.to_string())?;
@@ -4200,9 +4213,49 @@ impl Shell {
         if !matches!(entry.kind, EntryKind::File | EntryKind::Directory) {
             return;
         }
+        let name = entry
+            .relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| entry.relative.display().to_string());
         self.delete_prompt = Some(DeleteEntryPrompt {
-            relative: entry.relative.clone(),
+            target: DeleteTarget::Project(entry.relative.clone()),
+            name,
             is_dir: entry.kind == EntryKind::Directory,
+        });
+        cx.notify();
+    }
+
+    /// Confirms deletion of the selected archive entry.
+    pub fn open_archive_delete_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(surface) = &self.rpf else {
+            return;
+        };
+        let Some(archive) = &surface.archive else {
+            return;
+        };
+        if archive.header.version != rpf::RPF7_MAGIC || !rpf::is_readable(&archive.header) {
+            self.feedback = Feedback::error(t("rpf.edit_unsupported"));
+            cx.notify();
+            return;
+        }
+        let Some(entry_index) = surface
+            .selected
+            .and_then(|index| surface.visible.get(index).copied())
+        else {
+            return;
+        };
+        let Some(entry) = archive.entries.get(entry_index) else {
+            return;
+        };
+        self.delete_prompt = Some(DeleteEntryPrompt {
+            target: DeleteTarget::Archive {
+                archive: surface.path.clone(),
+                entry: entry_index,
+            },
+            name: entry.name.clone(),
+            is_dir: entry.is_dir(),
         });
         cx.notify();
     }
@@ -4217,28 +4270,101 @@ impl Shell {
         let Some(prompt) = self.delete_prompt.take() else {
             return;
         };
+        match prompt.target {
+            DeleteTarget::Project(relative) => {
+                let Some(project) = self.project.clone() else {
+                    return;
+                };
+                let result = project
+                    .entry_path(&relative)
+                    .and_then(|path| recycle_entry(&path));
+                match result {
+                    Ok(()) => {
+                        self.feedback = Feedback::Text(tf(
+                            "status.deleted",
+                            &[("path", &relative.display().to_string())],
+                        ));
+                        self.refresh(cx);
+                    }
+                    Err(error) => {
+                        self.feedback = Feedback::error(tf(
+                            "error.delete_failed",
+                            &[("reason", &read_reason(&error))],
+                        ));
+                    }
+                }
+                cx.notify();
+            }
+            DeleteTarget::Archive { archive, entry } => {
+                self.delete_archive_entry(archive, entry, prompt.name, cx);
+            }
+        }
+    }
+
+    /// Rebuilds the archive without the chosen entry, or without a directory's
+    /// whole subtree, and keeps the previous archive as a backup.
+    fn delete_archive_entry(
+        &mut self,
+        archive: PathBuf,
+        entry: usize,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project) = self.project.clone() else {
             return;
         };
-        let result = project
-            .entry_path(&prompt.relative)
-            .and_then(|path| recycle_entry(&path));
-        match result {
-            Ok(()) => {
-                self.feedback = Feedback::Text(tf(
-                    "status.deleted",
-                    &[("path", &prompt.relative.display().to_string())],
-                ));
-                self.refresh(cx);
+        let restore_target = self.rpf.as_ref().and_then(|surface| {
+            if surface.current == 0 {
+                None
+            } else {
+                surface
+                    .archive
+                    .as_ref()
+                    .and_then(|archive| archive_entry_path(archive, surface.current))
+                    .map(|inner| (inner, true))
             }
-            Err(error) => {
-                self.feedback = Feedback::error(tf(
-                    "error.delete_failed",
-                    &[("reason", &read_reason(&error))],
-                ));
-            }
-        }
-        cx.notify();
+        });
+        let disk_path = project.root.join(&archive);
+        let scheduler = self.scheduler.clone();
+        let job = scheduler.submit(
+            Priority::Critical,
+            Some(format!("archive-write:{}", disk_path.display())),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                let parsed = rpf::parse_file(&disk_path)?;
+                let parent = disk_path.parent().unwrap_or_else(|| Path::new("."));
+                let temp = tempfile::Builder::new()
+                    .prefix(".vice-rpf-")
+                    .tempfile_in(parent)
+                    .map_err(|error| error.to_string())?;
+                rpf::delete_rpf7_entry(&disk_path, temp.path(), &parsed, entry)?;
+                let verified = rpf::parse_file(temp.path())?;
+                if verified.entries.len() >= parsed.entries.len() {
+                    return Err("the rewritten archive did not verify".into());
+                }
+                commit_archive(temp, &disk_path)
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(()) => {
+                    shell.feedback = Feedback::Text(tf("rpf.delete_done", &[("name", &name)]));
+                    shell.start_archive(project, archive, restore_target, window, cx);
+                }
+                Err(reason) => {
+                    shell.feedback =
+                        Feedback::error(tf("rpf.delete_failed", &[("reason", &reason)]));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Copies every selected relative path, one per line.
@@ -5599,6 +5725,130 @@ impl Shell {
                 Err(reason) => {
                     shell.feedback =
                         Feedback::error(tf("rpf.replace_failed", &[("reason", &reason)]));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Adds a local file to the current archive folder as an uncompressed
+    /// binary entry, keeping the previous archive as a backup.
+    pub fn add_archive_file(&mut self, cx: &mut Context<Self>) {
+        let Some(surface) = &self.rpf else {
+            return;
+        };
+        let Some(archive) = &surface.archive else {
+            return;
+        };
+        if archive.header.version != rpf::RPF7_MAGIC || !rpf::is_readable(&archive.header) {
+            self.feedback = Feedback::error(t("rpf.edit_unsupported"));
+            cx.notify();
+            return;
+        }
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("rpf.add_choose").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match dialog.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.feedback = Feedback::error(tf(
+                            "error.open_picker",
+                            &[("reason", &error.to_string())],
+                        ));
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(_) => None,
+            };
+            let Some(source_file) = chosen else {
+                return;
+            };
+            let Some(name) = source_file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+            else {
+                return;
+            };
+            let prepared = this
+                .update(cx, |shell, _| {
+                    let project = shell.project.clone()?;
+                    let surface = shell.rpf.as_ref()?;
+                    let path = surface.path.clone();
+                    let parent = surface.current;
+                    let restore_target = if parent == 0 {
+                        None
+                    } else {
+                        surface
+                            .archive
+                            .as_ref()
+                            .and_then(|archive| archive_entry_path(archive, parent))
+                            .map(|inner| (inner, true))
+                    };
+                    let scheduler = shell.scheduler.clone();
+                    let job_path = project.root.join(&path);
+                    let job_name = name.clone();
+                    let job = scheduler.submit(
+                        Priority::Critical,
+                        Some(format!("archive-write:{}", job_path.display())),
+                        move |cancel| {
+                            if cancel.is_cancelled() {
+                                return Err("cancelled".into());
+                            }
+                            let metadata = std::fs::metadata(&source_file)
+                                .map_err(|error| error.to_string())?;
+                            if metadata.len() > rpf::MAX_EXTRACT_BYTES {
+                                return Err("the file is too large".into());
+                            }
+                            let bytes =
+                                std::fs::read(&source_file).map_err(|error| error.to_string())?;
+                            let parsed = rpf::parse_file(&job_path)?;
+                            let folder = job_path.parent().unwrap_or_else(|| Path::new("."));
+                            let temp = tempfile::Builder::new()
+                                .prefix(".vice-rpf-")
+                                .tempfile_in(folder)
+                                .map_err(|error| error.to_string())?;
+                            rpf::add_rpf7_file(
+                                &job_path,
+                                temp.path(),
+                                &parsed,
+                                parent,
+                                &job_name,
+                                bytes,
+                            )?;
+                            let verified = rpf::parse_file(temp.path())?;
+                            if verified.entries.len() != parsed.entries.len() + 1 {
+                                return Err("the rewritten archive did not verify".into());
+                            }
+                            commit_archive(temp, &job_path)
+                        },
+                    );
+                    Some((project, path, restore_target, job))
+                })
+                .ok()
+                .flatten();
+            let Some((project, path, restore_target, job)) = prepared else {
+                return;
+            };
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(()) => {
+                    shell.feedback = Feedback::Text(tf("rpf.add_done", &[("name", &name)]));
+                    shell.start_archive(project, path, restore_target, window, cx);
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf("rpf.add_failed", &[("reason", &reason)]));
                     cx.notify();
                 }
             });

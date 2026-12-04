@@ -1496,6 +1496,90 @@ fn replacing_an_archive_entry_keeps_a_backup_and_can_be_restored(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn deleting_an_archive_entry_keeps_a_backup(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 1usize), cx));
+    shell.update(cx, |shell, cx| shell.open_archive_delete_prompt(cx));
+    assert!(cx.read(|cx| shell.read(cx).delete_prompt.is_some()));
+    shell.update(cx, |shell, cx| shell.confirm_delete(cx));
+    cx.run_until_parked();
+
+    let archive_path = temp.path().join("demo/assets/pack.rpf");
+    let backup = archive_path.with_file_name("pack.rpf.vice.bak");
+    assert_eq!(fs::read(&backup).unwrap(), crate::rpf::tests::sample_rpf());
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    assert_eq!(archive.entries.len(), 4);
+    assert!(
+        archive
+            .entries
+            .iter()
+            .all(|entry| entry.name != "hello.txt")
+    );
+}
+
+#[gpui_kit::test]
+fn adding_a_file_to_the_archive_keeps_a_backup(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let added = b"added from the test".to_vec();
+    let source = temp.path().join("added.bin");
+    fs::write(&source, &added).unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+
+    let archive_path = temp.path().join("demo/assets/pack.rpf");
+    assert!(archive_path.with_file_name("pack.rpf.vice.bak").is_file());
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    assert_eq!(archive.entries.len(), 6);
+    let added_entry = archive
+        .entries
+        .iter()
+        .find(|entry| entry.name == "added.bin")
+        .expect("the added entry");
+    assert_eq!(added_entry.size(), Some(added.len() as u32));
+}
+
+#[gpui_kit::test]
 fn selecting_a_gta_iv_rpf_opens_its_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

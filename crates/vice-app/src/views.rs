@@ -2,7 +2,7 @@ use crate::{
     FilterAssets, HashGenerator, NewProject, OpenProject, SearchProject, ToggleDebugMenu,
     ToggleUiDebug,
     i18n::{self, Language, t, tf},
-    shell::{DebugTarget, Feedback, FilePromptKind, Page, Recovery, Shell},
+    shell::{DebugTarget, DeleteTarget, Feedback, FilePromptKind, Page, Recovery, Shell},
     sponsor,
     style::{Ink, meta_font, size, ui_font},
 };
@@ -2591,17 +2591,24 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let prompt = self.delete_prompt.as_ref()?;
-        let name = prompt
-            .relative
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| prompt.relative.display().to_string());
-        let body = t(if prompt.is_dir {
-            "fileops.delete_folder_body"
-        } else {
-            "fileops.delete_file_body"
-        });
+        let (title, body) = match &prompt.target {
+            DeleteTarget::Project(_) => (
+                tf("fileops.delete_title", &[("name", &prompt.name)]),
+                t(if prompt.is_dir {
+                    "fileops.delete_folder_body"
+                } else {
+                    "fileops.delete_file_body"
+                }),
+            ),
+            DeleteTarget::Archive { .. } => (
+                tf("rpf.delete_title", &[("name", &prompt.name)]),
+                t(if prompt.is_dir {
+                    "rpf.delete_body_folder"
+                } else {
+                    "rpf.delete_body_file"
+                }),
+            ),
+        };
         Some(
             div()
                 .id("delete-prompt-backdrop")
@@ -2634,7 +2641,7 @@ impl Shell {
                                 .text_size(px(size::TITLE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .whitespace_normal()
-                                .child(tf("fileops.delete_title", &[("name", &name)])),
+                                .child(title),
                         )
                         .child(div().text_color(ink.quiet).whitespace_normal().child(body))
                         .child(
