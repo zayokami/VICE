@@ -1,5 +1,5 @@
 use crate::search::{SearchHit, SearchScope};
-use crate::shell::{Feedback, Page, Shell};
+use crate::shell::{DeleteTarget, Feedback, Page, Shell};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, ElementId, Entity, Focusable, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, Point, TestAppContext, VisualTestContext, Window, WindowBounds,
@@ -479,6 +479,95 @@ fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) 
         window.render_frame(cx);
     });
     assert!(view.debug_bounds("about-window").is_none());
+}
+
+#[gpui_kit::test]
+fn global_shortcuts_stay_inert_while_a_modal_is_open(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("Settings", cx);
+        window.render_frame(cx);
+        shell.update(cx, |shell, cx| shell.open_about(window, cx));
+    })
+    .unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.press("ctrl-shift-f", cx);
+        window.render_frame(cx);
+    });
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.about_open);
+        assert!(shell.page == Page::Settings);
+    });
+    assert!(view.debug_bounds("about-window").is_some());
+    view.update(|window, cx| window.press("escape", cx));
+    assert!(cx.read(|cx| !shell.read(cx).about_open));
+}
+
+#[gpui_kit::test]
+fn switching_projects_clears_open_file_prompts(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let first = Project::create(&temp.path().join("first")).unwrap();
+    fs::write(first.root.join("a.txt"), b"a").unwrap();
+    let second = Project::create(&temp.path().join("second")).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(first.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_delete_at(
+                Path::new("a.txt").to_owned(),
+                vice_core::EntryKind::File,
+                cx,
+            );
+            assert!(shell.delete_prompt.is_some());
+            shell.load(second.manifest_path.clone(), None, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| assert!(shell.read(cx).delete_prompt.is_none()));
+}
+
+#[gpui_kit::test]
+fn tree_prompts_target_the_explicit_folder(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let project = Project::create(&temp.path().join("demo")).unwrap();
+    fs::create_dir(project.root.join("textures")).unwrap();
+    fs::write(project.root.join("file.txt"), b"x").unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_delete_at(
+                Path::new("textures").to_owned(),
+                vice_core::EntryKind::Directory,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let prompt = shell.read(cx).delete_prompt.as_ref().unwrap();
+        assert_eq!(prompt.name, "textures");
+        assert!(matches!(
+            &prompt.target,
+            DeleteTarget::Project(path) if path == Path::new("textures")
+        ));
+    });
 }
 
 #[gpui_kit::test]

@@ -109,17 +109,25 @@ fn entry_context_menu(
             },
         ));
         let count = owner.read_with(cx, |shell, _| shell.browser.selected_count());
-        if count == 1 {
+        let tree_row = select_row.is_none();
+        if tree_row || count == 1 {
+            let rename_target = path.clone();
+            let delete_target = path.clone();
             let folder_target = path.clone();
             let menu = menu
                 .separator()
-                .item(PopupMenuItem::new(t("fileops.rename")).on_click(
-                    window.listener_for(&owner, |shell, _, window, cx| {
-                        shell.open_rename_prompt(window, cx)
-                    }),
-                ))
+                .item(
+                    PopupMenuItem::new(t("fileops.rename")).on_click(window.listener_for(
+                        &owner,
+                        move |shell, _, window, cx| {
+                            shell.open_rename_at(rename_target.clone(), kind, window, cx)
+                        },
+                    )),
+                )
                 .item(PopupMenuItem::new(t("fileops.delete")).on_click(
-                    window.listener_for(&owner, |shell, _, _, cx| shell.open_delete_prompt(cx)),
+                    window.listener_for(&owner, move |shell, _, _, cx| {
+                        shell.open_delete_at(delete_target.clone(), kind, cx)
+                    }),
                 ));
             if kind == EntryKind::Directory {
                 menu.item(PopupMenuItem::new(t("fileops.new_folder")).on_click(
@@ -642,7 +650,7 @@ impl Shell {
         let kind_label = kind(entry);
         let directory = entry.kind == EntryKind::Directory;
         let file = entry.kind == EntryKind::File;
-        let selected = self.browser.selected.as_ref() == Some(&path);
+        let selected = self.browser.is_selected(&path);
         // Selection keeps its fill when focus leaves the list, at a quieter strength.
         // The selection keeps its full fill when focus moves away, so right-clicking a
         // row still shows which file the menu acts on.

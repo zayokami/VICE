@@ -142,6 +142,28 @@ fn links_cannot_be_renamed_or_used_as_parents() {
     assert!(!outside.join("child").exists());
 }
 
+#[test]
+fn a_project_root_replaced_by_a_link_cannot_rename_or_delete_children() {
+    let home = tempdir().unwrap();
+    let project = Project::create(&home.path().join("demo")).unwrap();
+    fs::write(project.root.join("file.txt"), b"x").unwrap();
+    let linked = home.path().join("linked-project");
+    link_dir(&project.root, &linked);
+    let manifest = project
+        .manifest_path
+        .file_name()
+        .expect("the manifest file name");
+    let through_link = Project::open(&linked.join(manifest)).unwrap();
+    assert_eq!(
+        through_link
+            .rename_entry(Path::new("file.txt"), "renamed.txt")
+            .unwrap_err()
+            .to_string(),
+        "Links cannot be renamed, deleted, or created through here."
+    );
+    assert!(project.root.join("file.txt").is_file());
+}
+
 #[cfg(windows)]
 fn link_dir(target: &Path, link: &Path) {
     let output = std::process::Command::new("cmd.exe")

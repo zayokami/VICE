@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 const EXACT: &[&str] = &[
     "gta5.exe",
     "gta5_enhanced.exe",
+    "gta5_enhanced_be.exe",
     "playgtav.exe",
     "playgtav_enhanced.exe",
     "gtavlauncher.exe",
@@ -192,6 +193,7 @@ mod tests {
             "GTA5.exe",
             "gta5.EXE",
             "GTA5_Enhanced.exe",
+            "GTA5_Enhanced_BE.exe",
             "PlayGTAV.exe",
             "PlayGTAV_Enhanced.exe",
             "GTAVLauncher.exe",

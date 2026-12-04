@@ -18,6 +18,8 @@ use vice_core::Project;
 pub const DDS_HEADER_BYTES: usize = 148;
 /// A texture larger than this stays out of the preview.
 pub const MAX_TEXTURE_BYTES: u64 = 128 * 1024 * 1024;
+/// Decoded RGBA stays bounded even when the stored DDS is within the byte cap.
+pub const MAX_DECODED_PIXELS: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DdsInfo {
@@ -108,6 +110,11 @@ pub struct DecodedTexture {
 /// it describes a format detail, not interface text.
 pub fn decode_dds(bytes: &[u8], mipmap: u32) -> Result<DecodedTexture, String> {
     let dds = Dds::read(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let layers = u64::from(dds.get_depth().max(1)) * u64::from(dds.get_num_array_layers().max(1));
+    let pixels = u64::from(dds.get_width()) * u64::from(dds.get_height()) * layers;
+    if pixels > MAX_DECODED_PIXELS {
+        return Err("the texture dimensions are too large".into());
+    }
     let image = image_dds::image_from_dds(&dds, mipmap).map_err(|error| error.to_string())?;
     let (width, height) = image.dimensions();
     let mut pixels = image.into_raw();
@@ -243,6 +250,17 @@ mod tests {
         assert!(!matches!(
             decode_file(&project, Path::new("big.dds")),
             Err(PreviewFailure::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn rejects_textures_that_would_decode_to_too_many_pixels() {
+        let mut bytes = sample_dxt1();
+        bytes[12..16].copy_from_slice(&32768u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&32768u32.to_le_bytes());
+        assert!(matches!(
+            decode_dds(&bytes, 0),
+            Err(reason) if reason.contains("too large")
         ));
     }
 }

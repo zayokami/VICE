@@ -435,6 +435,7 @@
   "rpf.delete_body_folder": "The folder and everything inside it are removed. A backup of the previous archive is kept.",
   "rpf.delete_done": "Deleted {name} from the archive. The previous archive is kept as a backup.",
   "rpf.delete_failed": "Couldn’t delete the entry. {reason}",
+  "rpf.write_busy": "An archive write is already running for this archive.",
   "rpf.edit_unsupported": "Only unencrypted RPF7 archives can be edited yet.",
   "rpf.extract_selected": "Extract Selected ({count})",
   "rpf.selected": "{count} selected",

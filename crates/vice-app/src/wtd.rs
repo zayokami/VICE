@@ -207,6 +207,9 @@ pub fn parse(bytes: &[u8]) -> Result<WtdDictionary, WtdError> {
         Ok(_) => return Err(WtdError::Deflate("the stream was empty".into())),
         Err(error) => return Err(WtdError::Deflate(error.to_string())),
     }
+    if system_size == 0 {
+        return Err(WtdError::Malformed("the system section is empty"));
+    }
     if decompressed.len() < system_size as usize {
         return Err(WtdError::Malformed(
             "the decompressed data is shorter than the system section",
@@ -227,6 +230,9 @@ pub fn parse(bytes: &[u8]) -> Result<WtdDictionary, WtdError> {
 }
 
 fn parse_dictionary(system: &[u8], graphics: &[u8]) -> Result<Vec<WtdTexture>, WtdError> {
+    if system.len() < 4 {
+        return Err(WtdError::Malformed("the system section is too short"));
+    }
     let mut cursor = 0usize;
     let _vtable = u32_at(system, cursor);
     cursor += 4;
@@ -485,6 +491,24 @@ pub(crate) mod tests {
         assert!(matches!(
             parse(&file),
             Err(WtdError::UnsupportedCodec(CODEC_LZX))
+        ));
+    }
+
+    #[test]
+    fn rejects_an_empty_system_section() {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&vec![0u8; 512]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut file = Vec::new();
+        file.extend_from_slice(&WTD_MAGIC.to_le_bytes());
+        file.extend_from_slice(&TEXTURE_TYPE.to_le_bytes());
+        file.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        file.extend_from_slice(&CODEC_DEFLATE.to_le_bytes());
+        file.extend_from_slice(&compressed);
+        assert!(matches!(
+            parse(&file),
+            Err(WtdError::Malformed("the system section is empty"))
         ));
     }
 }

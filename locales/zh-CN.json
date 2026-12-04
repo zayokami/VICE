@@ -435,6 +435,7 @@
   "rpf.delete_body_folder": "该文件夹及其全部内容将被移除。原归档会保留为备份。",
   "rpf.delete_done": "已从归档中删除 {name}。原归档已保留为备份。",
   "rpf.delete_failed": "无法删除该条目。{reason}",
+  "rpf.write_busy": "该归档已有写入任务在运行。",
   "rpf.edit_unsupported": "目前仅支持编辑未加密的 RPF7 归档。",
   "rpf.extract_selected": "提取选中项（{count}）",
   "rpf.selected": "已选 {count} 项",

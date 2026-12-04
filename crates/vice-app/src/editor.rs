@@ -2131,8 +2131,11 @@ impl Editor {
             window.focus(&tab.buffer.focus_handle(cx), cx);
             cx.notify();
         } else if tab.dirty(cx) {
-            self.confirming = Some(tab.buffer.entity_id());
-            self.active = index;
+            let confirming = tab.buffer.entity_id();
+            // Move through the normal activation path so the find state,
+            // decorations, and scope follow the background tab.
+            self.activate(index, window, cx);
+            self.confirming = Some(confirming);
             self.tab_scroll.scroll_to_item(index);
             self.focus_active(window, cx);
             cx.notify();

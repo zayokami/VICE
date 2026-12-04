@@ -706,12 +706,9 @@ fn link_tree(entries: &mut [RpfEntry]) -> Result<(), RpfError> {
         return Err(RpfError::Malformed("the root entry is not a directory"));
     }
     let mut visited = vec![false; entries.len()];
+    visited[0] = true;
     let mut stack = vec![0usize];
     while let Some(directory) = stack.pop() {
-        if visited[directory] {
-            return Err(RpfError::Malformed("the directory tree contains a cycle"));
-        }
-        visited[directory] = true;
         let RpfEntryKind::Directory { first, count } = entries[directory].kind else {
             return Err(RpfError::Malformed("a directory range points at a file"));
         };
@@ -722,6 +719,10 @@ fn link_tree(entries: &mut [RpfEntry]) -> Result<(), RpfError> {
         for (child, entry) in entries.iter_mut().enumerate().take(end).skip(first) {
             entry.parent = Some(directory);
             if entry.is_dir() {
+                if visited[child] {
+                    return Err(RpfError::Malformed("the directory tree contains a cycle"));
+                }
+                visited[child] = true;
                 stack.push(child);
             }
         }
@@ -778,6 +779,16 @@ pub fn parse_file(path: &Path) -> Result<RpfArchive, String> {
     file.read_exact(&mut toc[16..])
         .map_err(|error| error.to_string())?;
     parse(&toc).map_err(|error| error.to_string())
+}
+
+/// Adjusts one directory range for a plan inserted at `insert_at`. An insertion
+/// at an empty directory's start becomes its first child.
+fn range_after_insert(first: u32, count: u32, insert_at: usize) -> (u32, u32) {
+    let start = first as usize;
+    let length = count as usize;
+    let shifted = start + usize::from(start > insert_at);
+    let grown = length + usize::from(insert_at >= start && insert_at <= start + length);
+    (shifted as u32, grown as u32)
 }
 
 fn align_512(value: u64) -> u64 {
@@ -1270,12 +1281,7 @@ pub fn add_rpf7_file(
         .ok_or_else(|| "the directory range is out of bounds".to_owned())?;
     for plan in &mut plans {
         if let PlanKind::Directory { first, count } = &mut plan.kind {
-            let start = *first as usize;
-            let length = *count as usize;
-            let shifted = start + usize::from(start >= insert_at);
-            let grown = length + usize::from(insert_at > start && insert_at <= start + length);
-            *first = shifted as u32;
-            *count = grown as u32;
+            (*first, *count) = range_after_insert(*first, *count, insert_at);
         }
     }
     plans.insert(
@@ -2138,5 +2144,35 @@ pub(crate) mod tests {
         assert_eq!(spec.stored_size, 0);
         assert!(spec.compressed);
         assert!(spec.extended_size);
+    }
+
+    #[test]
+    fn overlapping_directory_ranges_are_rejected_before_the_stack_grows() {
+        let mut entries = vec![
+            RpfEntry {
+                name: String::new(),
+                parent: None,
+                kind: RpfEntryKind::Directory { first: 1, count: 2 },
+            },
+            RpfEntry {
+                name: "a".into(),
+                parent: None,
+                kind: RpfEntryKind::Directory { first: 1, count: 2 },
+            },
+            RpfEntry {
+                name: "b".into(),
+                parent: None,
+                kind: RpfEntryKind::Directory { first: 2, count: 0 },
+            },
+        ];
+        assert!(link_tree(&mut entries).is_err());
+    }
+
+    #[test]
+    fn adding_to_an_empty_directory_keeps_the_new_entry_in_range() {
+        assert_eq!(range_after_insert(5, 0, 5), (5, 1));
+        assert_eq!(range_after_insert(5, 2, 7), (5, 3));
+        assert_eq!(range_after_insert(5, 2, 3), (6, 2));
+        assert_eq!(range_after_insert(5, 2, 9), (5, 2));
     }
 }

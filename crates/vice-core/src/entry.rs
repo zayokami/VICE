@@ -57,6 +57,9 @@ impl Project {
             names.push(name.to_owned());
         }
         let mut path = self.text_root()?;
+        if crate::project::is_link(&std::fs::symlink_metadata(&path)?) {
+            return Err(entry_link());
+        }
         for name in names {
             path.push(name);
             let metadata = std::fs::symlink_metadata(&path)?;

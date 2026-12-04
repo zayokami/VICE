@@ -3589,28 +3589,45 @@ impl Render for Shell {
                 shell.eight_ball_key_up(event);
             }))
             .on_action(cx.listener(|shell, _: &FilterAssets, window, cx| {
+                if shell.overlay_open() {
+                    return;
+                }
                 if shell.rpf.is_some() {
                     shell.focus_archive_filter(window, cx)
                 } else {
                     shell.focus_asset_filter(window, cx)
                 }
             }))
-            .on_action(
-                cx.listener(|shell, _: &SearchProject, window, cx| shell.open_search(window, cx)),
-            )
+            .on_action(cx.listener(|shell, _: &SearchProject, window, cx| {
+                if !shell.overlay_open() {
+                    shell.open_search(window, cx);
+                }
+            }))
             .on_action(cx.listener(|shell, _: &HashGenerator, window, cx| {
-                shell.open_hash_generator(window, cx)
+                if !shell.overlay_open() {
+                    shell.open_hash_generator(window, cx);
+                }
             }))
-            .on_action(cx.listener(|shell, _: &ToggleUiDebug, _, cx| shell.toggle_ui_debug(cx)))
+            .on_action(cx.listener(|shell, _: &ToggleUiDebug, _, cx| {
+                if !shell.overlay_open() {
+                    shell.toggle_ui_debug(cx);
+                }
+            }))
             .on_action(cx.listener(|shell, _: &ToggleDebugMenu, window, cx| {
-                shell.toggle_debug_menu(window, cx)
+                if !shell.overlay_open() || shell.debug_menu {
+                    shell.toggle_debug_menu(window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|shell, _: &NewProject, window, cx| shell.pick(true, window, cx)),
-            )
-            .on_action(
-                cx.listener(|shell, _: &OpenProject, window, cx| shell.pick(false, window, cx)),
-            )
+            .on_action(cx.listener(|shell, _: &NewProject, window, cx| {
+                if !shell.overlay_open() {
+                    shell.pick(true, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|shell, _: &OpenProject, window, cx| {
+                if !shell.overlay_open() {
+                    shell.pick(false, window, cx);
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -3634,9 +3651,6 @@ impl Render for Shell {
             .children(self.error_banner(ink, window, cx))
             .child(self.status_bar(ink))
             .children(self.sponsor_window(ink, window, cx))
-            .children(self.game_block_window(ink, window, cx))
-            .children(self.busted_window(ink, window, cx))
-            .children(self.crime_report_overlay(window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
             .children(self.eight_ball_window(ink, window, cx))
@@ -3644,6 +3658,11 @@ impl Render for Shell {
             .children(self.file_prompt_window(ink, window, cx))
             .children(self.delete_prompt_window(ink, window, cx))
             .children(self.debug_menu_window(ink, window, cx))
+            // Guard and leak notices render last: their countdown can end the
+            // process, so they must stay visible above every other surface.
+            .children(self.game_block_window(ink, window, cx))
+            .children(self.busted_window(ink, window, cx))
+            .children(self.crime_report_overlay(window, cx))
             .when(self.ui_debug, |root| {
                 root.child(self.ui_debug_overlay(width, height, scale, cx))
             })
