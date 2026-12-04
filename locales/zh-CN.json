@@ -256,6 +256,7 @@
   "search.count_many": "{count} 个结果",
   "search.unreadable_one": "有 {count} 个文件夹无法读取，已跳过。",
   "search.unreadable_many": "有 {count} 个文件夹无法读取，已跳过。",
+  "search.failed_panic": "无法建立项目索引，请重试。",
   "search.failed": "无法读取项目。{reason}",
   "search.searching": "正在搜索…",
   "search.results": "搜索结果",

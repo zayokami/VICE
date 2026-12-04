@@ -280,7 +280,7 @@ fn parse_dictionary(system: &[u8], graphics: &[u8]) -> Result<Vec<YtdTexture>, Y
         if width == 0 || height == 0 || stride == 0 {
             continue;
         }
-        let pixel_size = pixel_data_size(stride, height, levels)
+        let pixel_size = pixel_data_size(format, width, height, levels)
             .and_then(|size| size.checked_mul(depth as usize))
             .ok_or(YtdError::Malformed("a texture's pixel data is too large"))?;
         let pixel_offset = graphics_offset(graphics, data_pointer, pixel_size).ok_or(
@@ -345,12 +345,13 @@ fn u64_at(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
-fn pixel_data_size(stride: u16, height: u16, levels: u8) -> Option<usize> {
+fn pixel_data_size(format: YtdFormat, width: u16, height: u16, levels: u8) -> Option<usize> {
     let mut total = 0usize;
-    let mut length = stride as usize * height as usize;
+    let (mut width, mut height) = (width, height);
     for _ in 0..levels {
-        total = total.checked_add(length)?;
-        length /= 4;
+        total = total.checked_add(format.level_size(width, height))?;
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
     }
     Some(total)
 }
@@ -367,9 +368,10 @@ fn level_sizes(
     let mut stored = stride as usize * height as usize;
     for _ in 0..levels {
         sizes.push((stored, format.level_size(width, height)));
-        stored /= 4;
         width = (width / 2).max(1);
         height = (height / 2).max(1);
+        // DXT levels never shrink below one 4×4 block.
+        stored = format.level_size(width, height);
     }
     sizes
 }

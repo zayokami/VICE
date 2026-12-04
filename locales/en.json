@@ -256,6 +256,7 @@
   "search.count_many": "{count} matches",
   "search.unreadable_one": "{count} folder could not be read and was skipped.",
   "search.unreadable_many": "{count} folders could not be read and were skipped.",
+  "search.failed_panic": "The project index could not be built. Try again.",
   "search.failed": "Could not read the project. {reason}",
   "search.searching": "Searching…",
   "search.results": "Search results",

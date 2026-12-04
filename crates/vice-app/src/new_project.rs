@@ -20,7 +20,6 @@ pub struct NewProjectDialog {
     pub name_error: Option<String>,
     pub focus: FocusHandle,
     pub scroll: UniformListScrollHandle,
-    pub request: u64,
     pub _path_events: Subscription,
     pub _name_events: Subscription,
 }

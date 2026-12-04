@@ -256,6 +256,7 @@
   "search.count_many": "{count} 個結果",
   "search.unreadable_one": "有 {count} 個資料夾無法讀取，已略過。",
   "search.unreadable_many": "有 {count} 個資料夾無法讀取，已略過。",
+  "search.failed_panic": "無法建立專案索引，請重試。",
   "search.failed": "無法讀取專案。{reason}",
   "search.searching": "正在搜尋…",
   "search.results": "搜尋結果",

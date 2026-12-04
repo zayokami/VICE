@@ -1039,6 +1039,7 @@ pub struct Shell {
     pub ytd: Option<YtdSurface>,
     ytd_request: u64,
     pub new_project: Option<NewProjectDialog>,
+    new_project_request: u64,
     pub rpf: Option<RpfSurface>,
     rpf_request: u64,
     /// Archives with a rewrite job in flight; one write per archive at a time.
@@ -1499,6 +1500,7 @@ impl Shell {
             ytd: None,
             ytd_request: 0,
             new_project: None,
+            new_project_request: 0,
             rpf: None,
             rpf_request: 0,
             archive_writes: HashSet::new(),
@@ -1858,7 +1860,6 @@ impl Shell {
             name_error: None,
             focus,
             scroll: UniformListScrollHandle::new(),
-            request: 0,
             _path_events: path_events,
             _name_events: name_events,
         });
@@ -1874,11 +1875,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let scheduler = self.scheduler.clone();
+        self.new_project_request += 1;
+        let request = self.new_project_request;
         let Some(dialog) = self.new_project.as_mut() else {
             return;
         };
-        dialog.request += 1;
-        let request = dialog.request;
         dialog.folder = folder.clone();
         dialog.rows.clear();
         dialog.error = None;
@@ -1904,10 +1905,8 @@ impl Shell {
                         Ok(result) => result,
                         Err(_) => {
                             let _ = this.update(cx, |shell, cx| {
-                                if let Some(dialog) = shell
-                                    .new_project
-                                    .as_mut()
-                                    .filter(|dialog| dialog.request == request)
+                                if shell.new_project_request == request
+                                    && let Some(dialog) = shell.new_project.as_mut()
                                 {
                                     dialog.loading = false;
                                     dialog.error = Some(t("error.cancelled"));
@@ -1918,11 +1917,10 @@ impl Shell {
                         }
                     };
                     let _ = this.update(cx, |shell, cx| {
-                        let Some(dialog) = shell
-                            .new_project
-                            .as_mut()
-                            .filter(|dialog| dialog.request == request)
-                        else {
+                        if shell.new_project_request != request {
+                            return;
+                        }
+                        let Some(dialog) = shell.new_project.as_mut() else {
                             return;
                         };
                         dialog.loading = false;
@@ -1947,14 +1945,34 @@ impl Shell {
                 .detach();
             }
             None => {
-                dialog.loading = false;
+                dialog.loading = true;
+                dialog.rows.clear();
                 dialog.path_input.update(cx, |input, cx| {
                     input.set_value("", window, cx);
                 });
-                dialog.rows = new_project::drives()
-                    .into_iter()
-                    .map(NewProjectRow::Drive)
-                    .collect();
+                let drives =
+                    scheduler.submit(Priority::Low, Some("new-project:drives".into()), |_| {
+                        new_project::drives()
+                    });
+                cx.spawn(async move |this, cx| {
+                    let drives = drives.await.ok();
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.new_project_request != request {
+                            return;
+                        }
+                        let Some(dialog) = shell.new_project.as_mut() else {
+                            return;
+                        };
+                        dialog.loading = false;
+                        dialog.rows = drives
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(NewProjectRow::Drive)
+                            .collect();
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
         cx.notify();
@@ -2358,31 +2376,49 @@ impl Shell {
             return;
         };
         let scheduler = self.scheduler.clone();
-        let check = scheduler.submit(
-            Priority::Normal,
-            Some("battle-eye".into()),
-            move |_cancel| battle_eye::check(&root),
-        );
         cx.spawn(async move |this, cx| {
-            let state = match check.await {
-                Ok(state) => state,
-                Err(_) => return,
-            };
-            let _ = this.update(cx, |shell, cx| {
-                if shell.battle_eye_request != request
-                    || !shell
-                        .project
-                        .as_ref()
-                        .is_some_and(|project| project.game == Game::GtaVEnhanced)
-                {
-                    return;
+            loop {
+                let root = root.clone();
+                let check = scheduler.submit(
+                    Priority::Normal,
+                    Some("battle-eye".into()),
+                    move |_cancel| battle_eye::check(&root),
+                );
+                match check.await {
+                    Err(error) if error.panicked => return,
+                    Ok(state) => {
+                        let _ = this.update(cx, |shell, cx| {
+                            if shell.battle_eye_request != request
+                                || !shell
+                                    .project
+                                    .as_ref()
+                                    .is_some_and(|project| project.game == Game::GtaVEnhanced)
+                            {
+                                return;
+                            }
+                            shell.battle_eye = state;
+                            if state == BattlEyeState::Enabled {
+                                shell.battle_eye_dismissed = false;
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Err(_) => {
+                        let still_wanted = this
+                            .update(cx, |shell, _| shell.battle_eye_request == request)
+                            .unwrap_or(false);
+                        if !still_wanted {
+                            return;
+                        }
+                        // A preempted check is retried rather than leaving the
+                        // warning permanently unknown for this session.
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(500))
+                            .await;
+                    }
                 }
-                shell.battle_eye = state;
-                if state == BattlEyeState::Enabled {
-                    shell.battle_eye_dismissed = false;
-                }
-                cx.notify();
-            });
+            }
         })
         .detach();
     }
@@ -2434,6 +2470,7 @@ impl Shell {
                         });
                         return;
                     }
+                    Err(error) if error.panicked => return,
                     Err(_) | Ok(Err(())) => {
                         let still_on_patrol = this
                             .update(cx, |shell, _| {
@@ -2743,7 +2780,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = match read.await {
                 Ok(result) => result,
-                Err(_) => {
+                Err(error) => {
                     let _ = this.update(cx, |shell, cx| {
                         let still_wanted = matches!(
                             &shell.search_index,
@@ -2751,8 +2788,13 @@ impl Shell {
                                 if Arc::as_ptr(ticket) == current.as_ptr()
                         );
                         if still_wanted {
-                            shell.search_index = None;
-                            shell.ensure_search_index(cx);
+                            if error.panicked {
+                                shell.search_index =
+                                    Some(SearchIndex::Failed(t("search.failed_panic")));
+                            } else {
+                                shell.search_index = None;
+                                shell.ensure_search_index(cx);
+                            }
                             cx.notify();
                         }
                     });
@@ -2882,7 +2924,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = match job.await {
                 Ok(result) => result,
-                Err(_) => {
+                Err(error) => {
                     let _ = this.update(cx, |shell, cx| {
                         let still_wanted = matches!(
                             &shell.archive_index,
@@ -2890,13 +2932,18 @@ impl Shell {
                                 if Arc::as_ptr(ticket) == current.as_ptr()
                         );
                         if still_wanted {
-                            shell.archive_index = None;
-                            if shell
-                                .search
-                                .as_ref()
-                                .is_some_and(|search| search.scope.includes_archives())
-                            {
-                                shell.ensure_archive_index(cx);
+                            if error.panicked {
+                                shell.archive_index =
+                                    Some(search::ArchiveIndex::Failed(t("search.failed_panic")));
+                            } else {
+                                shell.archive_index = None;
+                                if shell
+                                    .search
+                                    .as_ref()
+                                    .is_some_and(|search| search.scope.includes_archives())
+                                {
+                                    shell.ensure_archive_index(cx);
+                                }
                             }
                             cx.notify();
                         }
@@ -3617,12 +3664,13 @@ impl Shell {
             let (rows, unreadable) = match only {
                 Some(rows) => (rows, 0),
                 None => {
+                    let mut walk_priority = Priority::Low;
                     let walked = loop {
                         let walk_project = project.clone();
                         let worker = ticket.clone();
                         let walk_root = root.clone();
                         let walk = scheduler.submit(
-                            Priority::Low,
+                            walk_priority,
                             Some(format!("report-walk:{id}")),
                             move |cancel| {
                                 walk_project.walk_from(&walk_root, || {
@@ -3632,7 +3680,13 @@ impl Shell {
                         );
                         match walk.await {
                             Ok(walked) => break walked,
-                            Err(_) if ticket.strong_count() > 0 => continue,
+                            Err(error) if error.panicked => return,
+                            Err(_) if ticket.strong_count() > 0 => {
+                                // Retry above Low work so a stream of
+                                // preemptions cannot restart this walk forever.
+                                walk_priority = Priority::Normal;
+                                continue;
+                            }
                             Err(_) => return,
                         }
                     };
@@ -3692,12 +3746,13 @@ impl Shell {
                 if ticket.strong_count() == 0 {
                     break;
                 }
+                let mut hash_priority = Priority::Low;
                 let result = loop {
                     let hash_project = project.clone();
                     let hash_path = path.clone();
                     let worker = ticket.clone();
                     let read = scheduler.submit(
-                        Priority::Low,
+                        hash_priority,
                         Some(format!("report-hash:{id}:{index}")),
                         move |cancel| {
                             hash_project.asset_sha256(&hash_path, || {
@@ -3707,7 +3762,11 @@ impl Shell {
                     );
                     match read.await {
                         Ok(result) => break result,
-                        Err(_) if ticket.strong_count() > 0 => continue,
+                        Err(error) if error.panicked => return,
+                        Err(_) if ticket.strong_count() > 0 => {
+                            hash_priority = Priority::Normal;
+                            continue;
+                        }
                         Err(_) => return,
                     }
                 };
@@ -6323,10 +6382,27 @@ impl Shell {
             cx.notify();
             return;
         }
-        let result = recycle_entry(&disk_path).and_then(|()| std::fs::rename(&backup, &disk_path));
+        let Some(parent) = disk_path.parent() else {
+            self.end_archive_write(&disk_path);
+            return;
+        };
+        let displaced = parent.join(format!(".vice-restore-{}.rpf", uuid::Uuid::new_v4()));
+        let result = std::fs::rename(&disk_path, &displaced).and_then(|()| {
+            match std::fs::rename(&backup, &disk_path) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    // Put the rewritten archive back before reporting.
+                    let _ = std::fs::rename(&displaced, &disk_path);
+                    Err(error)
+                }
+            }
+        });
         self.end_archive_write(&disk_path);
         match result {
             Ok(()) => {
+                // The current archive is only recycled after the backup is in
+                // place; a failure here leaves it beside the restored archive.
+                let _ = recycle_entry(&displaced);
                 self.feedback = Feedback::Text(tf(
                     "rpf.restore_done",
                     &[("path", &path.display().to_string())],
@@ -6602,18 +6678,23 @@ impl Shell {
         let scheduler = self.scheduler.clone();
         let key = format!("checksum:{}", path.display());
         cx.spawn(async move |this, cx| {
+            let mut hash_priority = Priority::Low;
             let result = loop {
                 let hash_project = project.clone();
                 let hash_path = path.clone();
                 let worker = ticket.clone();
-                let read = scheduler.submit(Priority::Low, Some(key.clone()), move |cancel| {
+                let read = scheduler.submit(hash_priority, Some(key.clone()), move |cancel| {
                     hash_project.asset_sha256(&hash_path, || {
                         worker.strong_count() == 0 || cancel.is_cancelled()
                     })
                 });
                 match read.await {
                     Ok(result) => break result,
-                    Err(_) if ticket.strong_count() > 0 => continue,
+                    Err(error) if error.panicked => return,
+                    Err(_) if ticket.strong_count() > 0 => {
+                        hash_priority = Priority::Normal;
+                        continue;
+                    }
                     Err(_) => return,
                 }
             };

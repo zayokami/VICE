@@ -256,6 +256,7 @@
   "search.count_many": "Найдено: {count}",
   "search.unreadable_one": "Не удалось прочитать папок: {count}. Они пропущены.",
   "search.unreadable_many": "Не удалось прочитать папок: {count}. Они пропущены.",
+  "search.failed_panic": "Не удалось построить индекс проекта. Повторите попытку.",
   "search.failed": "Не удалось прочитать проект. {reason}",
   "search.searching": "Поиск…",
   "search.results": "Результаты поиска",

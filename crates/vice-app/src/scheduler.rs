@@ -60,7 +60,15 @@ impl CancelToken {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cancelled;
+pub struct Cancelled {
+    /// The task panicked instead of being preempted or cancelled.
+    pub panicked: bool,
+}
+
+impl Cancelled {
+    pub const CANCELLED: Self = Self { panicked: false };
+    pub const PANICKED: Self = Self { panicked: true };
+}
 
 impl std::fmt::Display for Cancelled {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -163,7 +171,7 @@ impl Scheduler {
         let start_scheduler = self.clone();
         let start: Start = Box::new(move || {
             if start_cancel.is_cancelled() {
-                start_state.complete(Err(Cancelled));
+                start_state.complete(Err(Cancelled::CANCELLED));
                 start_scheduler.finish(id);
                 return;
             }
@@ -172,13 +180,14 @@ impl Scheduler {
             }));
             match outcome {
                 Ok(value) if !start_cancel.is_cancelled() => start_state.complete(Ok(value)),
-                _ => start_state.complete(Err(Cancelled)),
+                Ok(_) => start_state.complete(Err(Cancelled::CANCELLED)),
+                Err(_) => start_state.complete(Err(Cancelled::PANICKED)),
             }
             start_scheduler.finish(id);
         });
         let cancel_state = state.clone();
         let cancel_completion: CancelCompletion =
-            Box::new(move || cancel_state.complete(Err(Cancelled)));
+            Box::new(move || cancel_state.complete(Err(Cancelled::CANCELLED)));
         let job = Job {
             id,
             state: state.clone(),
@@ -627,6 +636,16 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_job_is_reported_as_panicked() {
+        let (scheduler, spawner) = scheduler(1);
+        let mut job = scheduler.submit(Priority::Normal, None, |_| -> () {
+            panic!("scheduled panic");
+        });
+        spawner.run_all();
+        assert_eq!(drive(&mut job, &spawner), Err(Cancelled::PANICKED));
+    }
+
+    #[test]
     fn higher_priority_preempts_a_lower_running_job() {
         let (scheduler, spawner) = scheduler(1);
         let mut low = scheduler.submit(Priority::Low, None, |_| "low");
@@ -636,7 +655,7 @@ mod tests {
         assert_eq!(stats.cancelled, 1);
         spawner.run_all();
         assert_eq!(drive(&mut high, &spawner), Ok("high"));
-        assert_eq!(drive(&mut low, &spawner), Err(Cancelled));
+        assert_eq!(drive(&mut low, &spawner), Err(Cancelled::CANCELLED));
     }
 
     #[test]
@@ -657,7 +676,7 @@ mod tests {
         let mut new = scheduler.submit(Priority::High, Some("headers".into()), |_| "new");
         spawner.run_all();
         assert_eq!(drive(&mut new, &spawner), Ok("new"));
-        assert_eq!(drive(&mut old, &spawner), Err(Cancelled));
+        assert_eq!(drive(&mut old, &spawner), Err(Cancelled::CANCELLED));
     }
 
     #[test]
@@ -721,7 +740,7 @@ mod tests {
         scheduler.cancel_key("focus");
         assert_eq!(scheduler.stats().queued, 0);
         spawner.run_all();
-        assert_eq!(drive(&mut surface, &spawner), Err(Cancelled));
+        assert_eq!(drive(&mut surface, &spawner), Err(Cancelled::CANCELLED));
         assert_eq!(drive(&mut other, &spawner), Ok(2));
     }
 
