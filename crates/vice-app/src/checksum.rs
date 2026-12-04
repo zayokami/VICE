@@ -14,7 +14,7 @@ pub enum Comparison {
 /// Normalises a pasted reference: drops whitespace, dashes, and colons, ignores case,
 /// and accepts an optional `sha256:` prefix. Returns `None` unless 64 hex digits remain.
 pub fn normalize(reference: &str) -> Option<String> {
-    let trimmed = reference.trim();
+    let trimmed = reference.trim_start_matches('\u{feff}').trim();
     let body = trimmed
         .get(..7)
         .filter(|prefix| prefix.eq_ignore_ascii_case("sha256:"))

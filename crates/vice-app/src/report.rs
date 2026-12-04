@@ -116,6 +116,7 @@ pub struct Manifest {
 /// Parses standard checksum lines: `hash  path` or `hash *path`. Empty lines,
 /// comments, malformed hashes, missing paths, and duplicates are skipped.
 pub fn parse_manifest(text: &str) -> Manifest {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut entries = Vec::new();
     let mut skipped = 0;
     let mut seen = HashSet::new();

@@ -771,7 +771,9 @@ pub fn parse_file(path: &Path) -> Result<RpfArchive, String> {
     if header.version != RPF7_MAGIC {
         return Err("only RPF7 archives are supported".into());
     }
-    let length = toc_length(&header).ok_or_else(|| "unsupported archive".to_owned())?;
+    let length = toc_length(&header)
+        .filter(|length| *length <= MAX_TOC_BYTES)
+        .ok_or_else(|| "the table of contents is too large".to_owned())?;
     let length =
         usize::try_from(length).map_err(|_| "the table of contents is too large".to_owned())?;
     let mut toc = vec![0u8; length];
@@ -1247,6 +1249,7 @@ pub fn add_rpf7_file(
     if name.is_empty()
         || name == "."
         || name == ".."
+        || name.len() > 255
         || name.chars().any(|ch| {
             ch == '/'
                 || ch == '\\'

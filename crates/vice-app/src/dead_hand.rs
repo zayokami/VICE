@@ -217,7 +217,12 @@ fn image_plate(
         .ok()?;
     let (width, height) = reader.into_dimensions().ok()?;
     let pixels = u64::from(width) * u64::from(height);
-    if pixels < MIN_IMAGE_PIXELS || !budget.take(pixels) {
+    // The image crate rejects allocations above 512 MiB; skip those before
+    // consuming the shared pixel budget so later images still get checked.
+    if pixels.saturating_mul(4) > 512 * 1024 * 1024
+        || pixels < MIN_IMAGE_PIXELS
+        || !budget.take(pixels)
+    {
         return None;
     }
     if cancelled() {

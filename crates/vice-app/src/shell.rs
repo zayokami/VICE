@@ -2012,22 +2012,22 @@ impl Shell {
         if dialog.loading || dialog.error.is_some() {
             return;
         }
-        let Some(folder) = dialog.folder.clone() else {
+        let typed = dialog.path_input.read(cx).value().trim().to_owned();
+        let folder = if typed.is_empty() {
+            dialog.folder.clone()
+        } else {
+            let path = PathBuf::from(&typed);
+            path.is_dir().then_some(path)
+        };
+        let Some(folder) = folder else {
+            if let Some(dialog) = &mut self.new_project {
+                dialog.error = Some(t("newproject.invalid_path"));
+            }
+            cx.notify();
             return;
         };
         let name = dialog.name_input.read(cx).value().trim().to_owned();
-        let invalid = name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.chars().any(|character| {
-                matches!(
-                    character,
-                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-                )
-            })
-            || name.ends_with('.')
-            || name.ends_with(' ');
-        if invalid {
+        if name.is_empty() || !safe_archive_component(&name) {
             if let Some(dialog) = &mut self.new_project {
                 dialog.name_error = Some(t("newproject.invalid_name"));
             }
@@ -2043,7 +2043,7 @@ impl Shell {
             return;
         }
         let game = dialog.game;
-        self.new_project = None;
+        // Keep the dialog until load succeeds; reset_browser clears it.
         if game == Game::Generic {
             self.prefs.default_directory = Some(folder);
         } else {
@@ -2149,16 +2149,18 @@ impl Shell {
                         if this.keep_unsaved_project(cx) {
                             return;
                         }
+                        let same_epoch = this.navigation_epoch == navigation_epoch;
                         this.clear_recovery_checkpoint(cx);
                         Recent::record(&mut this.history, &project, new_game.is_some());
                         this.feedback = this.persist_history(Feedback::Idle);
                         let recovered = recovery::load(&this.store.0, project.id);
                         this.selected_game = Some(project.game);
                         this.project = Some(project);
+                        this.navigation_epoch += 1;
                         this.reset_browser();
                         this.recovery = recovered;
                         this.browser.set_expanded(Path::new(""), true);
-                        if this.navigation_epoch == navigation_epoch {
+                        if same_epoch {
                             this.page = Page::Workspace;
                         }
                         this.expand(PathBuf::new(), cx);
@@ -2255,6 +2257,9 @@ impl Shell {
             if scope.includes_archives() {
                 self.ensure_archive_index(cx);
             }
+            if scope.includes_contents() {
+                self.ensure_search_index(cx);
+            }
         }
         self.browser.clear_directories();
         let mut paths = self.browser.expanded.clone();
@@ -2273,6 +2278,15 @@ impl Shell {
     }
 
     pub fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path == self.browser.current {
+            // Re-clicking the current folder should not discard the selected
+            // file's headers; it only leaves any centre surface.
+            self.search = None;
+            self.compact_pane = CompactPane::Content;
+            window.focus(&self.list_focus, cx);
+            cx.notify();
+            return;
+        }
         self.cancel_surface_jobs();
         self.clear_asset_error();
         self.show_editor = false;
@@ -2283,6 +2297,7 @@ impl Shell {
         self.ytd = None;
         self.rpf = None;
         self.wtd = None;
+        self.search = None;
         self.text_request += 1;
         if self.browser.current != path {
             self.asset_filter = None;
@@ -2564,6 +2579,8 @@ impl Shell {
         if self.project.is_none() {
             return;
         }
+        self.cancel_surface_jobs();
+        self.text_request += 1;
         self.page = Page::Workspace;
         self.show_editor = false;
         self.hex = None;
@@ -2968,19 +2985,27 @@ impl Shell {
                 },
             );
             cx.spawn(async move |this, cx| {
-                let Ok((hits, truncated)) = task.await else {
-                    return;
-                };
+                let result = task.await;
                 let _ = this.update(cx, |shell, cx| {
-                    if shell.navigation_epoch != epoch {
-                        return;
-                    }
                     let Some(search) = shell.search.as_mut() else {
                         return;
                     };
                     if search.scope != SearchScope::Contents
                         || search.input.read(cx).value().trim() != query_key
                     {
+                        return;
+                    }
+                    let Ok((hits, truncated)) = result else {
+                        // A preempted search must not leave the panel saying
+                        // "searching"; the next keystroke will submit again.
+                        search.content_searching = false;
+                        search.content_truncated = false;
+                        cx.notify();
+                        return;
+                    };
+                    if shell.navigation_epoch != epoch {
+                        search.content_searching = false;
+                        cx.notify();
                         return;
                     }
                     search.hits = hits;
@@ -4120,10 +4145,14 @@ impl Shell {
     }
 
     fn apply_archive_filter(&mut self, query: &str, cx: &mut Context<Self>) {
-        let Some(surface) = &self.rpf else {
+        let Some(surface) = self.rpf.as_mut() else {
             return;
         };
+        // Keep the text even while the TOC is still loading; the completion
+        // callback applies it to the first visible listing.
+        surface.query = query.to_owned();
         let Some(archive) = &surface.archive else {
+            cx.notify();
             return;
         };
         let previous = surface
@@ -4154,6 +4183,7 @@ impl Shell {
         }
         self.clear_recovery_checkpoint(cx);
         self.open_request += 1;
+        self.navigation_epoch += 1;
         self.reset_browser();
         self.project = None;
         self.feedback = Feedback::Idle;
@@ -4164,6 +4194,17 @@ impl Shell {
         self.editor
             .as_ref()
             .is_some_and(|editor| editor.read(cx).is_dirty(cx))
+    }
+
+    /// Whether a file, or anything below a folder, has an unsaved editor tab.
+    fn dirty_editor_covers(&self, cx: &App, target: &Path) -> bool {
+        self.editor.as_ref().is_some_and(|editor| {
+            editor
+                .read(cx)
+                .drafts(cx)
+                .iter()
+                .any(|draft| draft.relative == target || draft.relative.starts_with(target))
+        })
     }
 
     fn keep_unsaved_project(&mut self, cx: &mut Context<Self>) -> bool {
@@ -4238,6 +4279,12 @@ impl Shell {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("wtd"))
             {
                 self.open_wtd(window, cx);
+            } else if entry
+                .relative
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("ytd"))
+            {
+                self.open_ytd(window, cx);
             } else {
                 self.open_text(entry.relative.clone(), window, cx);
             }
@@ -4314,6 +4361,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if !matches!(kind, EntryKind::File | EntryKind::Directory) {
+            return;
+        }
+        if self.dirty_editor_covers(cx, &relative) {
+            self.feedback = Feedback::Status("status.save_first");
+            cx.notify();
             return;
         }
         let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
@@ -4446,6 +4498,11 @@ impl Shell {
         if !matches!(kind, EntryKind::File | EntryKind::Directory) {
             return;
         }
+        if self.dirty_editor_covers(cx, &relative) {
+            self.feedback = Feedback::Status("status.save_first");
+            cx.notify();
+            return;
+        }
         let name = relative
             .file_name()
             .and_then(|name| name.to_str())
@@ -4499,6 +4556,14 @@ impl Shell {
     }
 
     pub fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        if let Some(prompt) = &self.delete_prompt
+            && let DeleteTarget::Project(relative) = &prompt.target
+            && self.dirty_editor_covers(cx, relative)
+        {
+            self.feedback = Feedback::Status("status.save_first");
+            cx.notify();
+            return;
+        }
         let Some(prompt) = self.delete_prompt.take() else {
             return;
         };
@@ -5445,6 +5510,14 @@ impl Shell {
                         surface.anchor = lead;
                         surface.error = None;
                         surface.archive = Some(archive);
+                        if !surface.query.is_empty() {
+                            let archive = surface.archive.as_ref().expect("just set");
+                            surface.visible =
+                                rpf::filtered_children(archive, surface.current, &surface.query);
+                            surface.selected = None;
+                            surface.selection.clear();
+                            surface.anchor = None;
+                        }
                     }
                     Err(error) => surface.error = Some(rpf_error_text(error)),
                 }

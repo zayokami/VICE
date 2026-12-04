@@ -410,7 +410,20 @@ impl Browser {
             .iter()
             .position(|&index| &rows[index].relative == path);
         if self.selected_index.is_none() {
-            self.set_selection(None, None);
+            // The lead fell out of the filtered view. Keep the other selected
+            // rows that are still visible and promote one of them to lead.
+            let visible: Vec<PathBuf> = (0..self.visible_len())
+                .filter_map(|index| self.visible_row(index).map(|entry| entry.relative.clone()))
+                .collect();
+            self.selection_paths.retain(|path| visible.contains(path));
+            let lead = self.selection_paths.first().cloned();
+            self.selected = lead.clone();
+            self.selected_index = lead.as_ref().and_then(|lead| {
+                self.visible_indices
+                    .iter()
+                    .position(|&index| rows.get(index).is_some_and(|entry| &entry.relative == lead))
+            });
+            self.selection_anchor = self.selected.clone();
         } else {
             self.prune_selection();
         }
