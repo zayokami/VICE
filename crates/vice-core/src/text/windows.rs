@@ -67,8 +67,18 @@ pub(crate) fn check_name(name: &OsStr) -> io::Result<()> {
 pub(super) fn open(root: &Path, relative: &Path, write: bool) -> io::Result<File> {
     let path = root.join(relative);
     let volume = root.ancestors().last().unwrap();
-    if !matches!(volume.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)))
-    {
+    let allowed_volume = matches!(volume.components().next(), Some(Component::Prefix(p)) if {
+        match p.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => true,
+            // Volume GUID paths are valid disk volumes too.
+            Prefix::Verbatim(name) => name
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(r"\\?\volume{"),
+            _ => false,
+        }
+    });
+    if !allowed_volume {
         return Err(invalid(
             "core.volume_kind",
             "The project must be on a regular disk volume.",

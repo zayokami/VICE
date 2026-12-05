@@ -169,16 +169,65 @@ pub struct Entry {
     pub metadata_error: Option<String>,
 }
 
+/// Conservative link check for callers that only hold an open handle.
 pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
+        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
     }
     #[cfg(not(windows))]
     {
         metadata.file_type().is_symlink()
     }
+}
+
+/// A path-aware link check. Cloud placeholders and WOF-compressed files are
+/// reparse points that carry data, not redirects, so they stay regular files.
+pub(crate) fn is_link_path(path: &Path, metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 == 0 {
+            return false;
+        }
+        use windows_sys::Win32::System::SystemServices::{
+            IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+        };
+        match reparse_tag(path) {
+            Some(IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK) => true,
+            Some(_) => false,
+            // Unknown tag: keep the previous conservative answer.
+            None => true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe { FindClose(handle) };
+    Some(data.dwReserved0)
 }
 
 fn invalid_manifest(code: &'static str, reason: &'static str) -> io::Error {
@@ -205,7 +254,9 @@ fn open_manifest(path: &Path, mut options: fs::OpenOptions) -> io::Result<(fs::F
     }
     let file = match options.open(path) {
         // Some platforms reject a link during open, before we can inspect its handle.
-        Err(_) if fs::symlink_metadata(path).is_ok_and(|metadata| is_link(&metadata)) => {
+        Err(_)
+            if fs::symlink_metadata(path).is_ok_and(|metadata| is_link_path(path, &metadata)) =>
+        {
             Err(problem(
                 io::ErrorKind::InvalidInput,
                 "core.manifest_link",
@@ -215,7 +266,7 @@ fn open_manifest(path: &Path, mut options: fs::OpenOptions) -> io::Result<(fs::F
         result => result,
     }?;
     let metadata = file.metadata()?;
-    if is_link(&metadata) || !metadata.is_file() {
+    if is_link_path(path, &metadata) || !metadata.is_file() {
         return Err(problem(
             io::ErrorKind::InvalidInput,
             "core.manifest_not_file",
@@ -470,7 +521,7 @@ impl Project {
                 ));
             };
             directory.push(name);
-            if is_link(&fs::symlink_metadata(&directory)?) {
+            if is_link_path(&directory, &fs::symlink_metadata(&directory)?) {
                 return Err(problem(
                     io::ErrorKind::InvalidInput,
                     "core.directory_link",
@@ -478,11 +529,12 @@ impl Project {
                 ));
             }
         }
-        let mut entries = fs::read_dir(directory)?
+        let mut entries = fs::read_dir(&directory)?
             .map(|entry| {
                 let entry = entry?;
                 let relative = relative.join(entry.file_name());
-                let metadata = match fs::symlink_metadata(entry.path()) {
+                let entry_path = entry.path();
+                let metadata = match fs::symlink_metadata(&entry_path) {
                     Ok(metadata) => metadata,
                     Err(error) => {
                         return Ok(Entry {
@@ -494,7 +546,7 @@ impl Project {
                         });
                     }
                 };
-                let kind = if is_link(&metadata) {
+                let kind = if is_link_path(&entry_path, &metadata) {
                     EntryKind::Link
                 } else if metadata.is_dir() {
                     EntryKind::Directory

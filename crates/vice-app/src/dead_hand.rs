@@ -8,6 +8,8 @@
 //!   and resolutions, and perceptual hashes of the three map images;
 //! - GTA VI title markers embedded in Xbox build executables and archives.
 
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use vice_core::{EntryKind, Project};
@@ -63,6 +65,8 @@ const PIXEL_BUDGET: u64 = 1_000_000_000;
 const MAX_MOOV_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MARKER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BOX_STEPS: usize = 64;
+/// Entries larger than this are not pulled out of an archive for inspection.
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 
 /// A released game never embeds these full titles in an Xbox build file; a
 /// project or display name alone is not scanned.
@@ -129,6 +133,14 @@ pub fn run_plates_check(
             return Ok(Some(wanted));
         }
         if let Some(wanted) = build_plate(project, &suspect.relative, bounty, &cancelled) {
+            return Ok(Some(wanted));
+        }
+        if suspect
+            .relative
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rpf"))
+            && let Some(wanted) = archive_plate(project, &suspect.relative, &mut budget, &cancelled)
+        {
             return Ok(Some(wanted));
         }
     }
@@ -227,6 +239,23 @@ fn image_plate(
     // Dimensions come from a bounded header read. Small icons never get decoded.
     let head_len = bounty.min(IMAGE_HEAD_BYTES) as usize;
     let head = project.read_asset_range(relative, 0, head_len).ok()?.bytes;
+    if cancelled() {
+        return None;
+    }
+    let bytes = project
+        .read_asset_range(relative, 0, bounty as usize)
+        .ok()?
+        .bytes;
+    image_bytes(&head, &bytes, budget)
+        .is_some()
+        .then(|| WantedFile {
+            suspect_last_seen_on_foot: relative.to_owned(),
+        })
+}
+
+/// The perceptual image layer over bytes that may come from a file or an
+/// archive entry.
+fn image_bytes(head: &[u8], bytes: &[u8], budget: &mut ImageBudget) -> Option<()> {
     let reader = image::ImageReader::new(Cursor::new(head))
         .with_guessed_format()
         .ok()?;
@@ -240,22 +269,13 @@ fn image_plate(
     {
         return None;
     }
-    if cancelled() {
-        return None;
-    }
-    let bytes = project
-        .read_asset_range(relative, 0, bounty as usize)
-        .ok()?
-        .bytes;
     let image = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .decode()
         .ok()?;
     let (dhash, ahash) = image_hashes(&image);
-    wanted_image_hash(dhash, ahash).then(|| WantedFile {
-        suspect_last_seen_on_foot: relative.to_owned(),
-    })
+    wanted_image_hash(dhash, ahash).then_some(())
 }
 
 fn wanted_image_hash(dhash: u64, ahash: u64) -> bool {
@@ -352,6 +372,164 @@ fn video_metadata(
             return parse_moov(&bytes);
         }
         offset = offset.checked_add(size)?;
+    }
+    None
+}
+
+/// The same `moov` walk over bytes already read from an archive.
+fn video_metadata_bytes(bytes: &[u8]) -> Option<(f64, u32, u32)> {
+    let length = bytes.len() as u64;
+    let mut offset = 0u64;
+    for _ in 0..MAX_BOX_STEPS {
+        if offset + 8 > length {
+            return None;
+        }
+        let (size, kind, header) = box_header_at(&bytes[offset as usize..], length - offset)?;
+        if &kind == b"moov" {
+            let payload = size.checked_sub(header)?;
+            if payload > MAX_MOOV_BYTES {
+                return None;
+            }
+            let start = usize::try_from(offset + header).ok()?;
+            let end = usize::try_from(offset + size).ok()?;
+            return parse_moov(bytes.get(start..end)?);
+        }
+        offset = offset.checked_add(size)?;
+    }
+    None
+}
+
+fn video_bytes(bytes: &[u8]) -> Option<()> {
+    if bytes.len() < 64 {
+        return None;
+    }
+    let (duration, width, height) = video_metadata_bytes(bytes)?;
+    KNOWN_VIDEOS
+        .iter()
+        .any(|(known_duration, known_width, known_height)| {
+            (duration - known_duration).abs() <= VIDEO_DURATION_SLACK
+                && width == *known_width
+                && height == *known_height
+        })
+        .then_some(())
+}
+
+fn hash_bytes(bytes: &[u8]) -> bool {
+    let Some((warrant, _)) = MOST_WANTED
+        .iter()
+        .find(|(_, size)| *size == bytes.len() as u64)
+    else {
+        return false;
+    };
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest.eq_ignore_ascii_case(warrant)
+}
+
+fn media_bytes(extension: &str, bytes: &[u8], budget: &mut ImageBudget) -> Option<()> {
+    match extension {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => {
+            let head_len = bytes.len().min(IMAGE_HEAD_BYTES as usize);
+            image_bytes(&bytes[..head_len], bytes, budget)
+        }
+        "mp4" | "m4v" | "mov" => video_bytes(bytes),
+        _ => None,
+    }
+}
+
+fn build_bytes(name: &str, bytes: &[u8]) -> bool {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let executable = matches!(extension.as_str(), "exe" | "dll" | "pdb" | "xex" | "xbe");
+    let container = matches!(
+        extension.as_str(),
+        "pkg" | "xvc" | "msixvc" | "appx" | "iso" | "xvd"
+    );
+    if !(executable || container) || bytes.len() < 1024 {
+        return false;
+    }
+    let head = &bytes[..bytes.len().min(MAX_MARKER_BYTES as usize)];
+    let full_title = contains_any(head, &TITLE_MARKERS);
+    let short_title = contains_any(head, &SHORT_TITLE_MARKERS);
+    let xbox = contains_any(head, &XBOX_MARKERS);
+    if full_title {
+        return xbox || container;
+    }
+    extension == "xex" && short_title && (xbox || container)
+}
+
+/// Scans the entries of a plain RPF7 archive for the known leak media. The
+/// archive itself is walked by the caller as a regular file too.
+fn archive_plate(
+    project: &Project,
+    relative: &Path,
+    budget: &mut ImageBudget,
+    cancelled: &impl Fn() -> bool,
+) -> Option<WantedFile> {
+    if cancelled() {
+        return None;
+    }
+    let archive = crate::rpf::parse_file(&project.root.join(relative)).ok()?;
+    for entry in archive.entries.iter().skip(1) {
+        if cancelled() {
+            return None;
+        }
+        let extension = Path::new(&entry.name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let media = matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "mp4" | "m4v" | "mov"
+        );
+        let build = matches!(
+            extension.as_str(),
+            "exe"
+                | "dll"
+                | "pdb"
+                | "xex"
+                | "xbe"
+                | "pkg"
+                | "xvc"
+                | "msixvc"
+                | "appx"
+                | "iso"
+                | "xvd"
+        );
+        if !media && !build {
+            continue;
+        }
+        let Some(spec) = entry.extract_spec() else {
+            continue;
+        };
+        if spec.encrypted || spec.resource || spec.output_size as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+            continue;
+        }
+        let Ok(raw) = project.read_asset_range(relative, spec.offset, spec.stored_size as usize)
+        else {
+            continue;
+        };
+        if raw.bytes.len() < spec.stored_size as usize {
+            continue;
+        }
+        let Ok(bytes) = crate::rpf::prepare_extracted(&spec, &raw.bytes, archive.header.version)
+        else {
+            continue;
+        };
+        if hash_bytes(&bytes)
+            || (media && media_bytes(&extension, &bytes, budget).is_some())
+            || (build && build_bytes(&entry.name, &bytes))
+        {
+            return Some(WantedFile {
+                suspect_last_seen_on_foot: relative.to_owned(),
+            });
+        }
     }
     None
 }
@@ -799,5 +977,17 @@ mod tests {
             let vertical = u64::from(y) * 255 / u64::from(height.max(1));
             image::Luma([((horizontal + vertical) / 2) as u8])
         })
+    }
+
+    #[test]
+    fn build_markers_are_found_in_archive_entry_bytes() {
+        let mut xex = b"XEX2".to_vec();
+        xex.extend(std::iter::repeat_n(0u8, 2048));
+        xex.extend_from_slice(b"Grand Theft Auto VI");
+        assert!(build_bytes("build.xex", &xex));
+        assert!(!build_bytes("readme.txt", &xex));
+        let mut plain = vec![0u8; 2048];
+        plain.extend_from_slice(b"Grand Theft Auto VI");
+        assert!(!build_bytes("build.exe", &plain));
     }
 }

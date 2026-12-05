@@ -95,13 +95,13 @@ impl Project {
             names.push(name.to_owned());
         }
         let mut path = self.text_root()?;
-        if crate::project::is_link(&std::fs::symlink_metadata(&path)?) {
+        if crate::project::is_link_path(&path, &std::fs::symlink_metadata(&path)?) {
             return Err(entry_link());
         }
         for name in names {
             path.push(name);
             let metadata = std::fs::symlink_metadata(&path)?;
-            if crate::project::is_link(&metadata) {
+            if crate::project::is_link_path(&path, &metadata) {
                 return Err(entry_link());
             }
         }
@@ -146,14 +146,14 @@ impl Project {
             names.push(name.to_owned());
         }
         let mut path = self.text_root()?;
-        if crate::project::is_link(&std::fs::symlink_metadata(&path)?) {
+        if crate::project::is_link_path(&path, &std::fs::symlink_metadata(&path)?) {
             return Err(entry_link());
         }
         for name in names {
             path.push(&name);
             match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => {
-                    if crate::project::is_link(&metadata) {
+                    if crate::project::is_link_path(&path, &metadata) {
                         return Err(entry_link());
                     }
                     if !metadata.is_dir() {
@@ -163,7 +163,7 @@ impl Project {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     std::fs::create_dir(&path)?;
                     // Re-check the freshly created component before descending.
-                    if crate::project::is_link(&std::fs::symlink_metadata(&path)?) {
+                    if crate::project::is_link_path(&path, &std::fs::symlink_metadata(&path)?) {
                         return Err(entry_link());
                     }
                 }
@@ -178,7 +178,7 @@ impl Project {
         checked_name(name)?;
         let parent_path = if parent.as_os_str().is_empty() {
             let root = self.text_root()?;
-            if crate::project::is_link(&std::fs::symlink_metadata(&root)?) {
+            if crate::project::is_link_path(&root, &std::fs::symlink_metadata(&root)?) {
                 return Err(entry_link());
             }
             root
