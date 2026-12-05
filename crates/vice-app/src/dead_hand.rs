@@ -206,6 +206,28 @@ fn hash_plate(
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaKind {
+    Image,
+    Video,
+}
+
+fn media_kind(head: &[u8]) -> Option<MediaKind> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
+        || head.starts_with(b"BM")
+        || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP")
+    {
+        return Some(MediaKind::Image);
+    }
+    if head.len() >= 8 && &head[4..8] == b"ftyp" {
+        return Some(MediaKind::Video);
+    }
+    None
+}
+
 fn media_plate(
     project: &Project,
     relative: &Path,
@@ -215,14 +237,21 @@ fn media_plate(
 ) -> Option<WantedFile> {
     let extension = relative
         .extension()
-        .and_then(|extension| extension.to_str())?
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
         .to_ascii_lowercase();
-    match extension.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => {
-            image_plate(project, relative, bounty, budget, cancelled)
+    let kind = match extension.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Some(MediaKind::Image),
+        "mp4" | "m4v" | "mov" => Some(MediaKind::Video),
+        _ => {
+            // A renamed or extensionless file is still recognised by its magic.
+            let head = project.read_asset_range(relative, 0, 32).ok()?.bytes;
+            media_kind(&head)
         }
-        "mp4" | "m4v" | "mov" => video_plate(project, relative, bounty, cancelled),
-        _ => None,
+    }?;
+    match kind {
+        MediaKind::Image => image_plate(project, relative, bounty, budget, cancelled),
+        MediaKind::Video => video_plate(project, relative, bounty, cancelled),
     }
 }
 
@@ -429,13 +458,17 @@ fn hash_bytes(bytes: &[u8]) -> bool {
 }
 
 fn media_bytes(extension: &str, bytes: &[u8], budget: &mut ImageBudget) -> Option<()> {
-    match extension {
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => {
+    let kind = match extension {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Some(MediaKind::Image),
+        "mp4" | "m4v" | "mov" => Some(MediaKind::Video),
+        _ => media_kind(&bytes[..bytes.len().min(32)]),
+    }?;
+    match kind {
+        MediaKind::Image => {
             let head_len = bytes.len().min(IMAGE_HEAD_BYTES as usize);
             image_bytes(&bytes[..head_len], bytes, budget)
         }
-        "mp4" | "m4v" | "mov" => video_bytes(bytes),
-        _ => None,
+        MediaKind::Video => video_bytes(bytes),
     }
 }
 
@@ -484,7 +517,7 @@ fn archive_plate(
             .and_then(|extension| extension.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let media = matches!(
+        let mut media = matches!(
             extension.as_str(),
             "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "mp4" | "m4v" | "mov"
         );
@@ -502,14 +535,24 @@ fn archive_plate(
                 | "iso"
                 | "xvd"
         );
-        if !media && !build {
-            continue;
-        }
         let Some(spec) = entry.extract_spec() else {
             continue;
         };
         if spec.encrypted || spec.resource || spec.output_size as u64 > MAX_ARCHIVE_ENTRY_BYTES {
             continue;
+        }
+        if !media && !build {
+            // Media hidden under another extension is sniffed from its magic.
+            if spec.output_size < 16 * 1024 {
+                continue;
+            }
+            let Ok(head) = project.read_asset_range(relative, spec.offset, 32) else {
+                continue;
+            };
+            if media_kind(&head.bytes).is_none() {
+                continue;
+            }
+            media = true;
         }
         let Ok(raw) = project.read_asset_range(relative, spec.offset, spec.stored_size as usize)
         else {
@@ -977,6 +1020,16 @@ mod tests {
             let vertical = u64::from(y) * 255 / u64::from(height.max(1));
             image::Luma([((horizontal + vertical) / 2) as u8])
         })
+    }
+
+    #[test]
+    fn media_is_recognised_by_magic_not_only_by_extension() {
+        assert_eq!(media_kind(b"\x89PNG\r\n\x1a\nrest"), Some(MediaKind::Image));
+        assert_eq!(
+            media_kind(b"\x00\x00\x00\x18ftypisom"),
+            Some(MediaKind::Video)
+        );
+        assert_eq!(media_kind(b"plain text"), None);
     }
 
     #[test]
