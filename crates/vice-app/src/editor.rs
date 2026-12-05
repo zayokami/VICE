@@ -85,8 +85,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-k", DeleteLine, Some("ViceEditor")),
         KeyBinding::new("alt-z", ToggleSoftWrap, Some("ViceEditor")),
         KeyBinding::new("ctrl-d", SelectNextOccurrence, Some("ViceEditor")),
-        KeyBinding::new("ctrl-alt-up", AddCursorAbove, Some("ViceEditor")),
-        KeyBinding::new("ctrl-alt-down", AddCursorBelow, Some("ViceEditor")),
+        KeyBinding::new("ctrl-alt-up", AddCursorAbove, Some("Input")),
+        KeyBinding::new("ctrl-alt-down", AddCursorBelow, Some("Input")),
         KeyBinding::new("ctrl-alt-space", ShowCompletions, Some("ViceEditor")),
         KeyBinding::new("ctrl-k ctrl-0", FoldAll, Some("ViceEditor")),
         KeyBinding::new("ctrl-k ctrl-j", UnfoldAll, Some("ViceEditor")),
@@ -402,6 +402,88 @@ fn whole_lines(text: &str, range: &std::ops::Range<usize>) -> std::ops::Range<us
     start..line_range_at(text, last).end
 }
 
+fn text_hash(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Applies a line command to every selection and returns the new document plus
+/// the mapped selections. Edits with identical or overlapping original ranges
+/// are collapsed so each line is changed once.
+fn batch_line_edit(
+    text: &str,
+    selections: &[std::ops::Range<usize>],
+    command: &impl Fn(&str, std::ops::Range<usize>) -> Option<lines::LineEdit>,
+) -> Option<(String, Vec<std::ops::Range<usize>>)> {
+    let mut edits = Vec::new();
+    let mut seen = Vec::new();
+    for selection in selections {
+        if selection.start > selection.end || selection.end > text.len() || seen.contains(selection)
+        {
+            continue;
+        }
+        seen.push(selection.clone());
+        let Some(edit) = command(text, selection.clone()) else {
+            continue;
+        };
+        if edit.range.start > edit.range.end
+            || edit.range.end > text.len()
+            || edits
+                .iter()
+                .any(|existing: &lines::LineEdit| existing.range == edit.range)
+        {
+            continue;
+        }
+        edits.push(edit);
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|edit| edit.range.start);
+    let mut out = String::with_capacity(text.len());
+    let mut selections = Vec::with_capacity(edits.len());
+    let mut last = 0usize;
+    let mut delta: isize = 0;
+    for edit in edits {
+        if edit.range.start < last {
+            continue;
+        }
+        out.push_str(&text[last..edit.range.start]);
+        out.push_str(&edit.text);
+        let start = edit
+            .selection
+            .start
+            .saturating_add_signed(delta)
+            .min(out.len());
+        let end = edit
+            .selection
+            .end
+            .saturating_add_signed(delta)
+            .min(out.len());
+        selections.push(start..end.max(start));
+        delta += edit.text.len() as isize - edit.range.len() as isize;
+        last = edit.range.end;
+    }
+    out.push_str(&text[last..]);
+    // Mapped endpoints can land inside a multibyte character after edits.
+    let boundary = |offset: usize| {
+        let mut offset = offset.min(out.len());
+        while offset > 0 && !out.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    };
+    let selections = selections
+        .into_iter()
+        .map(|range| boundary(range.start)..boundary(range.end))
+        .collect();
+    Some((out, selections))
+}
+
 /// Selects the lines a caret or selection touches. Repeating it on a whole-line
 /// selection adds the next line below.
 fn select_line_range(text: &str, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
@@ -616,6 +698,12 @@ pub struct Editor {
     vertical_cursor: Option<VerticalCursorState>,
     selection_stack: Vec<std::ops::Range<usize>>,
     selection_expanded: Option<std::ops::Range<usize>>,
+    /// Selections created by VICE's own multi-cursor commands, so line
+    /// commands can act on all of them despite gpui-base exposing only the
+    /// active range.
+    tracked_selections: Vec<std::ops::Range<usize>>,
+    tracked_active: Option<std::ops::Range<usize>>,
+    tracked_text_hash: u64,
 }
 
 impl EventEmitter<DocumentSaved> for Editor {}
@@ -640,6 +728,9 @@ impl Editor {
             vertical_cursor: None,
             selection_stack: Vec::new(),
             selection_expanded: None,
+            tracked_selections: Vec::new(),
+            tracked_active: None,
+            tracked_text_hash: 0,
         }
     }
 
@@ -689,7 +780,7 @@ impl Editor {
     /// Runs a line command on the active tab as one undoable edit.
     fn line_command(
         &mut self,
-        command: impl FnOnce(&str, std::ops::Range<usize>) -> Option<lines::LineEdit>,
+        command: impl Fn(&str, std::ops::Range<usize>) -> Option<lines::LineEdit>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -699,16 +790,40 @@ impl Editor {
         let Some(buffer) = self.editable_tab(window, cx) else {
             return;
         };
-        buffer.update(cx, |state, cx| {
-            let text = state.text().to_string();
-            let Some(edit) = command(&text, state.selected_range()) else {
-                return;
-            };
-            state.set_selected_range(edit.range, cx);
-            state.replace(edit.text, window, cx);
-            state.set_selected_range(edit.selection, cx);
+        let (text, active) = {
+            let state = buffer.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let hash = text_hash(&text);
+        let selections = if !self.tracked_selections.is_empty()
+            && self.tracked_text_hash == hash
+            && self.tracked_active.as_ref() == Some(&active)
+        {
+            self.tracked_selections.clone()
+        } else {
+            vec![active]
+        };
+        let Some((new_text, new_selections)) = batch_line_edit(&text, &selections, &command) else {
+            return;
+        };
+        let new_hash = text_hash(&new_text);
+        let selections_for_update = new_selections.clone();
+        let active_after = buffer.update(cx, move |state, cx| {
+            let len = state.text().len();
+            state.set_selected_range(0..len, cx);
+            state.replace(new_text, window, cx);
+            if let Some(first) = selections_for_update.first() {
+                state.set_selected_range(first.clone(), cx);
+                for range in &selections_for_update[1..] {
+                    state.add_selection(range.clone(), cx);
+                }
+            }
             state.focus(window, cx);
+            state.selected_range()
         });
+        self.tracked_selections = new_selections;
+        self.tracked_active = Some(active_after);
+        self.tracked_text_hash = new_hash;
     }
 
     fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1193,12 +1308,16 @@ impl Editor {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        tab.buffer.update(cx, |state, cx| {
+        let active = tab.buffer.update(cx, |state, cx| {
             state.set_selected_range(matches[0].clone(), cx);
             for range in &matches[1..] {
                 state.add_selection(range.clone(), cx);
             }
+            state.selected_range()
         });
+        self.tracked_active = Some(active);
+        self.tracked_text_hash = text_hash(&tab.buffer.read(cx).text().to_string());
+        self.tracked_selections = matches;
         window.focus(&tab.buffer.focus_handle(cx), cx);
         cx.notify();
     }
@@ -1250,8 +1369,14 @@ impl Editor {
             .position(|range| range == &seed || (range.start <= cursor && cursor < range.end))
             .unwrap_or(0);
         if selection.is_none() {
-            tab.buffer
-                .update(cx, |state, cx| state.set_selected_range(seed, cx));
+            let seed_for_track = seed.clone();
+            let active = tab.buffer.update(cx, |state, cx| {
+                state.set_selected_range(seed, cx);
+                state.selected_range()
+            });
+            self.tracked_selections = vec![seed_for_track];
+            self.tracked_active = Some(active);
+            self.tracked_text_hash = text_hash(&text);
             self.select_next = Some(SelectNextState {
                 word,
                 next: seed_index + 1,
@@ -1269,9 +1394,21 @@ impl Editor {
             } else {
                 seed_index + 1
             };
-            tab.buffer.update(cx, |state, cx| {
-                state.add_selection(occurrences[next % occurrences.len()].clone(), cx);
+            let occurrence = occurrences[next % occurrences.len()].clone();
+            let occurrence_for_track = occurrence.clone();
+            let hash = text_hash(&text);
+            if self.tracked_text_hash != hash || self.tracked_selections.is_empty() {
+                self.tracked_selections = vec![seed];
+            }
+            let active = tab.buffer.update(cx, |state, cx| {
+                state.add_selection(occurrence, cx);
+                state.selected_range()
             });
+            if !self.tracked_selections.contains(&occurrence_for_track) {
+                self.tracked_selections.push(occurrence_for_track);
+            }
+            self.tracked_active = Some(active);
+            self.tracked_text_hash = hash;
             self.select_next = Some(SelectNextState {
                 word,
                 next: next + 1,
@@ -1287,6 +1424,12 @@ impl Editor {
         let Some(buffer) = self.tabs.get(self.active).map(|tab| tab.buffer.clone()) else {
             return;
         };
+        // The binding lives in the shared Input context so it wins over the
+        // engine's own vertical-cursor action; only act when the text surface
+        // itself has focus, not the find bar.
+        if !buffer.read(cx).has_selection_focus(window, cx) {
+            return;
+        }
         let (text, cursor) = {
             let state = buffer.read(cx);
             (state.text().to_string(), state.cursor())
@@ -1319,7 +1462,22 @@ impl Editor {
         let Some(offset) = line_column_offset(&text, line, column) else {
             return;
         };
-        buffer.update(cx, |state, cx| state.add_selection(offset..offset, cx));
+        let starting = self.vertical_cursor.is_none();
+        let hash = text_hash(&text);
+        let initial_active = buffer.read(cx).selected_range();
+        let active = buffer.update(cx, |state, cx| {
+            state.add_selection(offset..offset, cx);
+            state.selected_range()
+        });
+        if starting || self.tracked_text_hash != hash || self.tracked_selections.is_empty() {
+            self.tracked_selections = vec![initial_active];
+        }
+        let cursor = offset..offset;
+        if !self.tracked_selections.contains(&cursor) {
+            self.tracked_selections.push(cursor);
+        }
+        self.tracked_active = Some(active);
+        self.tracked_text_hash = hash;
         self.vertical_cursor = Some(VerticalCursorState { line, column });
         window.focus(&buffer.focus_handle(cx), cx);
         cx.notify();
@@ -2163,7 +2321,14 @@ impl Editor {
         self.activate(index, window, cx);
     }
 
+    fn clear_tracked_selections(&mut self) {
+        self.tracked_selections.clear();
+        self.tracked_active = None;
+        self.tracked_text_hash = 0;
+    }
+
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_tracked_selections();
         self.select_next = None;
         self.vertical_cursor = None;
         self.selection_stack.clear();
@@ -2376,6 +2541,15 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = div()
             .key_context("ViceEditor")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
+                if event.keystroke.key == "escape" {
+                    this.clear_tracked_selections();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.clear_tracked_selections()),
+            )
             .on_action(
                 cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(false, window, cx)),
             )
@@ -2695,8 +2869,8 @@ impl Render for Editor {
 #[cfg(test)]
 mod tests {
     use super::{
-        DocumentSaved, Editor, MAX_SEARCH_MATCHES, ranges_from_regex_with_limit, select_line_range,
-        whole_lines,
+        DocumentSaved, Editor, MAX_SEARCH_MATCHES, batch_line_edit, ranges_from_regex_with_limit,
+        select_line_range, whole_lines,
     };
     use gpui_kit::{
         AnyWindowHandle, AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext,
@@ -3756,6 +3930,88 @@ print(a)
         assert_eq!(fs::read_to_string(path).unwrap(), "résumé\nb");
         assert_eq!(saved.borrow().as_slice(), &[relative.to_owned()]);
         assert!(!cx.read(|cx| editor.read(cx).has_tabs()));
+    }
+
+    #[test]
+    fn batch_line_edit_applies_to_every_selection() {
+        let (text, selections) = batch_line_edit(
+            "a\nb\nc\nd",
+            &[0..1, 4..5],
+            &crate::editor::lines::move_down,
+        )
+        .expect("both lines move");
+        assert_eq!(text, "b\na\nd\nc");
+        assert_eq!(selections, [2..3, 6..7]);
+    }
+
+    #[gpui_kit::test]
+    fn vertical_cursors_share_non_overlapping_line_commands(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("script.lua");
+        fs::write(project.root.join(relative), "a\nb\nc\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| {
+            window.press("ctrl-alt-down", cx);
+            window.press("ctrl-alt-down", cx);
+        });
+        cx.read(|cx| {
+            let editor = editor.read(cx);
+            assert!(editor.vertical_cursor.is_some(), "vice vertical action ran");
+            assert_eq!(
+                editor.tracked_selections,
+                vec![0..0, 2..2, 4..4],
+                "tracked selections"
+            );
+            assert_eq!(editor.tracked_active, Some(0..0), "tracked active");
+        });
+        view.update(|window, cx| window.press("ctrl-/", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .text()
+                .to_string()),
+            "-- a\n-- b\n-- c\n"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn line_commands_apply_to_tracked_cursors(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("notes.txt");
+        fs::write(project.root.join(relative), "foo\nbar\nfoo\nbaz\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| {
+            window.press("ctrl-d", cx);
+            window.press("ctrl-d", cx);
+            window.press("alt-down", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .text()
+                .to_string()),
+            "bar\nfoo\nbaz\nfoo\n"
+        );
+        view.update(|window, cx| window.press("ctrl-z", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .text()
+                .to_string()),
+            "foo\nbar\nfoo\nbaz\n"
+        );
     }
 
     #[test]
