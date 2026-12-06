@@ -27,7 +27,9 @@ use gpui_kit::{
     *,
 };
 use std::{path::Path, rc::Rc, time::SystemTime};
-use vice_core::{Entry, EntryKind, Game, ResourceHeader};
+use vice_core::{
+    Entry, EntryKind, Game, ResourceHeader, resource5_codec_name, resource5_type_name,
+};
 
 const TREE_BREAK: f32 = 760.;
 const INSPECTOR_BREAK: f32 = 960.;
@@ -4560,6 +4562,57 @@ impl Shell {
                         ),
                     ))
                     .into_any_element(),
+                ResourceHeader::Rsc5(info) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field(
+                        "resource-format",
+                        t("props.resource_format"),
+                        "RSC5".into(),
+                    ))
+                    .child(field(
+                        "resource-type",
+                        t("props.resource_type"),
+                        match resource5_type_name(info.resource_type) {
+                            Some(name) => format!("{name} (0x{:X})", info.resource_type),
+                            None => format!("0x{:X}", info.resource_type),
+                        },
+                    ))
+                    .child(field(
+                        "resource-codec",
+                        t("props.resource_codec"),
+                        match resource5_codec_name(info.codec) {
+                            Some(name) => format!("{name} (0x{:04X})", info.codec),
+                            None => format!("0x{:04X}", info.codec),
+                        },
+                    ))
+                    .child(field(
+                        "resource-system",
+                        t("props.resource_system"),
+                        size_with_bytes(Some(info.system_size)),
+                    ))
+                    .child(field(
+                        "resource-graphics",
+                        t("props.resource_graphics"),
+                        size_with_bytes(Some(info.graphics_size)),
+                    ))
+                    .child(field(
+                        "resource-total",
+                        t("props.resource_total"),
+                        size_with_bytes(Some(info.system_size + info.graphics_size)),
+                    ))
+                    .child(field(
+                        "resource-stored",
+                        t("props.resource_stored"),
+                        size_with_bytes(Some(info.body_size)),
+                    ))
+                    .child(field(
+                        "resource-flags",
+                        t("props.resource_flags"),
+                        format!("0x{:08X}", info.flags),
+                    ))
+                    .into_any_element(),
                 ResourceHeader::Rsc8 { version } => div()
                     .flex()
                     .flex_col()
@@ -4582,7 +4635,9 @@ impl Shell {
                             .child(t("props.resource_rsc8")),
                     )
                     .into_any_element(),
-                ResourceHeader::IncompleteRsc7 | ResourceHeader::IncompleteRsc8 => div()
+                ResourceHeader::IncompleteRsc7
+                | ResourceHeader::IncompleteRsc5
+                | ResourceHeader::IncompleteRsc8 => div()
                     .text_color(ink.warning)
                     .whitespace_normal()
                     .child(t("props.resource_incomplete"))
@@ -4732,10 +4787,16 @@ impl Shell {
                 ))
                 .into_any_element()
         } else {
+            let format = rpf::version_label(header.version)
+                .map(|label| match rpf::version_game(header.version) {
+                    Some(game) => format!("{label} ({game})"),
+                    None => label.to_owned(),
+                })
+                .unwrap_or_else(|| format!("0x{:08X}", header.version));
             div()
                 .text_color(ink.warning)
                 .whitespace_normal()
-                .child(t("props.archive_unsupported"))
+                .child(tf("props.archive_unsupported", &[("format", &format)]))
                 .into_any_element()
         };
         Some(

@@ -18,6 +18,7 @@ pub const RPF4_MAGIC: u32 = 0x3446_5052;
 pub const RPF6_MAGIC: u32 = 0x3646_5052;
 pub const RPF7_MAGIC: u32 = 0x5250_4637;
 pub const RPF8_MAGIC: u32 = 0x5250_4638;
+pub const RPF9_MAGIC: u32 = 0x5250_4639;
 /// RPF6 keeps its debug names after the file data, so a browser reads that
 /// table separately from the TOC prefix.
 pub const MAX_RPF6_NAMES: u64 = 8 * 1024 * 1024;
@@ -109,13 +110,62 @@ pub fn parse_header(head: &[u8]) -> Option<RpfHeader> {
             encryption: u32_at(head, 12),
             debug_offset: 0,
         }),
-        RPF0_MAGIC | RPF4_MAGIC | RPF8_MAGIC | 0x5250_4639 => Some(RpfHeader {
+        RPF4_MAGIC => {
+            if head.len() < 20 {
+                return None;
+            }
+            Some(RpfHeader {
+                version,
+                size: u32_at(head, 4),
+                entries: u32_at(head, 8),
+                encryption: u32_at(head, 16),
+                debug_offset: 0,
+            })
+        }
+        RPF8_MAGIC => Some(RpfHeader {
+            version,
+            entries: u32_at(head, 4),
+            size: u32_at(head, 8),
+            encryption: 0,
+            debug_offset: 0,
+        }),
+        RPF0_MAGIC | RPF9_MAGIC => Some(RpfHeader {
             version,
             entries: 0,
             size: 0,
             encryption: 0,
             debug_offset: 0,
         }),
+        _ => None,
+    }
+}
+
+/// The RPF label for a recognised magic value.
+pub fn version_label(version: u32) -> Option<&'static str> {
+    match version {
+        RPF0_MAGIC => Some("RPF0"),
+        RPF2_MAGIC => Some("RPF2"),
+        RPF3_MAGIC => Some("RPF3"),
+        RPF4_MAGIC => Some("RPF4"),
+        RPF6_MAGIC => Some("RPF6"),
+        RPF7_MAGIC => Some("RPF7"),
+        RPF8_MAGIC => Some("RPF8"),
+        RPF9_MAGIC => Some("RPF9"),
+        _ => None,
+    }
+}
+
+/// The game or titles known to use a recognised RPF magic value.
+pub fn version_game(version: u32) -> Option<&'static str> {
+    match version {
+        RPF0_MAGIC => Some("Table Tennis"),
+        RPF2_MAGIC => Some("GTA IV"),
+        RPF3_MAGIC => Some("GTA IV audio / Midnight Club: Los Angeles"),
+        RPF4_MAGIC => Some("Max Payne 3"),
+        RPF6_MAGIC => Some("Red Dead Redemption"),
+        RPF7_MAGIC => Some("GTA V"),
+        RPF8_MAGIC => Some("Red Dead Redemption 2"),
+        RPF9_MAGIC => Some("GTA VI"),
         _ => None,
     }
 }
@@ -2507,6 +2557,33 @@ pub(crate) mod tests {
         data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
 
+    #[test]
+    fn identifies_rpf4_rpf8_and_rpf9_without_claiming_to_read_them() {
+        let mut rpf4 = vec![0u8; 20];
+        put_u32(&mut rpf4, 0, RPF4_MAGIC);
+        put_u32(&mut rpf4, 4, 0x1234);
+        put_u32(&mut rpf4, 8, 7);
+        let header = parse_header(&rpf4).expect("RPF4 header");
+        assert_eq!((header.size, header.entries), (0x1234, 7));
+        assert!(!is_readable(&header));
+        assert_eq!(version_label(RPF4_MAGIC), Some("RPF4"));
+        assert_eq!(version_game(RPF4_MAGIC), Some("Max Payne 3"));
+
+        let mut rpf8 = vec![0u8; 272];
+        put_u32(&mut rpf8, 0, RPF8_MAGIC);
+        put_u32(&mut rpf8, 4, 9);
+        put_u32(&mut rpf8, 8, 0x80);
+        let header = parse_header(&rpf8).expect("RPF8 header");
+        assert_eq!((header.size, header.entries), (0x80, 9));
+        assert!(!is_readable(&header));
+        assert_eq!(version_label(RPF8_MAGIC), Some("RPF8"));
+        assert_eq!(version_game(RPF8_MAGIC), Some("Red Dead Redemption 2"));
+
+        assert_eq!(version_label(RPF9_MAGIC), Some("RPF9"));
+        assert_eq!(version_game(RPF9_MAGIC), Some("GTA VI"));
+        assert!(parse_header(&[0u8; 16]).is_none());
+    }
+
     pub(crate) fn sample_rpf() -> Vec<u8> {
         let names = b"\0folder\0hello.txt\0tex.ytd\0inner.bin\0";
         let mut entries = vec![0u8; 5 * 16];
@@ -2792,6 +2869,29 @@ pub(crate) mod tests {
             let entry = &with_resource.entries[index];
             assert!(matches!(entry.kind, RpfEntryKind::Resource { .. }));
             assert_eq!(extract_entry(&added, entry), wtd);
+
+            // Any standalone RSC5 file is stored as a resource, not only WTDs.
+            let mut drawable = Vec::new();
+            drawable.extend_from_slice(b"RSC\x05");
+            drawable.extend_from_slice(&0x6Eu32.to_le_bytes());
+            drawable.extend_from_slice(&0x0001_0002u32.to_le_bytes());
+            drawable.extend_from_slice(&0xDA78u16.to_le_bytes());
+            drawable.extend_from_slice(b"drawable body");
+            let model = dir.path().join("model.rpf");
+            let model_index = add_legacy_entry(
+                &added,
+                &model,
+                &with_resource,
+                0,
+                "model.wdr",
+                LegacyNew::Resource(drawable.clone()),
+            )
+            .unwrap();
+            let with_model = parse_any(&model);
+            assert_eq!(
+                extract_entry(&model, &with_model.entries[model_index]),
+                drawable
+            );
 
             let deleted = dir.path().join("deleted.rpf");
             delete_legacy_entry(&added, &deleted, &with_resource, index).unwrap();

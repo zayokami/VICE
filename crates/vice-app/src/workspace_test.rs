@@ -1017,6 +1017,48 @@ fn selecting_a_resource_shows_its_header_in_properties(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn selecting_an_rsc5_resource_shows_its_header_in_properties(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let bytes = crate::wtd::tests::sample_wtd();
+    fs::write(temp.path().join("demo/assets/wall.wtd"), &bytes).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.wtd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("resource-section").is_some());
+    let format = view.update(|window, _| window.find("resource-format").label().map(str::to_owned));
+    assert_eq!(format, Some("RSC5".into()));
+    let resource_type =
+        view.update(|window, _| window.find("resource-type").label().map(str::to_owned));
+    assert_eq!(resource_type, Some("Texture dictionary (0x8)".into()));
+    let codec = view.update(|window, _| window.find("resource-codec").label().map(str::to_owned));
+    assert_eq!(codec, Some("Deflate (0xDA78)".into()));
+    cx.read(|cx| {
+        let Some(state) = &shell.read(cx).headers else {
+            panic!("the file headers were not read");
+        };
+        let Some(Ok(headers)) = &state.result else {
+            panic!("the file headers could not be read");
+        };
+        let Some(ResourceHeader::Rsc5(info)) = &headers.resource else {
+            panic!("expected an RSC5 header");
+        };
+        assert_eq!(info.resource_type, 8);
+        assert_eq!(info.codec, 0xDA78);
+        assert_eq!((info.system_size, info.graphics_size), (512, 512));
+        assert_eq!(info.body_size, bytes.len() as u64 - 14);
+    });
+}
+
+#[gpui_kit::test]
 fn selecting_a_dds_texture_shows_its_header_and_previews_it(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

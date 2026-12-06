@@ -1,13 +1,35 @@
 //! The header of a RAGE resource file. RSC7 files start with a 16-byte header;
-//! RSC8 is the newer Gen9 header, of which only the version byte is documented
-//! here. This module reads the header only: the body is left alone.
+//! RSC5 is the GTA IV-era 14-byte header; RSC8 is the newer Gen9 header, of
+//! which only the version byte is documented here. This module reads the
+//! header only: the body is left alone.
 
 /// "RSC7", stored little-endian.
 pub const RSC7_MAGIC: u32 = 0x3743_5352;
 /// "RSC8", the Gen9 resource header used by newer titles.
 pub const RSC8_MAGIC: u32 = 0x3843_5352;
+/// "RSC" followed by the version byte `0x05`.
+pub const RSC5_MAGIC: u32 = 0x0543_5352;
 /// Bytes in an RSC7 header.
 pub const RSC7_HEADER_BYTES: usize = 16;
+/// Bytes in an RSC5 header.
+pub const RSC5_HEADER_BYTES: usize = 14;
+
+/// The decoded RSC5 header and the file's stored body length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resource5 {
+    /// The resource kind, such as 8 for a texture dictionary or 0x6E for a
+    /// drawable.
+    pub resource_type: u32,
+    pub flags: u32,
+    /// The compression codec id at offset 12, such as Deflate `0xDA78`.
+    pub codec: u16,
+    /// The uncompressed system section size.
+    pub system_size: u64,
+    /// The uncompressed graphics section size.
+    pub graphics_size: u64,
+    /// Bytes after the 14-byte header, as stored in this file.
+    pub body_size: u64,
+}
 
 /// The decoded RSC7 header and the file's stored body length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +50,7 @@ pub struct Resource7 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceHeader {
     Rsc7(Resource7),
+    Rsc5(Resource5),
     /// RSC8 is the Gen9 header. Only the version byte is interpreted; its
     /// size words are not documented here, so they are not shown.
     Rsc8 {
@@ -35,6 +58,8 @@ pub enum ResourceHeader {
     },
     /// The magic is RSC7 but the file is shorter than the header.
     IncompleteRsc7,
+    /// The magic is RSC5 but the file is shorter than the header.
+    IncompleteRsc5,
     /// The magic is RSC8 but the version byte is missing.
     IncompleteRsc8,
 }
@@ -52,6 +77,38 @@ pub fn resource_size_from_flags(flags: u32) -> u64 {
     let s8 = u64::from((flags >> 4) & 0x1) << 8;
     let shift = flags & 0xF;
     (0x200u64 << shift) * (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8)
+}
+
+/// Decodes the RSC5 flag word's system and graphics section sizes.
+pub fn rsc5_section_sizes(flags: u32) -> (u64, u64) {
+    let system = u64::from(flags & 0x7FF) << (((flags >> 11) & 0xF) + 8);
+    let graphics = u64::from((flags >> 15) & 0x7FF) << (((flags >> 26) & 0xF) + 8);
+    (system, graphics)
+}
+
+/// The GTA IV resource kind value as a readable label.
+pub fn resource5_type_name(resource_type: u32) -> Option<&'static str> {
+    match resource_type {
+        0x01 => Some("Generic"),
+        0x07 => Some("Xbox 360 texture dictionary"),
+        0x08 => Some("Texture dictionary"),
+        0x1B => Some("Particles 2"),
+        0x20 => Some("Bounds"),
+        0x24 => Some("Particles"),
+        0x6D => Some("Xbox 360 drawable"),
+        0x6E => Some("Drawable"),
+        0x70 => Some("Fragment"),
+        _ => None,
+    }
+}
+
+/// The RSC5 compression codec id as a readable label.
+pub fn resource5_codec_name(codec: u16) -> Option<&'static str> {
+    match codec {
+        0xDA78 => Some("Deflate"),
+        0xF505 => Some("LZX"),
+        _ => None,
+    }
 }
 
 /// Reads a resource header from the first bytes of a file. `file_len` is the
@@ -81,6 +138,23 @@ pub fn parse_resource_header(head: &[u8], file_len: u64) -> Option<ResourceHeade
                 .map(|version| ResourceHeader::Rsc8 { version: *version })
                 .unwrap_or(ResourceHeader::IncompleteRsc8),
         ),
+        RSC5_MAGIC => {
+            if head.len() < RSC5_HEADER_BYTES {
+                return Some(ResourceHeader::IncompleteRsc5);
+            }
+            let resource_type = u32::from_le_bytes(head[4..8].try_into().ok()?);
+            let flags = u32::from_le_bytes(head[8..12].try_into().ok()?);
+            let codec = u16::from_le_bytes(head[12..14].try_into().ok()?);
+            let (system_size, graphics_size) = rsc5_section_sizes(flags);
+            Some(ResourceHeader::Rsc5(Resource5 {
+                resource_type,
+                flags,
+                codec,
+                system_size,
+                graphics_size,
+                body_size: file_len.saturating_sub(RSC5_HEADER_BYTES as u64),
+            }))
+        }
         _ => None,
     }
 }
@@ -164,6 +238,10 @@ mod tests {
             parse_resource_header(b"RSC8", 4),
             Some(ResourceHeader::IncompleteRsc8)
         );
+        assert_eq!(
+            parse_resource_header(b"RSC\x05", 4),
+            Some(ResourceHeader::IncompleteRsc5)
+        );
         let mut rsc8 = b"RSC8".to_vec();
         rsc8.push(0xA2);
         assert_eq!(
@@ -172,5 +250,26 @@ mod tests {
         );
         assert_eq!(parse_resource_header(b"RPF7", 16), None);
         assert_eq!(parse_resource_header(b"RSC", 16), None);
+    }
+
+    #[test]
+    fn an_rsc5_header_reports_type_codec_sections_and_stored_body() {
+        let mut head = Vec::new();
+        head.extend_from_slice(b"RSC\x05");
+        head.extend_from_slice(&0x6Eu32.to_le_bytes());
+        head.extend_from_slice(&(0x1u32 | (1 << 15)).to_le_bytes());
+        head.extend_from_slice(&0xDA78u16.to_le_bytes());
+        let Some(ResourceHeader::Rsc5(info)) = parse_resource_header(&head, 114) else {
+            panic!("expected an RSC5 header");
+        };
+        assert_eq!(info.resource_type, 0x6E);
+        assert_eq!(info.codec, 0xDA78);
+        assert_eq!((info.system_size, info.graphics_size), (256, 256));
+        assert_eq!(info.body_size, 100);
+        assert_eq!(resource5_type_name(0x6E), Some("Drawable"));
+        assert_eq!(resource5_type_name(0x08), Some("Texture dictionary"));
+        assert_eq!(resource5_codec_name(0xDA78), Some("Deflate"));
+        assert_eq!(resource5_codec_name(0xF505), Some("LZX"));
+        assert_eq!(resource5_type_name(0x9999), None);
     }
 }
