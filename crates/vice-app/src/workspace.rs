@@ -1564,17 +1564,21 @@ impl Shell {
                     return div().into_any_element();
                 };
                 let archive_name = listing.path.display().to_string();
+                let mut location = archive_name.clone();
+                for level in &item.levels {
+                    location.push_str(" › ");
+                    location.push_str(&level.display().to_string());
+                }
                 let inner_folder = item
                     .inner
                     .parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
                     .map(|parent| parent.display().to_string())
                     .unwrap_or_default();
-                let location = if inner_folder.is_empty() {
-                    archive_name.clone()
-                } else {
-                    format!("{archive_name} › {inner_folder}")
-                };
+                if !inner_folder.is_empty() {
+                    location.push_str(" › ");
+                    location.push_str(&inner_folder);
+                }
                 (
                     item.name.clone(),
                     location,

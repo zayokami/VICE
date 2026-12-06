@@ -203,6 +203,9 @@ pub struct ArchiveSearchEntry {
     pub name: String,
     /// Path inside the archive, with `/` separators and no leading slash.
     pub inner: PathBuf,
+    /// Nested `.rpf` entry paths, outermost first, from the top-level archive
+    /// to the archive that holds `inner`. Empty for direct entries.
+    pub levels: Vec<PathBuf>,
     /// The same path prefixed with `/`, for display.
     pub display: String,
     pub size: Option<u32>,
@@ -433,6 +436,7 @@ mod tests {
         let entry = |name: &str, inner: &str, is_dir: bool| ArchiveSearchEntry {
             name: name.to_owned(),
             inner: PathBuf::from(inner),
+            levels: Vec::new(),
             display: format!("/{inner}"),
             size: (!is_dir).then_some(1),
             is_dir,

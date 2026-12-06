@@ -2052,6 +2052,53 @@ fn conflict_inspector_lists_duplicate_names(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn conflict_inspector_opens_nested_archive_locations(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    write_nested_outer(temp.path());
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.click("conflicts", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+
+    let nested_row = cx.read(|cx| {
+        let shell = shell.read(cx);
+        let view = shell.conflicts.as_ref().expect("the conflict inspector");
+        let crate::conflicts::ConflictState::Ready(report) = &view.state else {
+            panic!("the conflict report should be ready");
+        };
+        report
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(index, row)| {
+                let crate::conflicts::ConflictRow::Location { group, location } = row else {
+                    return None;
+                };
+                let location = &report.groups[*group].locations[*location];
+                (report.groups[*group].name == "hello.txt"
+                    && location.archive.is_some()
+                    && location.levels == [std::path::PathBuf::from("folder/inner.rpf")])
+                .then_some(index)
+            })
+            .expect("a nested hello.txt location")
+    });
+    view.update(|window, cx| window.click(("conflict-location", nested_row), cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive opened");
+        assert_eq!(surface.nested_labels, vec!["inner.rpf"]);
+        let archive = surface.archive.as_ref().expect("the nested archive");
+        let selected = surface.lead_entry().expect("the selected nested entry");
+        assert_eq!(archive.entries[selected].name, "hello.txt");
+    });
+}
+
+#[gpui_kit::test]
 fn hash_generator_hashes_with_both_algorithms(cx: &mut TestAppContext) {
     use crate::hashgen::{Algorithm, Format};
 
@@ -2149,6 +2196,60 @@ fn search_finds_archive_entries_and_opens_their_archive(cx: &mut TestAppContext)
             .expect("the archive finished loading");
         assert_eq!(surface.current, 0);
         let selected = surface.selected.expect("the matching entry is selected");
+        assert_eq!(archive.entries[surface.visible[selected]].name, "hello.txt");
+    });
+}
+
+#[gpui_kit::test]
+fn search_opens_nested_archive_entries_at_their_inner_location(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    write_nested_outer(temp.path());
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.press("ctrl-shift-f", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.input("hello", cx));
+    choose_dropdown(cx, handle, "search-scope", "Everything");
+    cx.run_until_parked();
+
+    let nested_hit = cx.read(|cx| {
+        let shell = shell.read(cx);
+        let search = shell.search.as_ref().expect("open search");
+        let crate::search::ArchiveIndex::Ready(data) =
+            shell.archive_index.as_ref().expect("archive index")
+        else {
+            panic!("the archive index should be ready");
+        };
+        search
+            .hits
+            .iter()
+            .position(|hit| {
+                let crate::search::SearchHit::Archive { archive, entry } = hit else {
+                    return false;
+                };
+                let item = &data.archives[*archive].entries[*entry];
+                item.name == "hello.txt"
+                    && item.levels == [std::path::PathBuf::from("folder/inner.rpf")]
+            })
+            .expect("the nested hello.txt hit")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.search.as_mut().unwrap().selected = Some(nested_hit);
+            shell.open_search_hit(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive opened");
+        assert_eq!(surface.nested_labels, vec!["inner.rpf"]);
+        assert_eq!(surface.levels.len(), 1);
+        let archive = surface.archive.as_ref().expect("the nested archive");
+        let selected = surface.selected.expect("the nested entry is selected");
         assert_eq!(archive.entries[surface.visible[selected]].name, "hello.txt");
     });
 }
@@ -2706,6 +2807,25 @@ fn archive_entry_bytes(path: &Path, entry: &crate::rpf::RpfEntry, version: u32) 
     let mut stored = vec![0u8; spec.stored_size as usize];
     file.read_exact(&mut stored).unwrap();
     crate::rpf::prepare_extracted(&spec, &stored, version).unwrap()
+}
+
+/// Writes an outer RPF that contains a nested `inner.rpf`.
+fn write_nested_outer(temp: &Path) -> std::path::PathBuf {
+    let outer = temp.join("demo/assets/outer.rpf");
+    fs::write(&outer, crate::rpf::tests::sample_rpf()).unwrap();
+    let archive = crate::rpf::parse_file(&outer).unwrap();
+    let rebuilt = temp.join("demo/assets/outer.rebuilt");
+    crate::rpf::add_rpf7_file(
+        &outer,
+        &rebuilt,
+        &archive,
+        0,
+        "inner.rpf",
+        crate::rpf::tests::sample_rpf_with_resource(),
+    )
+    .unwrap();
+    fs::rename(&rebuilt, &outer).unwrap();
+    outer
 }
 
 #[gpui_kit::test]

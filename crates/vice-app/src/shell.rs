@@ -643,6 +643,17 @@ struct ArchiveSource {
     version: u32,
 }
 
+/// A location inside nested archives that must be revealed after each archive
+/// level finishes loading.
+#[derive(Clone)]
+struct ArchiveReveal {
+    /// Remaining `.rpf` entry paths, outermost first.
+    levels: Vec<PathBuf>,
+    /// Path inside the deepest archive.
+    inner: PathBuf,
+    is_dir: bool,
+}
+
 /// Resolves a resource's extended stored size from its 16-byte prefix.
 fn resolve_extract_spec(
     project: &Project,
@@ -937,6 +948,105 @@ fn read_archive(
     }
 }
 
+/// Collects archive entries for search, following readable nested `.rpf` files.
+struct ArchiveSearchCollector<'a> {
+    project: &'a Project,
+    cancel: &'a CancelToken,
+    items: Vec<search::ArchiveSearchEntry>,
+    total: usize,
+    truncated: bool,
+}
+
+impl ArchiveSearchCollector<'_> {
+    fn collect(
+        &mut self,
+        archive_path: &Path,
+        archive: &rpf::RpfArchive,
+        source_bytes: Option<&Arc<Vec<u8>>>,
+        prefix: &str,
+        levels: &[PathBuf],
+        depth: usize,
+    ) {
+        for index in 1..archive.entries.len() {
+            if self.total >= MAX_ARCHIVE_SEARCH_ENTRIES {
+                self.truncated = true;
+                return;
+            }
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let source = &archive.entries[index];
+            let local = rpf::inner_path(archive, index);
+            let local = local.trim_start_matches('/');
+            let display = format!("/{prefix}{local}");
+            let next_prefix = format!("{}/", display.trim_start_matches('/'));
+            let inner = PathBuf::from(local);
+            self.items.push(search::ArchiveSearchEntry {
+                lower_name: source.name.to_lowercase(),
+                lower_path: display.to_lowercase(),
+                name: source.name.clone(),
+                levels: levels.to_vec(),
+                inner: inner.clone(),
+                display,
+                size: source.size(),
+                is_dir: source.is_dir(),
+            });
+            self.total += 1;
+            if depth >= MAX_NESTED_LEVELS
+                || source.is_dir()
+                || !source.name.to_ascii_lowercase().ends_with(".rpf")
+            {
+                continue;
+            }
+            let Some(spec) = source.extract_spec() else {
+                continue;
+            };
+            if spec.encrypted
+                || spec.resource
+                || u64::from(spec.stored_size) > MAX_NESTED_BYTES
+                || u64::from(spec.output_size) > MAX_NESTED_BYTES
+            {
+                continue;
+            }
+            let Ok(raw) = read_archive_range(
+                self.project,
+                archive_path,
+                source_bytes,
+                spec.offset,
+                spec.stored_size as usize,
+            ) else {
+                continue;
+            };
+            if raw.len() < spec.stored_size as usize {
+                continue;
+            }
+            let Ok(bytes) = rpf::prepare_extracted(&spec, &raw, archive.header.version) else {
+                continue;
+            };
+            if bytes.len() as u64 > MAX_NESTED_BYTES {
+                continue;
+            }
+            let Ok(nested) = parse_archive_bytes(&bytes) else {
+                continue;
+            };
+            let bytes = Arc::new(bytes);
+            let mut next_levels = levels.to_vec();
+            next_levels.push(inner);
+            self.collect(
+                archive_path,
+                &nested,
+                Some(&bytes),
+                &next_prefix,
+                &next_levels,
+                depth + 1,
+            );
+            if self.truncated {
+                return;
+            }
+        }
+    }
+}
+
 fn decrypt_rpf(
     project: &Project,
     path: &Path,
@@ -1147,6 +1257,21 @@ fn resolve_archive_location(
     }
 }
 
+/// Finds the entry at a full path inside one archive, including nested folders.
+fn find_archive_entry(archive: &rpf::RpfArchive, target: &Path) -> Option<usize> {
+    let mut current = 0usize;
+    for component in target.components() {
+        let name = component.as_os_str().to_string_lossy();
+        if name.is_empty() {
+            continue;
+        }
+        current = rpf::sorted_children(archive, current)
+            .into_iter()
+            .find(|index| archive.entries[*index].name == name)?;
+    }
+    (current != 0).then_some(current)
+}
+
 fn game_executable_candidates(
     project: &Project,
     last_game: Option<&Path>,
@@ -1279,6 +1404,8 @@ pub struct Shell {
     archive_preview_request: u64,
     /// A large overlay showing the current archive texture preview.
     pub archive_texture_large: bool,
+    /// Remaining nested levels to open before revealing a search or conflict hit.
+    archive_reveal: Option<ArchiveReveal>,
     pub(crate) archive_texture_focus: FocusHandle,
     /// Archives with a rewrite job in flight; one write per archive at a time.
     archive_writes: HashSet<PathBuf>,
@@ -2419,6 +2546,7 @@ impl Shell {
             rpf_request: 0,
             archive_preview_request: 0,
             archive_texture_large: false,
+            archive_reveal: None,
             archive_texture_focus: cx.focus_handle().tab_stop(true),
             archive_writes: HashSet::new(),
             extract_all_running: false,
@@ -3814,8 +3942,13 @@ impl Shell {
                 let mut cache = KeyCache::default();
                 let mut archives = Vec::new();
                 let mut skipped = 0usize;
-                let mut total = 0usize;
-                let mut truncated = false;
+                let mut collector = ArchiveSearchCollector {
+                    project: &project,
+                    cancel: &cancel,
+                    items: Vec::new(),
+                    total: 0,
+                    truncated: false,
+                };
                 for entry in walk.entries {
                     if entry.kind != EntryKind::File {
                         continue;
@@ -3844,41 +3977,25 @@ impl Shell {
                             continue;
                         }
                     };
-                    let mut items = Vec::new();
-                    for index in 1..archive.entries.len() {
-                        if total >= MAX_ARCHIVE_SEARCH_ENTRIES {
-                            truncated = true;
-                            break;
-                        }
-                        let source = &archive.entries[index];
-                        let display = rpf::inner_path(&archive, index);
-                        let inner = PathBuf::from(display.trim_start_matches('/'));
-                        let name = source.name.clone();
-                        items.push(search::ArchiveSearchEntry {
-                            lower_name: name.to_lowercase(),
-                            lower_path: display.to_lowercase(),
-                            name,
-                            inner,
-                            display,
-                            size: source.size(),
-                            is_dir: source.is_dir(),
-                        });
-                        total += 1;
+                    collector.collect(&entry.relative, &archive, None, "", &[], 0);
+                    if cancel.is_cancelled() {
+                        return Err(ArchiveIndexError::Cancelled);
                     }
+                    let items = std::mem::take(&mut collector.items);
                     if !items.is_empty() {
                         archives.push(search::ArchiveSearch {
                             path: entry.relative,
                             entries: items,
                         });
                     }
-                    if truncated {
+                    if collector.truncated {
                         break;
                     }
                 }
                 Ok(search::ArchiveSearchIndex {
                     archives,
                     skipped,
-                    truncated,
+                    truncated: collector.truncated,
                 })
             },
         );
@@ -4126,8 +4243,13 @@ impl Shell {
                 let Some(item) = listing.entries.get(entry) else {
                     return;
                 };
-                let target = (listing.path.clone(), item.inner.clone(), item.is_dir);
-                self.reveal_archive_entry(target.0, target.1, target.2, window, cx);
+                let target = (
+                    listing.path.clone(),
+                    item.levels.clone(),
+                    item.inner.clone(),
+                    item.is_dir,
+                );
+                self.reveal_archive_entry(target.0, target.1, target.2, target.3, window, cx);
             }
             SearchHit::Content {
                 path, line, column, ..
@@ -4141,6 +4263,7 @@ impl Shell {
     fn reveal_archive_entry(
         &mut self,
         path: PathBuf,
+        levels: Vec<PathBuf>,
         inner: PathBuf,
         is_dir: bool,
         window: &mut Window,
@@ -4161,7 +4284,16 @@ impl Shell {
         self.hashgen = None;
         self.archive_filter = None;
         self.compact_pane = CompactPane::Content;
-        self.start_archive(project, path, Some((inner, is_dir)), window, cx);
+        let nested = !levels.is_empty();
+        let target = (!nested).then_some((inner.clone(), is_dir));
+        self.start_archive(project, path, target, window, cx);
+        if nested {
+            self.archive_reveal = Some(ArchiveReveal {
+                levels,
+                inner,
+                is_dir,
+            });
+        }
     }
 
     /// Closes search, opens the folder that holds `path`, and selects it there.
@@ -4663,14 +4795,20 @@ impl Shell {
                 return None;
             };
             let location = report.groups.get(group)?.locations.get(location)?;
-            Some((location.archive.clone(), location.path.clone()))
+            Some((
+                location.archive.clone(),
+                location.levels.clone(),
+                location.path.clone(),
+            ))
         }) else {
             return;
         };
         self.conflicts = None;
         match location.0 {
-            Some(archive) => self.reveal_archive_entry(archive, location.1, false, window, cx),
-            None => self.reveal(location.1, window, cx),
+            Some(archive) => {
+                self.reveal_archive_entry(archive, location.1, location.2, false, window, cx)
+            }
+            None => self.reveal(location.2, window, cx),
         }
     }
 
@@ -7631,6 +7769,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.cancel_surface_jobs();
+        self.archive_reveal = None;
         self.archive_filter = None;
         self.archive_texture_large = false;
         self.rpf_request += 1;
@@ -7717,6 +7856,9 @@ impl Shell {
                     }
                     Err(error) => surface.error = Some(rpf_error_text(error)),
                 }
+                if shell.archive_reveal.is_some() {
+                    shell.continue_archive_reveal(cx);
+                }
                 shell.probe_archive_texture(cx);
                 cx.notify();
             });
@@ -7771,24 +7913,38 @@ impl Shell {
     }
 
     fn open_nested_archive(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.archive_reveal = None;
         let Some(surface) = self.rpf.as_ref() else {
-            return;
-        };
-        if surface.levels.len() >= MAX_NESTED_LEVELS {
-            self.feedback = Feedback::error(t("rpf.nested_depth"));
-            cx.notify();
-            return;
-        }
-        let Some(archive) = surface.archive.as_ref() else {
             return;
         };
         let Some(entry_index) = surface.visible.get(index).copied() else {
             return;
         };
+        self.open_nested_archive_entry(entry_index, cx);
+    }
+
+    /// Opens one `.rpf` entry by its archive entry index.
+    fn open_nested_archive_entry(&mut self, entry_index: usize, cx: &mut Context<Self>) {
+        let Some(surface) = self.rpf.as_ref() else {
+            self.archive_reveal = None;
+            return;
+        };
+        if surface.levels.len() >= MAX_NESTED_LEVELS {
+            self.archive_reveal = None;
+            self.feedback = Feedback::error(t("rpf.nested_depth"));
+            cx.notify();
+            return;
+        }
+        let Some(archive) = surface.archive.as_ref() else {
+            self.archive_reveal = None;
+            return;
+        };
         let Some(entry) = archive.entries.get(entry_index) else {
+            self.archive_reveal = None;
             return;
         };
         let Some(spec) = entry.extract_spec() else {
+            self.archive_reveal = None;
             return;
         };
         if spec.encrypted
@@ -7796,11 +7952,13 @@ impl Shell {
             || u64::from(spec.stored_size) > MAX_NESTED_BYTES
             || u64::from(spec.output_size) > MAX_NESTED_BYTES
         {
+            self.archive_reveal = None;
             self.feedback = Feedback::error(t("rpf.nested_unsupported"));
             cx.notify();
             return;
         }
         let Some(project) = self.project.clone() else {
+            self.archive_reveal = None;
             return;
         };
         let source = surface.path.clone();
@@ -7879,8 +8037,10 @@ impl Shell {
                         surface.texture_candidates.clear();
                         surface.archive = Some(archive);
                         surface.source_bytes = Some(bytes);
+                        shell.continue_archive_reveal(cx);
                     }
                     Err(reason) => {
+                        shell.archive_reveal = None;
                         shell.feedback = Feedback::error(tf(
                             "rpf.nested_failed",
                             &[("reason", &reason_text(&reason))],
@@ -7891,6 +8051,58 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Opens the next nested level or selects the final target of a pending
+    /// search or conflict reveal.
+    fn continue_archive_reveal(&mut self, cx: &mut Context<Self>) {
+        let Some(reveal) = self.archive_reveal.clone() else {
+            return;
+        };
+        if let Some(level) = reveal.levels.first().cloned() {
+            let Some(archive) = self
+                .rpf
+                .as_ref()
+                .and_then(|surface| surface.archive.as_ref())
+            else {
+                self.archive_reveal = None;
+                return;
+            };
+            let Some(entry_index) = find_archive_entry(archive, &level) else {
+                self.archive_reveal = None;
+                self.feedback = Feedback::Status("status.search_hit_missing");
+                cx.notify();
+                return;
+            };
+            if let Some(reveal) = self.archive_reveal.as_mut() {
+                reveal.levels.remove(0);
+            }
+            self.open_nested_archive_entry(entry_index, cx);
+            return;
+        }
+        let Some(surface) = self.rpf.as_mut() else {
+            self.archive_reveal = None;
+            return;
+        };
+        let Some(archive) = surface.archive.as_ref() else {
+            self.archive_reveal = None;
+            return;
+        };
+        let (current, visible, selected) =
+            resolve_archive_location(archive, &reveal.inner, reveal.is_dir);
+        let lead = selected.and_then(|index| visible.get(index).copied());
+        surface.current = current;
+        surface.visible = visible;
+        surface.selected = selected;
+        surface.selection = lead.into_iter().collect();
+        surface.anchor = lead;
+        surface.query.clear();
+        surface.scroll = UniformListScrollHandle::new();
+        surface.preview = None;
+        surface.texture_candidates.clear();
+        self.archive_reveal = None;
+        self.probe_archive_texture(cx);
+        cx.notify();
     }
 
     pub fn archive_select(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -8266,6 +8478,7 @@ impl Shell {
         self.scheduler.cancel_key("conflict-scan");
         self.scheduler.cancel_prefix("dictionary-");
         self.archive_filter = None;
+        self.archive_reveal = None;
         self.archive_texture_large = false;
         self.rpf = None;
         window.focus(&self.list_focus, cx);
@@ -9719,6 +9932,55 @@ mod texture_name_tests {
         let wide = "é".repeat(200);
         let name = unique_texture_name(&wide, &mut used);
         assert_eq!(name, "é".repeat(127));
+    }
+}
+
+#[cfg(test)]
+mod archive_index_tests {
+    use super::{ArchiveSearchCollector, CancelToken};
+    use std::path::Path;
+
+    #[test]
+    fn collector_follows_nested_rpf_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = vice_core::Project::create(&temp.path().join("demo")).unwrap();
+        std::fs::create_dir_all(project.root.join("assets")).unwrap();
+        let outer = project.root.join("assets/outer.rpf");
+        std::fs::write(&outer, crate::rpf::tests::sample_rpf()).unwrap();
+        let archive = crate::rpf::parse_file(&outer).unwrap();
+        let rebuilt = project.root.join("assets/outer.rebuilt");
+        crate::rpf::add_rpf7_file(
+            &outer,
+            &rebuilt,
+            &archive,
+            0,
+            "inner.rpf",
+            crate::rpf::tests::sample_rpf_with_resource(),
+        )
+        .unwrap();
+        std::fs::rename(&rebuilt, &outer).unwrap();
+        let archive = crate::rpf::parse_file(&outer).unwrap();
+        let cancel = CancelToken::never();
+        let mut collector = ArchiveSearchCollector {
+            project: &project,
+            cancel: &cancel,
+            items: Vec::new(),
+            total: 0,
+            truncated: false,
+        };
+        collector.collect(Path::new("assets/outer.rpf"), &archive, None, "", &[], 0);
+        assert!(
+            collector
+                .items
+                .iter()
+                .any(|item| item.name == "hello.txt" && item.levels.len() == 1),
+            "{:?}",
+            collector
+                .items
+                .iter()
+                .map(|item| (&item.name, &item.levels))
+                .collect::<Vec<_>>()
+        );
     }
 }
 

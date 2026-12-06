@@ -56,6 +56,9 @@ pub struct ConflictGroup {
 pub struct ConflictLocation {
     /// The project-relative archive path, or `None` for a project file.
     pub archive: Option<PathBuf>,
+    /// Nested `.rpf` entry paths, outermost first. Empty for project files and
+    /// entries of the top-level archive.
+    pub levels: Vec<PathBuf>,
     /// The project-relative file path or the archive's inner path.
     pub path: PathBuf,
     /// Display text for the inner path, with `/` separators.
@@ -79,6 +82,7 @@ pub fn scan(walk: &ProjectWalk, archives: &ArchiveSearchIndex) -> ConflictReport
         files += 1;
         let location = ConflictLocation {
             archive: None,
+            levels: Vec::new(),
             path: entry.relative.clone(),
             display: entry.relative.display().to_string(),
             size: entry.bytes,
@@ -93,6 +97,7 @@ pub fn scan(walk: &ProjectWalk, archives: &ArchiveSearchIndex) -> ConflictReport
             archive_entries += 1;
             let location = ConflictLocation {
                 archive: Some(archive.path.clone()),
+                levels: item.levels.clone(),
                 path: item.inner.clone(),
                 display: item.display.clone(),
                 size: item.size.map(u64::from),
@@ -172,6 +177,7 @@ mod tests {
         ArchiveSearchEntry {
             name: name.to_owned(),
             inner: PathBuf::from(display.trim_start_matches('/')),
+            levels: Vec::new(),
             display: display.to_owned(),
             size: Some(size),
             is_dir: false,
