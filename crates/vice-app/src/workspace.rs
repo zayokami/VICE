@@ -27,7 +27,7 @@ use gpui_kit::{
     *,
 };
 use std::{path::Path, rc::Rc, time::SystemTime};
-use vice_core::{Entry, EntryKind, ResourceHeader};
+use vice_core::{Entry, EntryKind, Game, ResourceHeader};
 
 const TREE_BREAK: f32 = 760.;
 const INSPECTOR_BREAK: f32 = 960.;
@@ -4729,54 +4729,78 @@ impl Shell {
         };
         let body = match result {
             Ok(headers) => match headers.dds.as_ref()? {
-                DdsHeader::Info(info) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(field(
-                        "texture-dimensions",
-                        t("props.texture_dimensions"),
-                        format!("{} × {}", info.width, info.height),
-                    ))
-                    .child(field(
-                        "texture-format",
-                        t("props.texture_format"),
-                        info.format.clone(),
-                    ))
-                    .child(field(
-                        "texture-mipmaps",
-                        t("props.texture_mipmaps"),
-                        info.mipmaps.to_string(),
-                    ))
-                    .when(info.depth > 1, |rows| {
-                        rows.child(field(
-                            "texture-depth",
-                            t("props.texture_depth"),
-                            info.depth.to_string(),
+                DdsHeader::Info(info) => {
+                    let convert = self
+                        .project
+                        .as_ref()
+                        .and_then(|project| match project.game {
+                            Game::GtaVLegacy => Some(t("props.texture_convert_ytd")),
+                            Game::GtaIv => Some(t("props.texture_convert_wtd")),
+                            _ => None,
+                        });
+                    let rows = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(field(
+                            "texture-dimensions",
+                            t("props.texture_dimensions"),
+                            format!("{} × {}", info.width, info.height),
                         ))
-                    })
-                    .when(info.array_layers > 1, |rows| {
-                        rows.child(field(
-                            "texture-layers",
-                            t("props.texture_layers"),
-                            info.array_layers.to_string(),
+                        .child(field(
+                            "texture-format",
+                            t("props.texture_format"),
+                            info.format.clone(),
                         ))
-                    })
-                    .when(info.cubemap, |rows| {
-                        rows.child(field(
-                            "texture-cubemap",
-                            t("props.texture_cubemap"),
-                            t("props.yes"),
+                        .child(field(
+                            "texture-mipmaps",
+                            t("props.texture_mipmaps"),
+                            info.mipmaps.to_string(),
                         ))
-                    })
-                    .child(div().flex().mx(px(-6.)).child(command(
-                        "preview-texture",
-                        IconName::Image,
-                        t("props.texture_preview"),
-                        cx,
-                        |shell, window, cx| shell.open_texture_preview(window, cx),
-                    )))
-                    .into_any_element(),
+                        .when(info.depth > 1, |rows| {
+                            rows.child(field(
+                                "texture-depth",
+                                t("props.texture_depth"),
+                                info.depth.to_string(),
+                            ))
+                        })
+                        .when(info.array_layers > 1, |rows| {
+                            rows.child(field(
+                                "texture-layers",
+                                t("props.texture_layers"),
+                                info.array_layers.to_string(),
+                            ))
+                        })
+                        .when(info.cubemap, |rows| {
+                            rows.child(field(
+                                "texture-cubemap",
+                                t("props.texture_cubemap"),
+                                t("props.yes"),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .mx(px(-6.))
+                                .child(command(
+                                    "preview-texture",
+                                    IconName::Image,
+                                    t("props.texture_preview"),
+                                    cx,
+                                    |shell, window, cx| shell.open_texture_preview(window, cx),
+                                ))
+                                .when_some(convert, |row, label| {
+                                    row.child(command(
+                                        "convert-texture",
+                                        IconName::Replace,
+                                        label,
+                                        cx,
+                                        |shell, _, cx| shell.convert_dds_asset(cx),
+                                    ))
+                                }),
+                        );
+                    rows.into_any_element()
+                }
                 DdsHeader::Incomplete => div()
                     .text_color(ink.warning)
                     .whitespace_normal()

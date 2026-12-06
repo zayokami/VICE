@@ -49,7 +49,16 @@ fn open_assets(
     directory: &Path,
     count: usize,
 ) -> (AnyWindowHandle, Entity<Shell>) {
-    let project = Project::create_for_game(&directory.join("demo"), Game::GtaVi).unwrap();
+    open_assets_for_game(cx, directory, count, Game::GtaVi)
+}
+
+fn open_assets_for_game(
+    cx: &mut TestAppContext,
+    directory: &Path,
+    count: usize,
+    game: Game,
+) -> (AnyWindowHandle, Entity<Shell>) {
+    let project = Project::create_for_game(&directory.join("demo"), game).unwrap();
     let assets = project.root.join("assets");
     fs::create_dir(&assets).unwrap();
     for i in 0..count {
@@ -58,7 +67,14 @@ fn open_assets(
 
     let (handle, shell) = open_shell(cx, directory);
     cx.update_window(handle, |_, window, cx| {
-        window.click("game-gta-vi", cx);
+        let game_id = match game {
+            Game::GtaIv => "game-gta-iv",
+            Game::GtaVLegacy => "game-gta-v-legacy",
+            Game::GtaVEnhanced => "game-gta-v-enhanced",
+            Game::GtaVi => "game-gta-vi",
+            _ => "game-gta-vi",
+        };
+        window.click(game_id, cx);
         window.click("open", cx);
     })
     .unwrap();
@@ -1042,6 +1058,83 @@ fn selecting_a_dds_texture_shows_its_header_and_previews_it(cx: &mut TestAppCont
 
     view.update(|window, cx| window.click("texture-close", cx));
     assert!(cx.read(|cx| shell.read(cx).texture_preview.is_none()));
+}
+
+#[gpui_kit::test]
+fn converts_a_dds_asset_to_a_ytd(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets_for_game(cx, temp.path(), 1, Game::GtaVLegacy);
+    fs::write(
+        temp.path().join("demo/assets/wall.dds"),
+        crate::texture::sample_dxt1(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.dds").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("texture-section").is_some());
+    view.update(|window, cx| window.click("convert-texture", cx));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/wall.ytd");
+    assert!(path.is_file());
+    let dictionary = crate::ytd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 1);
+    assert_eq!(dictionary.textures[0].name, "wall");
+    assert_eq!(
+        (dictionary.textures[0].width, dictionary.textures[0].height),
+        (4, 4)
+    );
+    let decoded = crate::ytd::decode_texture(&dictionary, 0).unwrap();
+    assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    cx.read(|cx| {
+        assert!(
+            shell
+                .read(cx)
+                .browser
+                .rows()
+                .iter()
+                .any(|row| row.relative == Path::new("assets/wall.ytd"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn converts_a_dds_asset_to_a_wtd(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, _) = open_assets_for_game(cx, temp.path(), 1, Game::GtaIv);
+    fs::write(
+        temp.path().join("demo/assets/wall.dds"),
+        crate::texture::sample_dxt1(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.dds").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("convert-texture", cx));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/wall.wtd");
+    assert!(path.is_file());
+    let dictionary = crate::wtd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 1);
+    assert_eq!(dictionary.textures[0].name, "wall");
+    let decoded = crate::wtd::decode_texture(&dictionary, 0).unwrap();
+    assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
 }
 
 #[gpui_kit::test]
@@ -2042,6 +2135,62 @@ fn replacing_an_archive_resource_keeps_a_backup_and_previews(cx: &mut TestAppCon
         assert_eq!(preview.textures.len(), 2);
         assert!(preview.image.is_some());
     });
+}
+
+#[gpui_kit::test]
+fn replacing_an_archive_resource_from_a_dds_builds_a_ytd(cx: &mut TestAppContext) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf_with_resource(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 2usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+
+    let replacement_file = temp.path().join("replacement.dds");
+    fs::write(&replacement_file, crate::texture::sample_dxt1()).unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement_file.clone()]));
+    cx.run_until_parked();
+
+    let archive_path = temp.path().join("demo/assets/pack.rpf");
+    assert!(archive_path.with_file_name("pack.rpf.vice.bak").is_file());
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    let entry = &archive.entries[3];
+    assert_eq!(entry.name, "tex.ytd");
+    let spec = entry.extract_spec().unwrap();
+    let mut file = fs::File::open(&archive_path).unwrap();
+    file.seek(SeekFrom::Start(spec.offset)).unwrap();
+    let mut stored = vec![0u8; spec.stored_size as usize];
+    file.read_exact(&mut stored).unwrap();
+    let resource = crate::rpf::prepare_extracted(&spec, &stored, archive.header.version).unwrap();
+    let dictionary = crate::ytd::parse(&resource).unwrap();
+    assert_eq!(dictionary.textures.len(), 1);
+    assert_eq!(dictionary.textures[0].name, "tex");
+    assert_eq!(
+        (dictionary.textures[0].width, dictionary.textures[0].height),
+        (4, 4)
+    );
+    let decoded = crate::ytd::decode_texture(&dictionary, 0).unwrap();
+    assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
 }
 
 #[gpui_kit::test]

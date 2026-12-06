@@ -166,6 +166,163 @@ pub struct TexturePreview {
     pub focus: FocusHandle,
 }
 
+/// A DDS texture that can be written into a YTD or WTD dictionary.
+pub struct DdsTexture {
+    pub width: u16,
+    pub height: u16,
+    pub levels: u8,
+    pub format: DdsTextureFormat,
+    /// Pixel payload after the DDS header, including the whole mip chain.
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DdsTextureFormat {
+    Dxt1,
+    Dxt3,
+    Dxt5,
+    Ati1,
+    Ati2,
+    Bc7,
+}
+
+impl DdsTextureFormat {
+    pub fn fourcc(self) -> u32 {
+        match self {
+            Self::Dxt1 => 0x3154_5844,
+            Self::Dxt3 => 0x3354_5844,
+            Self::Dxt5 => 0x3554_5844,
+            Self::Ati1 => 0x3149_5441,
+            Self::Ati2 => 0x3249_5441,
+            Self::Bc7 => 0x2037_4342,
+        }
+    }
+
+    fn block_bytes(self) -> u64 {
+        match self {
+            Self::Dxt1 | Self::Ati1 => 8,
+            Self::Dxt3 | Self::Dxt5 | Self::Ati2 | Self::Bc7 => 16,
+        }
+    }
+
+    /// Bytes in level zero of a texture with these dimensions.
+    fn level_size(self, width: u32, height: u32) -> u64 {
+        let blocks = u64::from(width.div_ceil(4).max(1)) * u64::from(height.div_ceil(4).max(1));
+        blocks * self.block_bytes()
+    }
+
+    fn row_pitch(self, width: u32) -> u64 {
+        u64::from(width.div_ceil(4).max(1)) * self.block_bytes()
+    }
+
+    fn mip_chain_size(self, width: u32, height: u32, levels: u8) -> Option<u64> {
+        let mut total = 0u64;
+        let (mut width, mut height) = (width, height);
+        for _ in 0..levels {
+            total = total.checked_add(self.level_size(width, height))?;
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
+        }
+        Some(total)
+    }
+}
+
+impl DdsTexture {
+    pub fn slice_pitch(&self) -> u64 {
+        self.format.row_pitch(u32::from(self.width))
+            * u64::from(u32::from(self.height).div_ceil(4).max(1))
+    }
+
+    pub fn row_pitch(&self) -> u64 {
+        self.format.row_pitch(u32::from(self.width))
+    }
+
+    /// The row pitch the GTA texture structure stores.
+    pub fn stride(&self) -> u16 {
+        (self.slice_pitch() / u64::from(self.height).max(1)).min(u64::from(u16::MAX)) as u16
+    }
+}
+
+/// Reads a DDS file that will be imported into a texture dictionary. Only the
+/// block-compressed formats the dictionaries can store are accepted.
+pub fn parse_dds_texture(bytes: &[u8]) -> Result<DdsTexture, String> {
+    if bytes.len() < 128 || !bytes.starts_with(b"DDS ") {
+        return Err("the file is not a DDS texture".into());
+    }
+    if u32_at(bytes, 4) != 124 {
+        return Err("the DDS header is invalid".into());
+    }
+    let height = u32_at(bytes, 12);
+    let width = u32_at(bytes, 16);
+    let depth = u32_at(bytes, 24);
+    let mipmaps = u32_at(bytes, 28);
+    let fourcc = u32_at(bytes, 84);
+    let caps2 = u32_at(bytes, 112);
+    if width == 0 || height == 0 || width > u32::from(u16::MAX) || height > u32::from(u16::MAX) {
+        return Err("the DDS is too large".into());
+    }
+    let mut data_start = 128usize;
+    let format = if fourcc == 0x3031_5844 {
+        // "DX10": the real format and dimensions are in the extended header.
+        if bytes.len() < 148 {
+            return Err("the DDS header is invalid".into());
+        }
+        let dxgi = u32_at(bytes, 128);
+        let dimension = u32_at(bytes, 132);
+        let cube = u32_at(bytes, 136) & 0x4 != 0;
+        let array = u32_at(bytes, 140);
+        if dimension == 4 || cube || array > 1 || depth > 1 || caps2 & 0x200 != 0 {
+            return Err("cubemaps and volume textures cannot be converted yet".into());
+        }
+        data_start = 148;
+        match dxgi {
+            71 => DdsTextureFormat::Dxt1,
+            74 => DdsTextureFormat::Dxt3,
+            77 => DdsTextureFormat::Dxt5,
+            80 => DdsTextureFormat::Ati1,
+            83 => DdsTextureFormat::Ati2,
+            98 => DdsTextureFormat::Bc7,
+            _ => return Err("this DDS format is not supported yet".into()),
+        }
+    } else {
+        if depth > 1 || caps2 & 0x200 != 0 {
+            return Err("cubemaps and volume textures cannot be converted yet".into());
+        }
+        match fourcc {
+            0x3154_5844 => DdsTextureFormat::Dxt1,
+            0x3354_5844 => DdsTextureFormat::Dxt3,
+            0x3554_5844 => DdsTextureFormat::Dxt5,
+            0x3149_5441 => DdsTextureFormat::Ati1,
+            0x3249_5441 => DdsTextureFormat::Ati2,
+            _ => return Err("this DDS format is not supported yet".into()),
+        }
+    };
+    let max_levels = 1 + width.max(height).ilog2();
+    let levels = mipmaps.max(1);
+    if levels > max_levels || levels > u32::from(u8::MAX) {
+        return Err("the DDS header is invalid".into());
+    }
+    let levels = levels as u8;
+    let Some(expected) = format.mip_chain_size(width, height, levels) else {
+        return Err("the DDS is too large".into());
+    };
+    let payload = &bytes[data_start..];
+    if payload.len() as u64 != expected {
+        return Err("the DDS mip data does not match its header".into());
+    }
+    Ok(DdsTexture {
+        width: width as u16,
+        height: height as u16,
+        levels,
+        format,
+        data: payload.to_vec(),
+    })
+}
+
+fn u32_at(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset + 4].try_into().expect("four bytes"))
+}
+
 /// A 4 × 4 DXT1 texture used by the header and preview tests.
 #[cfg(test)]
 pub(crate) fn sample_dxt1() -> Vec<u8> {
@@ -226,12 +383,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_a_dxt1_dds_for_import() {
+        let dds = parse_dds_texture(&sample_dxt1()).unwrap();
+        assert_eq!((dds.width, dds.height, dds.levels), (4, 4, 1));
+        assert_eq!(dds.format, DdsTextureFormat::Dxt1);
+        assert_eq!(dds.data.len(), 8);
+        assert_eq!(dds.stride(), 2);
+        let mut cubemap = sample_dxt1();
+        cubemap[112..116].copy_from_slice(&0x200u32.to_le_bytes());
+        assert!(parse_dds_texture(&cubemap).is_err());
+        assert!(parse_dds_texture(&sample_dxt1()[..136]).is_ok());
+        assert!(parse_dds_texture(b"not a dds").is_err());
+        let mut truncated = sample_dxt1();
+        truncated.pop();
+        assert!(parse_dds_texture(&truncated).is_err());
+    }
+
+    #[test]
     fn exactly_128_header_bytes_are_complete() {
         let texture = sample_dxt1();
         assert!(matches!(
             parse_dds_header(&texture[..128]),
             Some(DdsHeader::Info(_))
         ));
+    }
+
+    #[test]
+    fn reads_dx10_block_compressed_headers() {
+        fn dx10(dxgi: u32, dimension: u32) -> Vec<u8> {
+            let mut bytes = sample_dxt1();
+            let payload = bytes.split_off(128);
+            bytes[84..88].copy_from_slice(&0x3031_5844u32.to_le_bytes());
+            bytes.extend_from_slice(&dxgi.to_le_bytes());
+            bytes.extend_from_slice(&dimension.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&payload);
+            bytes
+        }
+        let dds = parse_dds_texture(&dx10(71, 3)).unwrap();
+        assert_eq!(dds.format, DdsTextureFormat::Dxt1);
+        assert_eq!(dds.data.len(), 8);
+        assert!(parse_dds_texture(&dx10(71, 4)).is_err());
+        assert!(parse_dds_texture(&dx10(10, 3)).is_err());
     }
 
     #[test]

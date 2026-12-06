@@ -354,6 +354,14 @@ fn u32_at(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
 }
 
+fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+    data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
 fn write_dds(texture: &WtdTexture, pixels: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let compressed = matches!(
@@ -431,6 +439,99 @@ pub fn decode_texture(
     crate::texture::decode_dds(&dds, 0)
 }
 
+/// Builds a standalone GTA IV `.wtd` from one DXT1/DXT3/DXT5 DDS texture.
+/// The dictionary keeps the full mip chain and compresses the sections with
+/// Deflate, matching the RSC5 reader.
+pub fn build_from_dds(dds: &crate::texture::DdsTexture, name: &str) -> Result<Vec<u8>, String> {
+    use crate::texture::DdsTextureFormat;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write as _;
+
+    let format = match dds.format {
+        DdsTextureFormat::Dxt1 => 0x3154_5844,
+        DdsTextureFormat::Dxt3 => 0x3354_5844,
+        DdsTextureFormat::Dxt5 => 0x3554_5844,
+        _ => return Err("this DDS format is not supported in a WTD".into()),
+    };
+    if name.is_empty() || name.len() > 255 {
+        return Err("the texture name is too long".into());
+    }
+    let mut name_bytes = name.as_bytes().to_vec();
+    name_bytes.push(0);
+    let payload = &dds.data;
+    let graphics_size = align_512(usize::max(payload.len(), 1) as u64);
+    let mut system = vec![0u8; 0x200];
+    put_u32(&mut system, 0, 0x1234);
+    put_u32(&mut system, 8, 0);
+    put_u32(&mut system, 12, 1);
+    put_u32(&mut system, 16, SYSTEM_BASE + 0x40);
+    put_u16(&mut system, 20, 1);
+    put_u32(&mut system, 24, SYSTEM_BASE + 0x48);
+    put_u32(&mut system, 0x40, crate::rpf::joaat(name));
+    put_u32(&mut system, 0x48, SYSTEM_BASE + 0x80);
+    put_u32(&mut system, 0x80 + 0x14, SYSTEM_BASE + 0x100);
+    put_u16(&mut system, 0x80 + 0x1C, dds.width);
+    put_u16(&mut system, 0x80 + 0x1E, dds.height);
+    put_u32(&mut system, 0x80 + 0x20, format);
+    put_u16(
+        &mut system,
+        0x80 + 0x24,
+        dds.row_pitch().min(u64::from(u16::MAX)) as u16,
+    );
+    system[0x80 + 0x26] = 0;
+    system[0x80 + 0x27] = dds.levels;
+    put_u32(&mut system, 0x80 + 0x44, GRAPHICS_BASE);
+    system[0x100..0x100 + name_bytes.len()].copy_from_slice(&name_bytes);
+    let mut graphics = vec![0u8; graphics_size as usize];
+    graphics[..payload.len()].copy_from_slice(payload);
+    let flags = wtd_flags(system.len() as u64, graphics.len() as u64)?;
+    let combined = [system, graphics].concat();
+    let mut encoder = DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&combined)
+        .map_err(|error| error.to_string())?;
+    let compressed = encoder.finish().map_err(|error| error.to_string())?;
+    let mut file = Vec::with_capacity(14 + compressed.len());
+    file.extend_from_slice(&WTD_MAGIC.to_le_bytes());
+    file.extend_from_slice(&TEXTURE_TYPE.to_le_bytes());
+    file.extend_from_slice(&flags.to_le_bytes());
+    file.extend_from_slice(&CODEC_DEFLATE.to_le_bytes());
+    file.extend_from_slice(&compressed);
+    Ok(file)
+}
+
+fn align_512(value: u64) -> u64 {
+    value.div_ceil(0x200) * 0x200
+}
+
+/// Packs the two section sizes into the RSC5 flag word.
+fn wtd_flags(system: u64, graphics: u64) -> Result<u32, String> {
+    let (system_shift, system_count) = wtd_size(system)?;
+    let (graphics_shift, graphics_count) = wtd_size(graphics)?;
+    Ok((system_count as u32)
+        | (system_shift << 11)
+        | ((graphics_count as u32) << 15)
+        | (graphics_shift << 26))
+}
+
+fn wtd_size(size: u64) -> Result<(u32, u64), String> {
+    if size == 0 {
+        return Err("the texture is too large".into());
+    }
+    for shift in 0..16u32 {
+        let unit = 1u64 << (shift + 8);
+        if !size.is_multiple_of(unit) {
+            continue;
+        }
+        let count = size / unit;
+        if count > 0x7FF {
+            continue;
+        }
+        return Ok((shift, count));
+    }
+    Err("the texture is too large".into())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -492,6 +593,21 @@ pub(crate) mod tests {
         assert_eq!(texture.levels, 1);
         let dds = dictionary.to_dds(0).unwrap();
         let decoded = crate::texture::decode_dds(&dds, 0).unwrap();
+        assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn builds_a_wtd_from_a_dds_texture() {
+        let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+        let file = build_from_dds(&dds, "wall").unwrap();
+        let dictionary = parse(&file).unwrap();
+        assert_eq!(dictionary.textures.len(), 1);
+        let texture = &dictionary.textures[0];
+        assert_eq!(texture.name, "wall");
+        assert_eq!((texture.width, texture.height), (4, 4));
+        assert_eq!(texture.format, WtdFormat::Dxt1);
+        assert_eq!(texture.levels, 1);
+        let decoded = crate::texture::decode_dds(&dictionary.to_dds(0).unwrap(), 0).unwrap();
         assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
     }
 

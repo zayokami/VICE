@@ -525,6 +525,18 @@ fn reason_text(reason: &str) -> String {
         "the resource body size does not match its header" => t("rpf.reason_resource_body"),
         "the resource version does not match its flags" => t("rpf.reason_resource_version"),
         "the resource is too large to replace yet" => t("rpf.reason_resource_too_large"),
+        "a file with this name already exists" => t("texture.convert_exists"),
+        "the file is not a DDS texture" => t("texture.reason_not_dds"),
+        "the DDS header is invalid" => t("texture.reason_dds_header"),
+        "this DDS format is not supported yet" => t("texture.reason_dds_format"),
+        "cubemaps and volume textures cannot be converted yet" => t("texture.reason_dds_shape"),
+        "the DDS mip data does not match its header" => t("texture.reason_dds_data"),
+        "the DDS is too large" => t("texture.reason_dds_large"),
+        "the texture name is too long" => t("texture.reason_name"),
+        "the texture is too large" => t("texture.reason_too_large"),
+        "this DDS format is not supported in a WTD" => t("texture.reason_wtd_format"),
+        "only .ytd resources can be rebuilt from a DDS" => t("rpf.reason_resource_dds"),
+        "the conversion failed" => t("texture.reason_failed"),
         "the destination must differ from the source archive" => t("rpf.reason_same_path"),
         other => other.to_owned(),
     }
@@ -1331,6 +1343,26 @@ fn replace_archive_on_disk(
     if entry.name != expected_name {
         return Err("the archive changed while replacing".into());
     }
+    // A DDS chosen for a YTD resource is converted before the rewrite; other
+    // entry types still take the chosen file's bytes verbatim.
+    let bytes =
+        if matches!(entry.kind, rpf::RpfEntryKind::Resource { .. }) && bytes.starts_with(b"DDS ") {
+            let extension = Path::new(expected_name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default();
+            if !extension.eq_ignore_ascii_case("ytd") {
+                return Err("only .ytd resources can be rebuilt from a DDS".into());
+            }
+            let name = Path::new(expected_name)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("texture");
+            let dds = texture::parse_dds_texture(&bytes)?;
+            ytd::build_from_dds(&dds, name)?
+        } else {
+            bytes
+        };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let temp = tempfile::Builder::new()
         .prefix(".vice-rpf-")
@@ -1395,6 +1427,40 @@ fn read_file_range(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Stri
     file.read_exact(&mut bytes)
         .map_err(|error| error.to_string())?;
     Ok(bytes)
+}
+
+/// Writes a new file beside existing project files without replacing one.
+fn write_new_project_file(project: &Project, relative: &Path, bytes: &[u8]) -> Result<(), String> {
+    let target = project.root.join(relative);
+    if target.symlink_metadata().is_ok() {
+        return Err("a file with this name already exists".into());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "the target escaped the project".to_owned())?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".vice-convert-")
+        .tempfile_in(parent)
+        .map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    match file.persist_noclobber(&target) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("a file with this name already exists".into())
+        }
+        Err(error) => Err(error.error.to_string()),
+    }
+}
+
+fn texture_import_extension(game: Game) -> Option<&'static str> {
+    match game {
+        Game::GtaVLegacy => Some("ytd"),
+        Game::GtaIv => Some("wtd"),
+        _ => None,
+    }
 }
 
 /// Verifies a rewritten archive and swaps it into place after keeping the
@@ -2798,6 +2864,7 @@ impl Shell {
         self.search = None;
         self.search_index = None;
         self.scheduler.cancel_key("archive-search-index");
+        self.scheduler.cancel_key("texture-convert");
         self.archive_index = None;
         self.hashgen = None;
         self.debug_menu = false;
@@ -5580,6 +5647,98 @@ impl Shell {
         self.texture_preview = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
+    }
+
+    /// Converts the selected DDS into a YTD or WTD beside it, depending on the
+    /// project's game.
+    pub fn convert_dds_asset(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let Some(extension) = texture_import_extension(project.game) else {
+            self.feedback = Feedback::error(t("texture.convert_unsupported"));
+            cx.notify();
+            return;
+        };
+        let Some(source) = self.browser.selection().map(|entry| entry.relative.clone()) else {
+            return;
+        };
+        if !source
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dds"))
+        {
+            self.feedback = Feedback::error(t("texture.convert_dds_only"));
+            cx.notify();
+            return;
+        }
+        let target = source.with_extension(extension);
+        if project.root.join(&target).symlink_metadata().is_ok() {
+            self.feedback = Feedback::error(t("texture.convert_exists"));
+            cx.notify();
+            return;
+        }
+        let job = self.scheduler.submit(
+            Priority::Normal,
+            Some("texture-convert".into()),
+            move |cancel| {
+                let probe = project
+                    .read_asset_range(&source, 0, 0)
+                    .map_err(|error| error.to_string())?;
+                let len = probe.len;
+                if len == 0 {
+                    return Err("the file is not a DDS texture".into());
+                }
+                if len > texture::MAX_TEXTURE_BYTES {
+                    return Err("the DDS is too large".into());
+                }
+                let range = project
+                    .read_asset_range(&source, 0, len as usize)
+                    .map_err(|error| error.to_string())?;
+                if range.bytes.len() as u64 != len {
+                    return Err("the DDS mip data does not match its header".into());
+                }
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                let dds = texture::parse_dds_texture(&range.bytes)?;
+                let name = source
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "texture".into());
+                let file = if extension == "ytd" {
+                    ytd::build_from_dds(&dds, &name)?
+                } else {
+                    wtd::build_from_dds(&dds, &name)?
+                };
+                write_new_project_file(&project, &target, &file)?;
+                Ok(target)
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result,
+                Err(error) if error.panicked => Err("the conversion failed".to_owned()),
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update(cx, |shell, cx| match result {
+                Ok(target) => {
+                    let name = target
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    shell.feedback = Feedback::Text(tf("texture.convert_done", &[("name", &name)]));
+                    shell.refresh(cx);
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf(
+                        "texture.convert_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn retry_texture(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -345,6 +345,18 @@ fn u64_at(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
+fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+    data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(data: &mut [u8], offset: usize, value: u64) {
+    data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
 fn pixel_data_size(format: YtdFormat, width: u16, height: u16, levels: u8) -> Option<usize> {
     let mut total = 0usize;
     let (mut width, mut height) = (width, height);
@@ -480,6 +492,85 @@ fn format_fourcc(format: YtdFormat) -> [u8; 4] {
     }
 }
 
+/// Builds a standalone GTA V Legacy `.ytd` from one DDS texture. The texture
+/// keeps its block-compressed format and full mip chain, and is stored as an
+/// uncompressed RSC7 resource.
+pub fn build_from_dds(dds: &crate::texture::DdsTexture, name: &str) -> Result<Vec<u8>, String> {
+    if name.is_empty() || name.len() > 255 {
+        return Err("the texture name is too long".into());
+    }
+    let mut name_bytes = name.as_bytes().to_vec();
+    name_bytes.push(0);
+    let payload = &dds.data;
+    let graphics_size = align(usize::max(payload.len(), 1) as u64, 0x200);
+    let name_offset = 0x200u64;
+    let system_size = align(name_offset + name_bytes.len() as u64, 0x200);
+    let mut system = vec![0u8; system_size as usize];
+    // TextureDictionary: name hashes, then the texture list.
+    put_u64(&mut system, 0x20, SYSTEM_BASE + 0x40);
+    put_u16(&mut system, 0x28, 1);
+    put_u64(&mut system, 0x30, SYSTEM_BASE + 0x48);
+    put_u16(&mut system, 0x38, 1);
+    put_u32(&mut system, 0x40, crate::rpf::joaat(name));
+    put_u64(&mut system, 0x48, SYSTEM_BASE + 0x100);
+    // grcTexture at 0x100.
+    put_u64(&mut system, 0x100 + 0x28, SYSTEM_BASE + name_offset);
+    put_u16(&mut system, 0x100 + 0x50, dds.width);
+    put_u16(&mut system, 0x100 + 0x52, dds.height);
+    put_u16(&mut system, 0x100 + 0x54, 1);
+    put_u16(&mut system, 0x100 + 0x56, dds.stride());
+    put_u32(&mut system, 0x100 + 0x58, dds.format.fourcc());
+    system[0x100 + 0x5D] = dds.levels;
+    put_u64(&mut system, 0x100 + 0x70, GRAPHICS_BASE);
+    system[name_offset as usize..name_offset as usize + name_bytes.len()]
+        .copy_from_slice(&name_bytes);
+    let mut graphics = vec![0u8; graphics_size as usize];
+    graphics[..payload.len()].copy_from_slice(payload);
+    let system_flags = size_flags(system_size, 0)?;
+    let graphics_flags = size_flags(graphics_size, 0xD)?;
+    let mut file = Vec::with_capacity(16 + system.len() + graphics.len());
+    file.extend_from_slice(b"RSC7");
+    file.extend_from_slice(&YTD_VERSION.to_le_bytes());
+    file.extend_from_slice(&system_flags.to_le_bytes());
+    file.extend_from_slice(&graphics_flags.to_le_bytes());
+    file.extend_from_slice(&system);
+    file.extend_from_slice(&graphics);
+    Ok(file)
+}
+
+fn align(value: u64, to: u64) -> u64 {
+    value.div_ceil(to) * to
+}
+
+/// Encodes a page-aligned section size into an RSC7 size word.
+fn size_flags(size: u64, version_nibble: u32) -> Result<u32, String> {
+    if size == 0 {
+        return Err("the texture is too large".into());
+    }
+    for shift in 0..16u32 {
+        let unit = 0x200u64 << shift;
+        if !size.is_multiple_of(unit) {
+            continue;
+        }
+        let count = size / unit;
+        if count == 0 || count > 511 {
+            continue;
+        }
+        let mut flags = shift;
+        flags |= ((count & 0x1) as u32) << 27;
+        flags |= (((count >> 1) & 0x1) as u32) << 26;
+        flags |= (((count >> 2) & 0x1) as u32) << 25;
+        flags |= (((count >> 3) & 0x1) as u32) << 24;
+        flags |= (((count >> 4) & 0x7F) as u32) << 17;
+        flags |= (((count >> 11) & 0x3F) as u32) << 11;
+        flags |= (((count >> 17) & 0xF) as u32) << 7;
+        flags |= (((count >> 21) & 0x3) as u32) << 5;
+        flags |= (((count >> 23) & 0x1) as u32) << 4;
+        return Ok(flags | (version_nibble << 28));
+    }
+    Err("the texture is too large".into())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -583,6 +674,21 @@ pub(crate) mod tests {
             assert_eq!(texture.format, YtdFormat::Dxt1);
             assert_eq!((texture.levels, texture.stride), (1, 2));
         }
+    }
+
+    #[test]
+    fn builds_a_ytd_from_a_dds_texture() {
+        let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+        let file = build_from_dds(&dds, "wall").unwrap();
+        let dictionary = parse(&file).unwrap();
+        assert_eq!(dictionary.textures.len(), 1);
+        let texture = &dictionary.textures[0];
+        assert_eq!(texture.name, "wall");
+        assert_eq!((texture.width, texture.height), (4, 4));
+        assert_eq!(texture.format, YtdFormat::Dxt1);
+        assert_eq!((texture.levels, texture.stride), (1, 2));
+        let decoded = crate::texture::decode_dds(&dictionary.to_dds(0).unwrap(), 0).unwrap();
+        assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
     }
 
     #[test]
