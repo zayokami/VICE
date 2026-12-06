@@ -157,6 +157,7 @@ pub fn toggle_comment(
     style: CommentStyle,
 ) -> Option<LineEdit> {
     let lines = block(text, &selection);
+    let mut command_lines = lines.clone();
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     match style {
         CommentStyle::Line(prefix) => {
@@ -196,34 +197,77 @@ pub fn toggle_comment(
             }
         }
         CommentStyle::Block(open, close) => {
-            let body = &text[lines.clone()];
-            let first = lines.start + (body.len() - body.trim_start().len());
-            let last = lines.start + body.trim_end().len();
+            // A caret inside the content does not include the marker lines in
+            // `block`; pull in adjacent marker-only lines so unwrapping is
+            // idempotent instead of nesting another pair.
+            let previous_marker = command_lines.start.checked_sub(1).and_then(|end| {
+                let start = text[..end].rfind('\n').map_or(0, |index| index + 1);
+                (end > start && text[start..end].trim() == open).then_some((start, end + 1))
+            });
+            let next_marker = {
+                let start = if text[command_lines.end..].starts_with('\n') {
+                    command_lines.end + 1
+                } else {
+                    command_lines.end
+                };
+                if start < text.len() {
+                    let end = text[start..]
+                        .find('\n')
+                        .map_or(text.len(), |index| start + index);
+                    (text[start..end].trim() == close).then_some((start, end))
+                } else {
+                    None
+                }
+            };
+            if let (Some(open_range), Some(close_range)) = (previous_marker, next_marker) {
+                command_lines = open_range.0..close_range.1;
+            }
+            let body = &text[command_lines.clone()];
+            let first = command_lines.start + (body.len() - body.trim_start().len());
+            let last = command_lines.start + body.trim_end().len();
             if first >= last {
                 return None;
             }
-            let inner = &text[first..last];
-            if inner.len() >= open.len() + close.len()
-                && inner.starts_with(open)
-                && inner.ends_with(close)
-            {
-                let mut open_end = first + open.len();
-                let mut close_start = last - close.len();
-                if open_end < close_start && text[open_end..].starts_with(' ') {
-                    open_end += 1;
-                }
-                if open_end < close_start && text[..close_start].ends_with(' ') {
-                    close_start -= 1;
-                }
-                edits.push((first..open_end, String::new()));
-                edits.push((close_start..last, String::new()));
+            let open_line_start = text[..first].rfind('\n').map_or(0, |index| index + 1);
+            let open_line_end = text[first..].find('\n').map(|index| first + index);
+            let close_line_start = text[..last].rfind('\n').map_or(0, |index| index + 1);
+            // Markers on their own lines are removed together with those
+            // lines, otherwise repeated toggles accumulate blank lines.
+            let standalone = open_line_end.is_some_and(|end| {
+                text[open_line_start..end].trim() == open
+                    && close_line_start > end
+                    && text[close_line_start..last].trim() == close
+            });
+            if standalone {
+                edits.push((
+                    open_line_start..open_line_end.expect("checked above") + 1,
+                    String::new(),
+                ));
+                edits.push((close_line_start..last, String::new()));
             } else {
-                edits.push((first..first, format!("{open} ")));
-                edits.push((last..last, format!(" {close}")));
+                let inner = &text[first..last];
+                if inner.len() >= open.len() + close.len()
+                    && inner.starts_with(open)
+                    && inner.ends_with(close)
+                {
+                    let mut open_end = first + open.len();
+                    let mut close_start = last - close.len();
+                    if open_end < close_start && text[open_end..].starts_with(' ') {
+                        open_end += 1;
+                    }
+                    if open_end < close_start && text[..close_start].ends_with(' ') {
+                        close_start -= 1;
+                    }
+                    edits.push((first..open_end, String::new()));
+                    edits.push((close_start..last, String::new()));
+                } else {
+                    edits.push((first..first, format!("{open} ")));
+                    edits.push((last..last, format!(" {close}")));
+                }
             }
         }
     }
-    Some(apply(text, lines, &edits, &selection))
+    Some(apply(text, command_lines, &edits, &selection))
 }
 
 /// Joins edits made inside `lines` into one replacement and moves the selection with them.
@@ -397,6 +441,10 @@ mod tests {
         assert_eq!(
             check("  <!-- <Item>|</Item> -->", xml).as_deref(),
             Some("  <Item>|</Item>")
+        );
+        assert_eq!(
+            check("<!--\n  <Item>|\n-->", xml).as_deref(),
+            Some("  <Item>|\n")
         );
     }
 

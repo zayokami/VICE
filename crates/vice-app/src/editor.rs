@@ -519,6 +519,15 @@ fn bracket_pairs(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         match ch {
+            // A contraction inside a comment is not an opening quote.
+            '\'' if text[..index]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                && text[index + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric) => {}
             '\'' | '"' | '`' => quote = Some(ch),
             '(' | '[' | '{' => stack.push((ch, index)),
             ')' | ']' | '}' => {
@@ -3398,6 +3407,8 @@ print(a)
         assert_eq!(super::matching_bracket(text, 10), Some(2));
         assert_eq!(super::matching_bracket(text, 5), Some(7));
         assert_eq!(super::matching_bracket(text, 12), None);
+        let comment = "foo -- don't (bar)";
+        assert!(super::bracket_pairs(comment).contains(&(13, 17)));
     }
 
     #[test]

@@ -175,9 +175,11 @@ impl Scheduler {
                 start_scheduler.finish(id);
                 return;
             }
+            crate::crash::set_job_panic_suppressed(true);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 work(start_cancel.clone())
             }));
+            crate::crash::set_job_panic_suppressed(false);
             match outcome {
                 Ok(value) if !start_cancel.is_cancelled() => start_state.complete(Ok(value)),
                 Ok(_) => start_state.complete(Err(Cancelled::CANCELLED)),

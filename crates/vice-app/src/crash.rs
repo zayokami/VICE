@@ -4,12 +4,22 @@
 
 use std::{
     backtrace::Backtrace,
+    cell::Cell,
     fs,
     io::{self, Write},
     panic::{self, PanicHookInfo},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+thread_local! {
+    /// Scheduler jobs catch their own panics; those are not process crashes.
+    static SUPPRESS_JOB_PANIC: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn set_job_panic_suppressed(suppressed: bool) {
+    SUPPRESS_JOB_PANIC.with(|flag| flag.set(suppressed));
+}
 
 /// Backtraces can be huge; keep enough to identify the failing path.
 const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -21,7 +31,9 @@ const LAST_NAME: &str = "last-crash.log";
 pub fn install(root: PathBuf) {
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        let _ = write_report(&root, info);
+        if !SUPPRESS_JOB_PANIC.with(Cell::get) {
+            let _ = write_report(&root, info);
+        }
         previous(info);
     }));
 }

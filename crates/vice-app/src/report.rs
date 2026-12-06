@@ -26,6 +26,8 @@ pub struct ChecksumReport {
     pub id: u64,
     pub root: PathBuf,
     pub rows: Vec<ReportRow>,
+    /// Sum of `rows[].bytes`, cached because the list re-renders per digest.
+    pub total_bytes: u64,
     /// Folders below `root` that could not be listed.
     pub unreadable: usize,
     /// Files whose hash was computed or failed.
@@ -47,7 +49,7 @@ pub struct ChecksumReport {
 
 impl ChecksumReport {
     pub fn total_bytes(&self) -> u64 {
-        self.rows.iter().filter_map(|row| row.bytes).sum()
+        self.total_bytes
     }
 
     /// A report can be copied once at least one file has a digest.

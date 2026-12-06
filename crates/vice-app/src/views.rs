@@ -1961,28 +1961,32 @@ impl Shell {
             crate::new_project::NewProjectRow::Folder(_) => IconName::Folder,
             crate::new_project::NewProjectRow::Drive(_) => IconName::HardDrive,
         };
-        div()
-            .id(("new-project-row", index))
-            .test_support()
+        Button::new(("new-project-row", index))
+            .ghost()
+            .tab_stop(true)
+            .accessibility_label(row.label())
             .w_full()
             .h(px(size::ROW))
-            .flex()
-            .items_center()
-            .gap(px(8.))
             .px(px(size::PANE_X))
-            .cursor_pointer()
-            .hover(move |row| row.bg(ink.hover))
-            .child(
-                Icon::new(glyph)
-                    .with_size(px(size::ICON))
-                    .text_color(ink.quiet),
-            )
+            .justify_start()
             .child(
                 div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(ink.text)
-                    .child(row.label()),
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Icon::new(glyph)
+                            .with_size(px(size::ICON))
+                            .text_color(ink.quiet),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(ink.text)
+                            .child(row.label()),
+                    ),
             )
             .on_click(cx.listener(move |shell, _, window, cx| {
                 shell.new_project_select_row(index, window, cx);

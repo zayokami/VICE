@@ -444,7 +444,27 @@ fn extract_error_text(error: ExtractError) -> String {
         }
         ExtractError::Exists => t("rpf.extract_exists"),
         ExtractError::TooLarge => t("rpf.extract_too_large"),
-        ExtractError::Failed(reason) => tf("rpf.extract_failed", &[("reason", &reason)]),
+        ExtractError::Failed(reason) => {
+            tf("rpf.extract_failed", &[("reason", &reason_text(&reason))])
+        }
+    }
+}
+
+/// Localizes the fixed reasons produced inside archive jobs. Unknown reasons
+/// are format details and stay in their original wording.
+fn reason_text(reason: &str) -> String {
+    match reason {
+        "cancelled" | "the extraction was cancelled" => t("error.cancelled"),
+        "the entry data is incomplete" => t("rpf.reason_incomplete"),
+        "the replacement file is too large" | "the file is too large" => t("rpf.reason_too_large"),
+        "the archive changed while replacing" => t("rpf.reason_changed_replace"),
+        "the archive changed while deleting" => t("rpf.reason_changed_delete"),
+        "the rewritten archive did not verify" => t("rpf.reason_unverified"),
+        "the resource data is too short"
+        | "the resource data has an unexpected size"
+        | "the stored resource size is too small" => t("rpf.reason_resource_size"),
+        "the destination must differ from the source archive" => t("rpf.reason_same_path"),
+        other => other.to_owned(),
     }
 }
 
@@ -487,6 +507,11 @@ fn write_archive_entry(
     spec: &rpf::RpfExtractSpec,
     cancel: &CancelToken,
 ) -> Result<(), ExtractError> {
+    // The existence probe lives in the background job so a large folder does
+    // not perform one metadata call per entry on the UI thread.
+    if target.symlink_metadata().is_ok() {
+        return Err(ExtractError::Exists);
+    }
     let spec = resolve_extract_spec(project, source, *spec)?;
     let range = project
         .read_asset_range(source, spec.offset, spec.stored_size as usize)
@@ -1079,6 +1104,7 @@ pub struct Shell {
     pub eight_ball_answer: usize,
     pub eight_ball_focus: FocusHandle,
     pub(crate) eight_ball_sequence: crate::eight_ball::Sequence,
+    eight_ball_last_key: Option<std::time::Instant>,
     eight_ball_fortune: crate::eight_ball::Fortune,
     /// The Edit Mode unlock prompt is open.
     pub unlock_prompt: bool,
@@ -1558,6 +1584,7 @@ impl Shell {
             eight_ball_answer: 0,
             eight_ball_focus: cx.focus_handle().tab_stop(true),
             eight_ball_sequence: crate::eight_ball::Sequence::default(),
+            eight_ball_last_key: None,
             eight_ball_fortune: crate::eight_ball::Fortune::new(),
             unlock_prompt: false,
             unlock_prompt_dont_ask: false,
@@ -3487,7 +3514,16 @@ impl Shell {
     ) {
         if !self.eight_ball_ready() {
             self.eight_ball_sequence.reset();
+            self.eight_ball_last_key = None;
             return;
+        }
+        // A window that lost focus while Shift was held may miss the key-up;
+        // a short idle window keeps that progress from surviving a return.
+        if self
+            .eight_ball_last_key
+            .is_some_and(|last| last.elapsed() > std::time::Duration::from_secs(3))
+        {
+            self.eight_ball_sequence.reset();
         }
         let modifiers = event.keystroke.modifiers;
         let other_modifiers = modifiers.control || modifiers.alt || modifiers.platform;
@@ -3495,7 +3531,10 @@ impl Shell {
             .eight_ball_sequence
             .press(&event.keystroke.key, modifiers.shift, other_modifiers)
         {
+            self.eight_ball_last_key = None;
             self.open_eight_ball(window, cx);
+        } else {
+            self.eight_ball_last_key = Some(std::time::Instant::now());
         }
     }
 
@@ -3503,6 +3542,7 @@ impl Shell {
     pub(crate) fn eight_ball_key_up(&mut self, event: &KeyUpEvent) {
         if event.keystroke.key == "shift" {
             self.eight_ball_sequence.reset();
+            self.eight_ball_last_key = None;
         }
     }
 
@@ -3717,6 +3757,7 @@ impl Shell {
             id,
             root: root.clone(),
             rows: Vec::new(),
+            total_bytes: 0,
             unreadable: 0,
             done: 0,
             failed: 0,
@@ -3800,6 +3841,7 @@ impl Shell {
                 };
                 report.unreadable = unreadable;
                 report.rows = rows;
+                report.total_bytes = report.rows.iter().filter_map(|row| row.bytes).sum();
                 files = report.rows.iter().map(|row| row.path.clone()).collect();
                 cx.notify();
             });
@@ -4910,8 +4952,10 @@ impl Shell {
                         }
                     }
                     Err(reason) => {
-                        shell.feedback =
-                            Feedback::error(tf("rpf.delete_failed", &[("reason", &reason)]));
+                        shell.feedback = Feedback::error(tf(
+                            "rpf.delete_failed",
+                            &[("reason", &reason_text(&reason))],
+                        ));
                         cx.notify();
                     }
                 }
@@ -6001,10 +6045,6 @@ impl Shell {
                     skipped += 1;
                     continue;
                 }
-                if project.root.join(&relative).symlink_metadata().is_ok() {
-                    skipped += 1;
-                    continue;
-                }
                 pending.push((spec, relative));
             }
         }
@@ -6061,10 +6101,6 @@ impl Shell {
                     || u64::from(spec.stored_size) > rpf::MAX_EXTRACT_BYTES
                     || u64::from(spec.output_size) > rpf::MAX_EXTRACT_BYTES
                 {
-                    skipped += 1;
-                    continue;
-                }
-                if project.root.join(&relative).symlink_metadata().is_ok() {
                     skipped += 1;
                     continue;
                 }
@@ -6296,8 +6332,10 @@ impl Shell {
                         }
                     }
                     Err(reason) => {
-                        shell.feedback =
-                            Feedback::error(tf("rpf.replace_failed", &[("reason", &reason)]));
+                        shell.feedback = Feedback::error(tf(
+                            "rpf.replace_failed",
+                            &[("reason", &reason_text(&reason))],
+                        ));
                         cx.notify();
                     }
                 }
@@ -6435,8 +6473,10 @@ impl Shell {
                         }
                     }
                     Err(reason) => {
-                        shell.feedback =
-                            Feedback::error(tf("rpf.add_failed", &[("reason", &reason)]));
+                        shell.feedback = Feedback::error(tf(
+                            "rpf.add_failed",
+                            &[("reason", &reason_text(&reason))],
+                        ));
                         cx.notify();
                     }
                 }
