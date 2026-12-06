@@ -2333,7 +2333,7 @@ impl Shell {
             .and_then(|entry_index| {
                 archive.map(|archive| (entry_index, &archive.entries[entry_index]))
             });
-        let details = selected.map(|(_, entry)| {
+        let details = selected.map(|(entry_index, entry)| {
             let name = if entry.name.is_empty() {
                 t("rpf.root")
             } else {
@@ -2409,6 +2409,20 @@ impl Shell {
                     .px(px(8.))
                     .disabled(encrypted),
                 );
+                let previewable = rpf::texture_preview_extension(&entry.name).is_some();
+                if previewable {
+                    panel = panel.child(
+                        action(
+                            "rpf-preview-texture",
+                            t("rpf.preview_texture"),
+                            cx,
+                            move |shell, _, cx| shell.preview_archive_texture(entry_index, cx),
+                        )
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.)),
+                    );
+                }
                 let replaceable = archive.is_some_and(|archive| {
                     archive.header.version == rpf::RPF7_MAGIC && rpf::is_readable(&archive.header)
                 }) && matches!(
@@ -2442,6 +2456,56 @@ impl Shell {
                     .small()
                     .h(px(size::BUTTON))
                     .px(px(8.)),
+                );
+            }
+            if let Some(preview) = surface
+                .preview
+                .as_ref()
+                .filter(|preview| preview.entry == entry_index)
+            {
+                let content = if preview.loading {
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .child(t("rpf.preview_loading"))
+                        .into_any_element()
+                } else if let Some(error) = &preview.error {
+                    div()
+                        .id("rpf-preview-error")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .text_size(px(size::META))
+                        .text_color(ink.error)
+                        .child(icon(IconName::CircleAlert, size::ICON_SMALL, ink.error))
+                        .child(div().min_w_0().child(error.clone()))
+                        .into_any_element()
+                } else if let Some(image) = &preview.image {
+                    div()
+                        .w_full()
+                        .h(px(160.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(image.clone())
+                                .object_fit(ObjectFit::Contain)
+                                .w_full()
+                                .h_full(),
+                        )
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+                panel = panel.child(
+                    div()
+                        .id("rpf-preview")
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .mt(px(4.))
+                        .child(content),
                 );
             }
             panel

@@ -4,10 +4,11 @@
 //! writer rebuilds the table of contents and copies untouched data verbatim.
 
 use flate2::read::DeflateDecoder;
-use gpui_kit::{FocusHandle, UniformListScrollHandle};
+use gpui_kit::{FocusHandle, RenderImage, UniformListScrollHandle};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use vice_core::resource_size_from_flags;
 
 pub const RPF0_MAGIC: u32 = 0x3046_5052;
@@ -1388,6 +1389,20 @@ pub fn joaat(text: &str) -> u32 {
     joaat_with(text, false)
 }
 
+/// Archive entries VICE can decode for an inline texture preview.
+pub fn texture_preview_extension(name: &str) -> Option<&'static str> {
+    let (_, extension) = name.rsplit_once('.')?;
+    if extension.eq_ignore_ascii_case("dds") {
+        Some("dds")
+    } else if extension.eq_ignore_ascii_case("ytd") {
+        Some("ytd")
+    } else if extension.eq_ignore_ascii_case("wtd") {
+        Some("wtd")
+    } else {
+        None
+    }
+}
+
 /// Joaat over the exact bytes, including their case.
 pub fn joaat_case_sensitive(text: &str) -> u32 {
     joaat_with(text, true)
@@ -1431,6 +1446,17 @@ pub struct RpfSurface {
     pub anchor: Option<usize>,
     pub focus: FocusHandle,
     pub scroll: UniformListScrollHandle,
+    /// Decoded texture for the selected entry, without extracting it.
+    pub preview: Option<ArchivePreview>,
+}
+
+pub struct ArchivePreview {
+    pub entry: usize,
+    /// Incremented per request; stale job results are discarded.
+    pub generation: u64,
+    pub image: Option<Arc<RenderImage>>,
+    pub error: Option<String>,
+    pub loading: bool,
 }
 
 impl RpfSurface {
@@ -1759,6 +1785,18 @@ pub(crate) mod tests {
         assert_eq!(joaat("hello.txt"), 0x714A_3238);
         assert_ne!(joaat_case_sensitive("Adder"), joaat("Adder"));
         assert_ne!(joaat_case_sensitive("Hello.txt"), joaat("Hello.txt"));
+    }
+
+    #[test]
+    fn texture_previews_accept_only_supported_extensions() {
+        assert_eq!(texture_preview_extension("tex.wtd"), Some("wtd"));
+        assert_eq!(texture_preview_extension("DECAL.YTD"), Some("ytd"));
+        assert_eq!(texture_preview_extension("preview.dds"), Some("dds"));
+        assert_eq!(texture_preview_extension("preview.DDS"), Some("dds"));
+        assert_eq!(texture_preview_extension("model.ydr"), None);
+        assert_eq!(texture_preview_extension("wtd"), None);
+        assert_eq!(texture_preview_extension("tex."), None);
+        assert_eq!(texture_preview_extension(""), None);
     }
 
     #[test]

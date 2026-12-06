@@ -419,6 +419,8 @@
   "rpf.extract_encrypted": "暂不支持提取加密的文件数据。",
   "rpf.extract_too_large": "此条目过大，无法提取。",
   "rpf.extract_unsupported": "暂不支持提取此条目。",
+  "rpf.preview_texture": "预览纹理",
+  "rpf.preview_loading": "正在解码纹理…",
   "rpf.extract_failed": "无法提取此文件。{reason}",
   "rpf.extract_all": "全部提取",
   "rpf.replace": "替换文件…",

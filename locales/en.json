@@ -419,6 +419,8 @@
   "rpf.extract_encrypted": "Encrypted file data can’t be extracted yet.",
   "rpf.extract_too_large": "This entry is too large to extract.",
   "rpf.extract_unsupported": "This entry can’t be extracted yet.",
+  "rpf.preview_texture": "Preview Texture",
+  "rpf.preview_loading": "Decoding texture…",
   "rpf.extract_failed": "Couldn’t extract this file. {reason}",
   "rpf.extract_all": "Extract All",
   "rpf.replace": "Replace File…",

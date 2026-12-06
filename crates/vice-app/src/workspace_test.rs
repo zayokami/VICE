@@ -1291,6 +1291,71 @@ fn archive_extracts_a_selected_file_into_the_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn archive_previews_a_texture_without_extracting_it(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let pack = temp.path().join("demo/assets/pack.rpf");
+    fs::write(&pack, crate::rpf::tests::sample_rpf()).unwrap();
+    let archive = crate::rpf::parse_file(&pack).unwrap();
+    let rebuilt = temp.path().join("demo/assets/pack.rebuilt");
+    crate::rpf::add_rpf7_file(
+        &pack,
+        &rebuilt,
+        &archive,
+        0,
+        "tex.dds",
+        crate::texture::sample_dxt1(),
+    )
+    .unwrap();
+    fs::rename(&rebuilt, &pack).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    let row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        surface
+            .visible
+            .iter()
+            .position(|entry| archive.entries[*entry].name == "tex.dds")
+            .expect("the added texture row")
+    });
+    view.update(|window, cx| window.click(("rpf-row", row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-preview-texture", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .rpf
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .expect("the texture preview");
+        assert!(!preview.loading);
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert!(preview.image.is_some());
+    });
+    assert!(
+        !temp.path().join("demo/tex.dds").exists(),
+        "previewing must not extract the entry"
+    );
+}
+
+#[gpui_kit::test]
 fn hash_generator_hashes_with_both_algorithms(cx: &mut TestAppContext) {
     use crate::hashgen::{Algorithm, Format};
 

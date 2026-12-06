@@ -438,15 +438,16 @@ enum ExtractError {
 }
 
 fn extract_error_text(error: ExtractError) -> String {
+    tf("rpf.extract_failed", &[("reason", &extract_reason(error))])
+}
+
+/// A localized reason for a failed archive read, without a prefix.
+fn extract_reason(error: ExtractError) -> String {
     match error {
-        ExtractError::Read(error) | ExtractError::Write(error) => {
-            tf("rpf.extract_failed", &[("reason", &read_reason(&error))])
-        }
+        ExtractError::Read(error) | ExtractError::Write(error) => read_reason(&error),
         ExtractError::Exists => t("rpf.extract_exists"),
         ExtractError::TooLarge => t("rpf.extract_too_large"),
-        ExtractError::Failed(reason) => {
-            tf("rpf.extract_failed", &[("reason", &reason_text(&reason))])
-        }
+        ExtractError::Failed(reason) => reason_text(&reason),
     }
 }
 
@@ -1077,6 +1078,9 @@ pub struct Shell {
     new_project_request: u64,
     pub rpf: Option<RpfSurface>,
     rpf_request: u64,
+    /// Distinguishes archive texture previews so a replaced job cannot post
+    /// its result over the newer one.
+    archive_preview_request: u64,
     /// Archives with a rewrite job in flight; one write per archive at a time.
     archive_writes: HashSet<PathBuf>,
     pub(crate) extract_all_running: bool,
@@ -1416,6 +1420,7 @@ impl Shell {
         self.scheduler.cancel_key("archive-read");
         self.scheduler.cancel_key("extract-all");
         self.scheduler.cancel_prefix("extract:");
+        self.scheduler.cancel_prefix("rpf-preview:");
         self.hashgen = None;
     }
 
@@ -1564,6 +1569,7 @@ impl Shell {
             new_project_request: 0,
             rpf: None,
             rpf_request: 0,
+            archive_preview_request: 0,
             archive_writes: HashSet::new(),
             extract_all_running: false,
             wtd: None,
@@ -4375,6 +4381,7 @@ impl Shell {
         surface.query = query.to_owned();
         surface.visible = visible;
         surface.selected = selected;
+        surface.preview = None;
         surface.prune_selection();
         surface.scroll = UniformListScrollHandle::new();
         cx.notify();
@@ -5712,6 +5719,7 @@ impl Shell {
             anchor: None,
             focus: focus.clone(),
             scroll: UniformListScrollHandle::new(),
+            preview: None,
         });
         window.focus(&focus, cx);
         cx.notify();
@@ -5785,6 +5793,7 @@ impl Shell {
         let Some(surface) = self.rpf.as_mut() else {
             return;
         };
+        surface.preview = None;
         let Some(entry_index) = surface.visible.get(index).copied() else {
             return;
         };
@@ -5808,14 +5817,135 @@ impl Shell {
 
     pub fn archive_select(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(surface) = &mut self.rpf {
+            surface.preview = None;
             surface.select(index);
             cx.notify();
         }
     }
 
+    /// Decodes a texture stored inside the selected archive entry without
+    /// extracting it first.
+    pub fn preview_archive_texture(&mut self, entry_index: usize, cx: &mut Context<Self>) {
+        self.archive_preview_request = self.archive_preview_request.wrapping_add(1);
+        let generation = self.archive_preview_request;
+        let Some(surface) = self.rpf.as_mut() else {
+            return;
+        };
+        let Some(archive) = surface.archive.as_ref() else {
+            return;
+        };
+        let Some(entry) = archive.entries.get(entry_index) else {
+            return;
+        };
+        let Some(extension) = rpf::texture_preview_extension(&entry.name) else {
+            return;
+        };
+        let extension = extension.to_owned();
+        let Some(spec) = entry.extract_spec() else {
+            return;
+        };
+        if spec.encrypted
+            || u64::from(spec.stored_size) > rpf::MAX_EXTRACT_BYTES
+            || u64::from(spec.output_size) > rpf::MAX_EXTRACT_BYTES
+        {
+            let message = if spec.encrypted {
+                t("rpf.extract_encrypted")
+            } else {
+                t("rpf.extract_too_large")
+            };
+            surface.preview = Some(rpf::ArchivePreview {
+                entry: entry_index,
+                generation,
+                image: None,
+                error: Some(message),
+                loading: false,
+            });
+            cx.notify();
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let source = surface.path.clone();
+        let version = archive.header.version;
+        let id = surface.id;
+        surface.preview = Some(rpf::ArchivePreview {
+            entry: entry_index,
+            generation,
+            image: None,
+            error: None,
+            loading: true,
+        });
+        cx.notify();
+        self.scheduler.cancel_prefix(&format!("rpf-preview:{id}:"));
+        let job = self.scheduler.submit(
+            Priority::Normal,
+            Some(format!("rpf-preview:{id}:{entry_index}")),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                let spec = resolve_extract_spec(&project, &source, spec).map_err(extract_reason)?;
+                let range = project
+                    .read_asset_range(&source, spec.offset, spec.stored_size as usize)
+                    .map_err(|error| error.to_string())?;
+                if range.bytes.len() < spec.stored_size as usize {
+                    return Err("the entry data is incomplete".to_owned());
+                }
+                let bytes = rpf::prepare_extracted(&spec, &range.bytes, version)?;
+                match extension.as_str() {
+                    "dds" => texture::decode_dds(&bytes, 0),
+                    "ytd" => {
+                        let dictionary = ytd::parse(&bytes).map_err(|error| error.to_string())?;
+                        ytd::decode_texture(&dictionary, 0)
+                    }
+                    "wtd" => {
+                        let dictionary = wtd::parse(&bytes).map_err(|error| error.to_string())?;
+                        wtd::decode_texture(&dictionary, 0)
+                    }
+                    _ => Err("unsupported texture".to_owned()),
+                }
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(surface) = shell.rpf.as_mut().filter(|surface| surface.id == id) else {
+                    return;
+                };
+                let Some(preview) = surface.preview.as_mut().filter(|preview| {
+                    preview.entry == entry_index && preview.generation == generation
+                }) else {
+                    return;
+                };
+                preview.loading = false;
+                match result {
+                    Err(_) => {
+                        preview.image = None;
+                        preview.error = Some(t("error.cancelled"));
+                    }
+                    Ok(Ok(decoded)) => {
+                        preview.error = None;
+                        match texture::render_image(decoded) {
+                            Some(image) => preview.image = Some(image),
+                            None => preview.error = Some(t("texture.image_failed")),
+                        }
+                    }
+                    Ok(Err(reason)) => {
+                        preview.image = None;
+                        preview.error = Some(tf("texture.failed", &[("reason", &reason)]));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Ctrl+click: adds or removes one archive row.
     pub fn archive_toggle(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(surface) = &mut self.rpf {
+            surface.preview = None;
             surface.toggle(index);
             cx.notify();
         }
@@ -5824,6 +5954,7 @@ impl Shell {
     /// Shift+click: extends the archive selection from the anchor.
     pub fn archive_extend(&mut self, index: usize, cx: &mut Context<Self>) -> Option<usize> {
         let surface = self.rpf.as_mut()?;
+        surface.preview = None;
         surface.extend(index);
         cx.notify();
         Some(index)
@@ -5832,6 +5963,7 @@ impl Shell {
     /// Ctrl+A in the archive list: every visible entry.
     pub fn archive_select_all(&mut self, cx: &mut Context<Self>) {
         if let Some(surface) = &mut self.rpf {
+            surface.preview = None;
             surface.select_all();
             cx.notify();
         }
@@ -5847,6 +5979,7 @@ impl Shell {
             Some(index) if down => (index + 1).min(surface.visible.len() - 1),
             Some(index) => index.saturating_sub(1),
         };
+        surface.preview = None;
         surface.select(next);
         cx.notify();
         Some(next)
@@ -5863,6 +5996,7 @@ impl Shell {
             Some(index) if down => (index + 1).min(surface.visible.len() - 1),
             Some(index) => index.saturating_sub(1),
         };
+        surface.preview = None;
         surface.extend(next);
         cx.notify();
         Some(next)
@@ -5882,6 +6016,7 @@ impl Shell {
         let query = surface.query.clone();
         let children = rpf::filtered_children(archive, parent, &query);
         let selected = children.iter().position(|index| *index == previous);
+        surface.preview = None;
         surface.current = parent;
         surface.visible = children;
         surface.selected = selected;
@@ -5895,6 +6030,7 @@ impl Shell {
         self.scheduler.cancel_key("archive-read");
         self.scheduler.cancel_key("extract-all");
         self.scheduler.cancel_prefix("extract:");
+        self.scheduler.cancel_prefix("rpf-preview:");
         self.archive_filter = None;
         self.rpf = None;
         window.focus(&self.list_focus, cx);
