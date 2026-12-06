@@ -2725,15 +2725,14 @@ impl Shell {
                         .px(px(8.)),
                     );
                 }
-                let replaceable = archive.is_some_and(|archive| {
-                    archive.header.version == rpf::RPF7_MAGIC && rpf::is_readable(&archive.header)
-                }) && matches!(
-                    entry.kind,
-                    rpf::RpfEntryKind::Binary {
-                        encrypted: false,
-                        ..
-                    } | rpf::RpfEntryKind::Resource { .. }
-                );
+                let replaceable = archive.is_some_and(|archive| rpf::is_writable(&archive.header))
+                    && matches!(
+                        entry.kind,
+                        rpf::RpfEntryKind::Binary {
+                            encrypted: false,
+                            ..
+                        } | rpf::RpfEntryKind::Resource { .. }
+                    );
                 if replaceable {
                     panel = panel.child(
                         action("rpf-replace", t("rpf.replace"), cx, |shell, _, cx| {
@@ -2745,9 +2744,7 @@ impl Shell {
                     );
                 }
             }
-            if archive.is_some_and(|archive| {
-                archive.header.version == rpf::RPF7_MAGIC && rpf::is_readable(&archive.header)
-            }) {
+            if archive.is_some_and(|archive| rpf::is_writable(&archive.header)) {
                 panel = panel.child(
                     action(
                         "rpf-delete-entry",
@@ -2938,10 +2935,7 @@ impl Shell {
                             .disabled(surface.selection.is_empty()),
                         )
                         .when(
-                            archive.is_some_and(|archive| {
-                                archive.header.version == rpf::RPF7_MAGIC
-                                    && rpf::is_readable(&archive.header)
-                            }),
+                            archive.is_some_and(|archive| rpf::is_writable(&archive.header)),
                             |bar| {
                                 bar.child(
                                     action(

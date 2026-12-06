@@ -154,6 +154,14 @@ pub fn is_readable(header: &RpfHeader) -> bool {
     }
 }
 
+/// Whether VICE can rewrite this archive's table of contents.
+pub fn is_writable(header: &RpfHeader) -> bool {
+    matches!(
+        header.version,
+        RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC | RPF7_MAGIC
+    ) && is_readable(header)
+}
+
 /// Whether a key read from a local game executable can unlock this archive.
 pub fn is_decryptable(header: &RpfHeader) -> bool {
     match header.version {
@@ -851,6 +859,45 @@ pub fn parse_file(path: &Path) -> Result<RpfArchive, String> {
     parse(&toc).map_err(|error| error.to_string())
 }
 
+/// Reads any supported archive header and table of contents from disk. RPF6
+/// debug names are read from their separate offset.
+pub fn parse_any_file(path: &Path) -> Result<RpfArchive, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut head = [0u8; 20];
+    let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    let header = parse_header(&head[..read]).ok_or_else(|| "not an RPF archive".to_owned())?;
+    if !is_readable(&header) {
+        return Err("the archive table of contents is encrypted".into());
+    }
+    let length = toc_length(&header)
+        .filter(|length| *length <= MAX_TOC_BYTES)
+        .ok_or_else(|| "the table of contents is too large".to_owned())?;
+    let length =
+        usize::try_from(length).map_err(|_| "the table of contents is too large".to_owned())?;
+    let mut toc = vec![0u8; length];
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    file.read_exact(&mut toc)
+        .map_err(|error| error.to_string())?;
+    let debug = if header.version == RPF6_MAGIC && header.debug_offset != 0 {
+        file.seek(SeekFrom::Start(header.debug_offset))
+            .map_err(|error| error.to_string())?;
+        let mut debug = Vec::new();
+        file.take(MAX_RPF6_NAMES + 1)
+            .read_to_end(&mut debug)
+            .map_err(|error| error.to_string())?;
+        if debug.len() as u64 > MAX_RPF6_NAMES {
+            return Err("the debug names are too large".into());
+        }
+        Some(debug)
+    } else {
+        None
+    };
+    parse_with_debug(&toc, debug.as_deref()).map_err(|error| error.to_string())
+}
+
 /// Adjusts one directory range for a plan inserted at `insert_at`. An insertion
 /// at an empty directory's start becomes its first child.
 fn range_after_insert(first: u32, count: u32, insert_at: usize) -> (u32, u32) {
@@ -1446,10 +1493,758 @@ pub fn add_rpf7_file(
     Ok(insert_at)
 }
 
+/// Adds one uncompressed resource entry to a directory and rebuilds the
+/// archive. `bytes` must be a standalone RSC7 file; the table's flags are
+/// taken from its header. Returns the new entry's index.
+pub fn add_rpf7_resource(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    parent: usize,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<usize, String> {
+    if !matches!(archive.header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
+        return Err("the archive table of contents is encrypted".into());
+    }
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || name.chars().any(|ch| {
+            ch == '/'
+                || ch == '\\'
+                || ch == '\0'
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return Err("choose a valid entry name".into());
+    }
+    let (first, count) = match archive.entries.get(parent).map(|entry| entry.kind) {
+        Some(RpfEntryKind::Directory { first, count }) => (first, count),
+        _ => return Err("the target is not a directory".into()),
+    };
+    if archive
+        .entries
+        .iter()
+        .any(|entry| entry.parent == Some(parent) && entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err("an entry with that name already exists".into());
+    }
+    let (system_flags, graphics_flags, body) = rsc7_parts(&bytes)?;
+    let expected = resource_size_from_flags(system_flags)
+        .checked_add(resource_size_from_flags(graphics_flags))
+        .ok_or_else(|| "the resource is too large".to_owned())?;
+    if body.len() as u64 != expected {
+        return Err("the resource body size does not match its header".into());
+    }
+    if bytes.len() > 0x00FF_FFFF {
+        return Err("the resource is too large to add yet".into());
+    }
+    let (mut names, mut plans) = plan_from_archive(source, archive)?;
+    let name_offset = names.len();
+    if name_offset > u16::MAX as usize {
+        return Err("the name table is too large".into());
+    }
+    names.extend_from_slice(name.as_bytes());
+    names.push(0);
+    let insert_at = first
+        .checked_add(count)
+        .filter(|index| *index <= plans.len())
+        .ok_or_else(|| "the directory range is out of bounds".to_owned())?;
+    for plan in &mut plans {
+        if let PlanKind::Directory { first, count } = &mut plan.kind {
+            (*first, *count) = range_after_insert(*first, *count, insert_at);
+        }
+    }
+    plans.insert(
+        insert_at,
+        PlanEntry {
+            name_offset,
+            kind: PlanKind::Resource {
+                packed_size: 0,
+                system_flags,
+                graphics_flags,
+                offset_flag: true,
+            },
+            data: PlanData::New(bytes),
+        },
+    );
+    write_rpf7_plan(
+        source,
+        destination,
+        archive.header.encryption,
+        &names,
+        &plans,
+    )?;
+    Ok(insert_at)
+}
+
+/// A resource file VICE can store in RSC5-era archives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rsc5Parts {
+    pub resource_type: u32,
+    pub flags: u32,
+}
+
+/// Reads the 14-byte RSC5 header that precedes a legacy resource's body.
+pub fn rsc5_parts(bytes: &[u8]) -> Result<Rsc5Parts, String> {
+    if bytes.len() < 14 || u32_at(bytes, 0) != 0x0543_5352 {
+        return Err("the replacement is not an RSC5 resource file".into());
+    }
+    Ok(Rsc5Parts {
+        resource_type: u32_at(bytes, 4),
+        flags: u32_at(bytes, 8),
+    })
+}
+
+/// What a legacy archive edit stores for a new or replacement entry.
+pub enum LegacyNew {
+    Binary(Vec<u8>),
+    /// A complete standalone RSC5 file; its header supplies type and flags.
+    Resource(Vec<u8>),
+}
+
+enum LegacyKind {
+    Directory {
+        first: u32,
+        count: u32,
+    },
+    Binary {
+        compressed: bool,
+        stored: u32,
+        unpacked: u32,
+    },
+    Resource {
+        stored: u32,
+        resource_type: u32,
+        flags: u32,
+    },
+}
+
+struct LegacyPlan {
+    name: String,
+    kind: LegacyKind,
+    data: PlanData,
+}
+
+fn plan_from_legacy(source: &Path, archive: &RpfArchive) -> Result<Vec<LegacyPlan>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let version = archive.header.version;
+    let count = archive.entries.len();
+    let entry_size = if version == RPF6_MAGIC { 20 } else { 16 };
+    let start = if version == RPF6_MAGIC { 16 } else { 0x800 };
+    let toc_len = count
+        .checked_mul(entry_size)
+        .ok_or_else(|| "the entry table is too large".to_owned())?;
+    let mut file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    file.seek(SeekFrom::Start(start as u64))
+        .map_err(|error| error.to_string())?;
+    let mut toc = vec![0u8; toc_len];
+    file.read_exact(&mut toc)
+        .map_err(|error| error.to_string())?;
+    let mut plans = Vec::with_capacity(count);
+    for (index, entry) in archive.entries.iter().enumerate() {
+        let raw = &toc[index * entry_size..(index + 1) * entry_size];
+        let (field4, offset_field, flags_field) = if version == RPF6_MAGIC {
+            (be_u32_at(raw, 4), be_u32_at(raw, 8), be_u32_at(raw, 12))
+        } else {
+            (u32_at(raw, 4), u32_at(raw, 8), u32_at(raw, 12))
+        };
+        let (kind, data) = match entry.kind {
+            RpfEntryKind::Directory { first, count } => (
+                LegacyKind::Directory {
+                    first: first as u32,
+                    count: count as u32,
+                },
+                PlanData::None,
+            ),
+            RpfEntryKind::Binary { .. } => {
+                let (compressed, stored, unpacked) = if version == RPF6_MAGIC {
+                    let on_disk = field4 & 0x0FFF_FFFF;
+                    let compressed = flags_field & 0x4000_0000 != 0;
+                    (
+                        compressed,
+                        on_disk,
+                        if compressed {
+                            flags_field & 0x3FFF_FFFF
+                        } else {
+                            on_disk
+                        },
+                    )
+                } else {
+                    let compressed = flags_field & 0x4000_0000 != 0;
+                    (
+                        compressed,
+                        if compressed {
+                            flags_field & 0x3FFF_FFFF
+                        } else {
+                            field4
+                        },
+                        field4,
+                    )
+                };
+                (
+                    LegacyKind::Binary {
+                        compressed,
+                        stored,
+                        unpacked,
+                    },
+                    PlanData::Original {
+                        offset: entry_offset(version, offset_field),
+                        stored: u64::from(stored),
+                    },
+                )
+            }
+            RpfEntryKind::Resource { .. } => {
+                let (stored, resource_type, flags) = if version == RPF6_MAGIC {
+                    (field4 & 0x0FFF_FFFF, 0, flags_field & 0x3FFF_FFFF)
+                } else {
+                    (field4, offset_field & 0xFF, flags_field & 0x3FFF_FFFF)
+                };
+                (
+                    LegacyKind::Resource {
+                        stored,
+                        resource_type,
+                        flags,
+                    },
+                    PlanData::Original {
+                        offset: entry_offset(version, offset_field),
+                        stored: u64::from(stored),
+                    },
+                )
+            }
+        };
+        plans.push(LegacyPlan {
+            name: entry.name.clone(),
+            kind,
+            data,
+        });
+    }
+    Ok(plans)
+}
+
+fn entry_offset(version: u32, offset_field: u32) -> u64 {
+    if version == RPF6_MAGIC {
+        u64::from(offset_field & 0x7FFF_FFFF) << 3
+    } else {
+        u64::from(offset_field & 0x7FFF_FF00)
+    }
+}
+
+fn legacy_max_stored(version: u32) -> u64 {
+    if version == RPF6_MAGIC {
+        0x0FFF_FFFF
+    } else {
+        u64::from(u32::MAX)
+    }
+}
+
+fn legacy_name_hash(name: &str) -> u32 {
+    if name.is_empty() {
+        0
+    } else if name.len() == 8 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        u32::from_str_radix(name, 16).unwrap_or_else(|_| joaat(name))
+    } else {
+        joaat(name)
+    }
+}
+
+fn valid_entry_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || name.chars().any(|ch| {
+            ch == '/'
+                || ch == '\\'
+                || ch == '\0'
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
+        }))
+}
+
+fn new_legacy_plan(version: u32, name: String, entry: LegacyNew) -> Result<LegacyPlan, String> {
+    if !valid_entry_name(&name) {
+        return Err("choose a valid entry name".into());
+    }
+    let (kind, data) = match entry {
+        LegacyNew::Binary(bytes) => {
+            if bytes.len() as u64 > legacy_max_stored(version) {
+                return Err("the file is too large".into());
+            }
+            (
+                LegacyKind::Binary {
+                    compressed: false,
+                    stored: bytes.len() as u32,
+                    unpacked: bytes.len() as u32,
+                },
+                PlanData::New(bytes),
+            )
+        }
+        LegacyNew::Resource(bytes) => {
+            let parts = rsc5_parts(&bytes)?;
+            if bytes.len() as u64 > legacy_max_stored(version) {
+                return Err("the resource is too large".into());
+            }
+            (
+                LegacyKind::Resource {
+                    stored: bytes.len() as u32,
+                    resource_type: parts.resource_type,
+                    flags: parts.flags,
+                },
+                PlanData::New(bytes),
+            )
+        }
+    };
+    Ok(LegacyPlan { name, kind, data })
+}
+
+/// Rebuilds an RPF2, RPF3, or RPF6 archive from a legacy plan. Untouched
+/// entries keep their stored bytes; new entries are stored uncompressed.
+fn write_legacy_plan(
+    source: &Path,
+    destination: &Path,
+    version: u32,
+    plans: &[LegacyPlan],
+) -> Result<(), String> {
+    use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+
+    if !matches!(version, RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC) {
+        return Err("this archive version cannot be written".into());
+    }
+    if plans.is_empty() || !matches!(plans[0].kind, LegacyKind::Directory { .. }) {
+        return Err("the root entry must be a directory".into());
+    }
+    let count = u32::try_from(plans.len()).map_err(|_| "too many entries".to_owned())?;
+    let entry_size = if version == RPF6_MAGIC { 20 } else { 16 };
+    let entries_len = usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(entry_size))
+        .ok_or_else(|| "the entry table is too large".to_owned())?;
+    let mut name_table = vec![0u8];
+    let mut name_offsets = vec![0usize; plans.len()];
+    if version == RPF2_MAGIC {
+        let mut seen = HashMap::<String, usize>::new();
+        for (index, plan) in plans.iter().enumerate() {
+            if plan.name.is_empty() {
+                continue;
+            }
+            if let Some(offset) = seen.get(&plan.name) {
+                name_offsets[index] = *offset;
+                continue;
+            }
+            let offset = name_table.len();
+            name_table.extend_from_slice(plan.name.as_bytes());
+            name_table.push(0);
+            seen.insert(plan.name.clone(), offset);
+            name_offsets[index] = offset;
+        }
+    }
+    let toc_size = entries_len
+        .checked_add(if version == RPF2_MAGIC {
+            name_table.len()
+        } else {
+            0
+        })
+        .ok_or_else(|| "the entry table is too large".to_owned())?;
+    if u64::try_from(toc_size).unwrap_or(u64::MAX) > u64::from(MAX_NAMES) {
+        return Err("the entry table is too large".into());
+    }
+    let toc_end = if version == RPF6_MAGIC {
+        16 + entries_len
+    } else {
+        0x800 + toc_size
+    };
+    let data_start = align_bytes(toc_end as u64, 0x800);
+    let mut offsets = vec![0u64; plans.len()];
+    let mut position = data_start;
+    for (index, plan) in plans.iter().enumerate() {
+        if matches!(plan.kind, LegacyKind::Directory { .. }) {
+            continue;
+        }
+        let stored = plan.data.stored();
+        if stored > legacy_max_stored(version) {
+            return Err("the file is too large".into());
+        }
+        offsets[index] = position;
+        position = align_bytes(position.saturating_add(stored), 0x800);
+    }
+    if version != RPF6_MAGIC && position > 0x7FFF_FFFF {
+        return Err("the archive is too large for 31-bit entry offsets".into());
+    }
+    let mut records = vec![0u8; entries_len];
+    for (index, plan) in plans.iter().enumerate() {
+        let raw = &mut records[index * entry_size..(index + 1) * entry_size];
+        let name_value = if version == RPF2_MAGIC {
+            name_offsets[index] as u32
+        } else {
+            legacy_name_hash(&plan.name)
+        };
+        if version == RPF6_MAGIC {
+            let offset_units = u32::try_from(offsets[index] >> 3)
+                .map_err(|_| "the archive is too large".to_owned())?;
+            match plan.kind {
+                LegacyKind::Directory { first, count } => {
+                    raw[0..4].copy_from_slice(&name_value.to_be_bytes());
+                    raw[8..12].copy_from_slice(&(0x8000_0000 | first).to_be_bytes());
+                    raw[12..16].copy_from_slice(&count.to_be_bytes());
+                }
+                LegacyKind::Binary {
+                    compressed,
+                    stored,
+                    unpacked,
+                } => {
+                    raw[0..4].copy_from_slice(&name_value.to_be_bytes());
+                    raw[4..8].copy_from_slice(&(stored & 0x0FFF_FFFF).to_be_bytes());
+                    raw[8..12].copy_from_slice(&offset_units.to_be_bytes());
+                    let flags = if compressed {
+                        0x4000_0000 | (unpacked & 0x3FFF_FFFF)
+                    } else {
+                        0
+                    };
+                    raw[12..16].copy_from_slice(&flags.to_be_bytes());
+                }
+                LegacyKind::Resource { stored, flags, .. } => {
+                    raw[0..4].copy_from_slice(&name_value.to_be_bytes());
+                    raw[4..8].copy_from_slice(&(stored & 0x0FFF_FFFF).to_be_bytes());
+                    raw[8..12].copy_from_slice(&offset_units.to_be_bytes());
+                    raw[12..16]
+                        .copy_from_slice(&(0x8000_0000 | (flags & 0x3FFF_FFFF)).to_be_bytes());
+                }
+            }
+            continue;
+        }
+        raw[0..4].copy_from_slice(&name_value.to_le_bytes());
+        match plan.kind {
+            LegacyKind::Directory { first, count } => {
+                raw[8..12].copy_from_slice(&(0x8000_0000 | first).to_le_bytes());
+                raw[12..16].copy_from_slice(&count.to_le_bytes());
+            }
+            LegacyKind::Binary {
+                compressed,
+                stored,
+                unpacked,
+            } => {
+                raw[4..8].copy_from_slice(&unpacked.to_le_bytes());
+                raw[8..12].copy_from_slice(&(offsets[index] as u32).to_le_bytes());
+                let flags = if compressed {
+                    0x4000_0000 | (stored & 0x3FFF_FFFF)
+                } else {
+                    0
+                };
+                raw[12..16].copy_from_slice(&flags.to_le_bytes());
+            }
+            LegacyKind::Resource {
+                stored,
+                resource_type,
+                flags,
+            } => {
+                if offsets[index] > 0x7FFF_FF00 {
+                    return Err("the archive is too large for resource offsets".into());
+                }
+                raw[4..8].copy_from_slice(&stored.to_le_bytes());
+                let offset = offsets[index] as u32;
+                raw[8..12].copy_from_slice(&(offset | (resource_type & 0xFF)).to_le_bytes());
+                raw[12..16].copy_from_slice(&(0xC000_0000 | (flags & 0x3FFF_FFFF)).to_le_bytes());
+            }
+        }
+    }
+    let debug = if version == RPF6_MAGIC {
+        let mut debug = Vec::new();
+        for plan in plans {
+            let hash = legacy_name_hash(&plan.name);
+            debug.extend_from_slice(&hash.to_be_bytes());
+            debug.extend_from_slice(&0u32.to_be_bytes());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for plan in plans.iter().skip(1) {
+            if plan.name.is_empty()
+                || (plan.name.len() == 8 && plan.name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                || !seen.insert(plan.name.clone())
+            {
+                continue;
+            }
+            debug.extend_from_slice(plan.name.as_bytes());
+            debug.push(0);
+        }
+        Some(debug)
+    } else {
+        None
+    };
+    let debug_start = if debug.is_some() {
+        align_bytes(position, 8)
+    } else {
+        0
+    };
+
+    let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let source_len = source_file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .len();
+    let unknown = if version == RPF6_MAGIC {
+        0
+    } else {
+        let mut head = [0u8; 20];
+        source_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
+        source_file
+            .read_exact(&mut head)
+            .map_err(|error| error.to_string())?;
+        u32_at(&head, 12)
+    };
+    let file = std::fs::File::create(destination).map_err(|error| error.to_string())?;
+    let mut out = BufWriter::new(file);
+    if version == RPF6_MAGIC {
+        out.write_all(&RPF6_MAGIC.to_le_bytes())
+            .map_err(|error| error.to_string())?;
+        out.write_all(&count.to_be_bytes())
+            .map_err(|error| error.to_string())?;
+        out.write_all(&(u32::try_from(debug_start >> 3).unwrap_or(0)).to_be_bytes())
+            .map_err(|error| error.to_string())?;
+        out.write_all(&0u32.to_be_bytes())
+            .map_err(|error| error.to_string())?;
+    } else {
+        let header = [
+            version.to_le_bytes(),
+            u32::try_from(toc_size)
+                .map_err(|_| "the entry table is too large".to_owned())?
+                .to_le_bytes(),
+            count.to_le_bytes(),
+            unknown.to_le_bytes(),
+            0u32.to_le_bytes(),
+        ]
+        .concat();
+        out.write_all(&header).map_err(|error| error.to_string())?;
+        out.write_all(&vec![0u8; 0x800 - header.len()])
+            .map_err(|error| error.to_string())?;
+    }
+    out.write_all(&records).map_err(|error| error.to_string())?;
+    if version == RPF2_MAGIC {
+        out.write_all(&name_table)
+            .map_err(|error| error.to_string())?;
+    }
+    let mut written = if version == RPF6_MAGIC {
+        16 + entries_len as u64
+    } else {
+        0x800 + toc_size as u64
+    };
+    let mut buffer = vec![0u8; 64 * 1024];
+    for (index, plan) in plans.iter().enumerate() {
+        if matches!(plan.kind, LegacyKind::Directory { .. }) {
+            continue;
+        }
+        let offset = offsets[index];
+        if offset < written {
+            return Err("entry data overlaps the table of contents".into());
+        }
+        if offset > written {
+            out.write_all(&vec![0u8; (offset - written) as usize])
+                .map_err(|error| error.to_string())?;
+            written = offset;
+        }
+        match &plan.data {
+            PlanData::New(bytes) => {
+                out.write_all(bytes).map_err(|error| error.to_string())?;
+                written = written.saturating_add(bytes.len() as u64);
+            }
+            PlanData::Original { offset, stored } => {
+                if offset.saturating_add(*stored) > source_len {
+                    return Err("an entry points past the end of the archive".into());
+                }
+                source_file
+                    .seek(SeekFrom::Start(*offset))
+                    .map_err(|error| error.to_string())?;
+                let mut remaining = *stored;
+                while remaining > 0 {
+                    let chunk = remaining.min(buffer.len() as u64) as usize;
+                    source_file
+                        .read_exact(&mut buffer[..chunk])
+                        .map_err(|error| error.to_string())?;
+                    out.write_all(&buffer[..chunk])
+                        .map_err(|error| error.to_string())?;
+                    remaining -= chunk as u64;
+                }
+                written = written.saturating_add(*stored);
+            }
+            PlanData::None => {}
+        }
+    }
+    if let Some(debug) = debug {
+        if debug_start > written {
+            out.write_all(&vec![0u8; (debug_start - written) as usize])
+                .map_err(|error| error.to_string())?;
+        }
+        out.write_all(&debug).map_err(|error| error.to_string())?;
+    }
+    out.flush().map_err(|error| error.to_string())?;
+    let file = out.into_inner().map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn align_bytes(value: u64, to: u64) -> u64 {
+    value.div_ceil(to) * to
+}
+
+fn legacy_insert(
+    plans: &mut Vec<LegacyPlan>,
+    parent: usize,
+    plan: LegacyPlan,
+) -> Result<usize, String> {
+    let (first, count) = match plans.get(parent).map(|plan| &plan.kind) {
+        Some(LegacyKind::Directory { first, count }) => (*first, *count),
+        _ => return Err("the target is not a directory".into()),
+    };
+    let insert_at = first
+        .checked_add(count)
+        .filter(|index| *index as usize <= plans.len())
+        .ok_or_else(|| "the directory range is out of bounds".to_owned())?
+        as usize;
+    for entry in plans.iter_mut() {
+        if let LegacyKind::Directory { first, count } = &mut entry.kind {
+            (*first, *count) = range_after_insert(*first, *count, insert_at);
+        }
+    }
+    plans.insert(insert_at, plan);
+    Ok(insert_at)
+}
+
+/// Replaces one binary or resource entry in an RPF2/RPF3/RPF6 archive.
+pub fn replace_legacy_entry(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    entry_index: usize,
+    entry: LegacyNew,
+) -> Result<(), String> {
+    let version = archive.header.version;
+    let mut plans = plan_from_legacy(source, archive)?;
+    let plan = plans
+        .get_mut(entry_index)
+        .ok_or_else(|| "the entry index is out of range".to_owned())?;
+    match (&plan.kind, entry) {
+        (LegacyKind::Binary { .. }, LegacyNew::Binary(bytes)) => {
+            if bytes.len() as u64 > legacy_max_stored(version) {
+                return Err("the file is too large".into());
+            }
+            let len = u32::try_from(bytes.len()).map_err(|_| "the file is too large".to_owned())?;
+            plan.kind = LegacyKind::Binary {
+                compressed: false,
+                stored: len,
+                unpacked: len,
+            };
+            plan.data = PlanData::New(bytes);
+        }
+        (LegacyKind::Resource { .. }, LegacyNew::Resource(bytes)) => {
+            let parts = rsc5_parts(&bytes)?;
+            if bytes.len() as u64 > legacy_max_stored(version) {
+                return Err("the resource is too large".into());
+            }
+            plan.kind = LegacyKind::Resource {
+                stored: u32::try_from(bytes.len())
+                    .map_err(|_| "the resource is too large".to_owned())?,
+                resource_type: parts.resource_type,
+                flags: parts.flags,
+            };
+            plan.data = PlanData::New(bytes);
+        }
+        _ => return Err("the entry type does not match the replacement".into()),
+    }
+    write_legacy_plan(source, destination, version, &plans)
+}
+
+/// Adds one binary or resource entry to an RPF2/RPF3/RPF6 archive.
+pub fn add_legacy_entry(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    parent: usize,
+    name: &str,
+    entry: LegacyNew,
+) -> Result<usize, String> {
+    if archive
+        .entries
+        .iter()
+        .any(|entry| entry.parent == Some(parent) && entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err("an entry with that name already exists".into());
+    }
+    let mut plans = plan_from_legacy(source, archive)?;
+    let plan = new_legacy_plan(archive.header.version, name.to_owned(), entry)?;
+    let index = legacy_insert(&mut plans, parent, plan)?;
+    write_legacy_plan(source, destination, archive.header.version, &plans)?;
+    Ok(index)
+}
+
+/// Removes one entry or directory subtree from an RPF2/RPF3/RPF6 archive.
+pub fn delete_legacy_entry(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    entry_index: usize,
+) -> Result<(), String> {
+    let count = archive.entries.len();
+    if entry_index == 0 || entry_index >= count {
+        return Err("the root entry cannot be deleted".into());
+    }
+    let mut children = vec![Vec::new(); count];
+    for (index, entry) in archive.entries.iter().enumerate() {
+        if let Some(parent) = entry.parent
+            && parent < count
+        {
+            children[parent].push(index);
+        }
+    }
+    let mut remove = vec![false; count];
+    let mut stack = vec![entry_index];
+    while let Some(index) = stack.pop() {
+        if remove[index] {
+            continue;
+        }
+        remove[index] = true;
+        stack.extend(children[index].iter().copied());
+    }
+    let mut kept_prefix = vec![0usize; count + 1];
+    for index in 0..count {
+        kept_prefix[index + 1] = kept_prefix[index] + usize::from(!remove[index]);
+    }
+    let plans = plan_from_legacy(source, archive)?;
+    let mut kept = Vec::with_capacity(kept_prefix[count]);
+    for (index, plan) in plans.into_iter().enumerate() {
+        if remove[index] {
+            continue;
+        }
+        let LegacyPlan { name, kind, data } = plan;
+        match kind {
+            LegacyKind::Directory { first, count } => {
+                let start = first as usize;
+                let end = start
+                    .checked_add(count as usize)
+                    .filter(|end| *end <= archive.entries.len())
+                    .ok_or_else(|| "a directory range is out of bounds".to_owned())?;
+                kept.push(LegacyPlan {
+                    name,
+                    kind: LegacyKind::Directory {
+                        first: kept_prefix[start] as u32,
+                        count: (kept_prefix[end] - kept_prefix[start]) as u32,
+                    },
+                    data: PlanData::None,
+                });
+            }
+            kind => kept.push(LegacyPlan { name, kind, data }),
+        }
+    }
+    write_legacy_plan(source, destination, archive.header.version, &kept)
+}
+
 pub fn joaat(text: &str) -> u32 {
     joaat_with(text, false)
 }
-
 /// Archive entries VICE can decode for an inline texture preview.
 pub fn texture_preview_extension(name: &str) -> Option<&'static str> {
     let (_, extension) = name.rsplit_once('.')?;
@@ -1467,7 +2262,11 @@ pub fn texture_preview_extension(name: &str) -> Option<&'static str> {
 /// Recognises texture content by its leading bytes, for entries whose names
 /// were renamed or never had an extension.
 pub fn looks_like_texture(head: &[u8]) -> bool {
-    head.starts_with(b"DDS ") || head.starts_with(b"RSC5") || head.starts_with(b"RSC7")
+    head.starts_with(b"DDS ")
+        || head.starts_with(b"RSC7")
+        || head
+            .get(..4)
+            .is_some_and(|magic| u32_at(magic, 0) == 0x0543_5352)
 }
 
 /// Joaat over the exact bytes, including their case.
@@ -1839,6 +2638,185 @@ pub(crate) mod tests {
         assert_eq!(sorted_children(&archive, 0), vec![1, 2]);
     }
 
+    pub(crate) fn sample_rpf2_with_data() -> Vec<u8> {
+        let wtd = crate::wtd::tests::sample_wtd();
+        let flags = u32::from_le_bytes(wtd[8..12].try_into().unwrap());
+        let mut file = sample_rpf2();
+        let base = 0x800 + 2 * 16;
+        file[base + 4..base + 8].copy_from_slice(&(wtd.len() as u32).to_le_bytes());
+        file[base + 8..base + 12].copy_from_slice(&(0x2000u32 | 8).to_le_bytes());
+        file[base + 12..base + 16].copy_from_slice(&(0xC000_0000 | flags).to_le_bytes());
+        file.resize(0x1005, 0);
+        file[0x1000..0x1005].copy_from_slice(b"hello");
+        file.resize(0x2000 + wtd.len(), 0);
+        file[0x2000..].copy_from_slice(&wtd);
+        file
+    }
+
+    pub(crate) fn sample_rpf3_with_data() -> Vec<u8> {
+        let mut file = sample_rpf2_with_data();
+        file[0..4].copy_from_slice(&RPF3_MAGIC.to_le_bytes());
+        put_u32(&mut file, 4, 3 * 16);
+        put_u32(&mut file, 0x800, 0);
+        put_u32(&mut file, 0x800 + 16, joaat("hello.txt"));
+        put_u32(&mut file, 0x800 + 32, joaat("tex.wtd"));
+        file
+    }
+
+    pub(crate) fn sample_rpf6_with_data() -> Vec<u8> {
+        let wtd = crate::wtd::tests::sample_wtd();
+        let flags = u32::from_le_bytes(wtd[8..12].try_into().unwrap());
+        let names = b"\0hello.txt\0folder\0tex.wtd\0";
+        let debug_offset = 0x3008u32;
+        let mut entries = vec![0u8; 4 * 20];
+        put_be_u32(&mut entries, 0, 0);
+        put_be_u32(&mut entries, 8, 0x8000_0001);
+        put_be_u32(&mut entries, 12, 2);
+        put_be_u32(&mut entries, 20, joaat("folder"));
+        put_be_u32(&mut entries, 28, 0x8000_0003);
+        put_be_u32(&mut entries, 32, 1);
+        put_be_u32(&mut entries, 40, joaat("tex.wtd"));
+        put_be_u32(&mut entries, 44, wtd.len() as u32);
+        put_be_u32(&mut entries, 48, 0x1000 >> 3);
+        put_be_u32(&mut entries, 52, 0x8000_0000 | flags);
+        put_be_u32(&mut entries, 60, joaat("hello.txt"));
+        put_be_u32(&mut entries, 64, 5);
+        put_be_u32(&mut entries, 68, 0x3000 >> 3);
+        put_be_u32(&mut entries, 72, 0);
+        let mut file = Vec::new();
+        file.extend_from_slice(&RPF6_MAGIC.to_le_bytes());
+        file.extend_from_slice(&4u32.to_be_bytes());
+        file.extend_from_slice(&(debug_offset / 8).to_be_bytes());
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.extend_from_slice(&entries);
+        file.resize(0x1000, 0);
+        file.extend_from_slice(&wtd);
+        file.resize(0x3000, 0);
+        file.extend_from_slice(b"hello");
+        file.resize(debug_offset as usize, 0);
+        for _ in 0..4 {
+            file.extend_from_slice(&u32::MAX.to_be_bytes());
+            file.extend_from_slice(&0u32.to_be_bytes());
+        }
+        file.extend_from_slice(names);
+        file
+    }
+
+    fn parse_any(path: &std::path::Path) -> RpfArchive {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = std::fs::File::open(path).unwrap();
+        let mut head = [0u8; 20];
+        file.read_exact(&mut head).unwrap();
+        let header = parse_header(&head).unwrap();
+        let length = usize::try_from(toc_length(&header).unwrap()).unwrap();
+        let mut toc = vec![0u8; length];
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_exact(&mut toc).unwrap();
+        let debug = if header.version == RPF6_MAGIC && header.debug_offset > 0 {
+            file.seek(SeekFrom::Start(header.debug_offset)).unwrap();
+            let mut debug = Vec::new();
+            file.read_to_end(&mut debug).unwrap();
+            Some(debug)
+        } else {
+            None
+        };
+        parse_with_debug(&toc, debug.as_deref()).unwrap()
+    }
+
+    #[test]
+    fn rewrites_legacy_archives_and_resources() {
+        for version in [RPF2_MAGIC, RPF3_MAGIC, RPF6_MAGIC] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("pack.rpf");
+            let fixture = match version {
+                RPF2_MAGIC => sample_rpf2_with_data(),
+                RPF3_MAGIC => sample_rpf3_with_data(),
+                _ => sample_rpf6_with_data(),
+            };
+            std::fs::write(&source, &fixture).unwrap();
+            let archive = parse_any(&source);
+            assert_eq!(
+                archive.entries[2].name,
+                if version == RPF3_MAGIC {
+                    format!("{:08X}", joaat("tex.wtd"))
+                } else {
+                    "tex.wtd".into()
+                }
+            );
+            let wtd = crate::wtd::tests::sample_wtd();
+            let hello = if version == RPF6_MAGIC { 3 } else { 1 };
+            assert_eq!(extract_entry(&source, &archive.entries[2]), wtd);
+            assert_eq!(extract_entry(&source, &archive.entries[hello]), b"hello");
+
+            let replaced = dir.path().join("replaced.rpf");
+            replace_legacy_entry(
+                &source,
+                &replaced,
+                &archive,
+                hello,
+                LegacyNew::Binary(b"replaced bytes".to_vec()),
+            )
+            .unwrap();
+            let rewritten = parse_any(&replaced);
+            assert_eq!(
+                extract_entry(&replaced, &rewritten.entries[hello]),
+                b"replaced bytes"
+            );
+            assert_eq!(extract_entry(&replaced, &rewritten.entries[2]), wtd);
+
+            let added = dir.path().join("added.rpf");
+            let index = add_legacy_entry(
+                &replaced,
+                &added,
+                &rewritten,
+                0,
+                "added.wtd",
+                LegacyNew::Resource(wtd.clone()),
+            )
+            .unwrap();
+            let with_resource = parse_any(&added);
+            let entry = &with_resource.entries[index];
+            assert!(matches!(entry.kind, RpfEntryKind::Resource { .. }));
+            assert_eq!(extract_entry(&added, entry), wtd);
+
+            let deleted = dir.path().join("deleted.rpf");
+            delete_legacy_entry(&added, &deleted, &with_resource, index).unwrap();
+            let gone = parse_any(&deleted);
+            assert_eq!(gone.entries.len(), with_resource.entries.len() - 1);
+            assert!(!gone.entries.iter().any(|entry| entry.name == "added.wtd"));
+        }
+    }
+
+    #[test]
+    fn legacy_adds_keep_directory_ranges_and_binary_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf6_with_data()).unwrap();
+        let archive = parse_any(&source);
+        assert_eq!(sorted_children(&archive, 1), vec![3]);
+        let destination = dir.path().join("out.rpf");
+        let index = add_legacy_entry(
+            &source,
+            &destination,
+            &archive,
+            1,
+            "inner.bin",
+            LegacyNew::Binary(b"inner".to_vec()),
+        )
+        .unwrap();
+        let rewritten = parse_any(&destination);
+        assert_eq!(sorted_children(&rewritten, 1), vec![3, index]);
+        assert_eq!(
+            extract_entry(&destination, &rewritten.entries[index]),
+            b"inner"
+        );
+        assert_eq!(
+            extract_entry(&destination, &rewritten.entries[2]),
+            crate::wtd::tests::sample_wtd()
+        );
+        assert_eq!(rewritten.entries[2].name, "tex.wtd");
+    }
+
     pub(crate) fn sample_rpf6() -> Vec<u8> {
         // Entry 0 is the root; entry 1 is a folder holding entry 3. The names
         // pool is unordered and the per-entry slots point nowhere: names are
@@ -1903,7 +2881,7 @@ pub(crate) mod tests {
     #[test]
     fn texture_content_is_recognised_from_the_header() {
         assert!(looks_like_texture(b"DDS |"));
-        assert!(looks_like_texture(b"RSC5\x00\x00\x00\x00"));
+        assert!(looks_like_texture(&0x0543_5352u32.to_le_bytes()));
         assert!(looks_like_texture(b"RSC7\x00\x00\x00\x00"));
         assert!(!looks_like_texture(b"RSC8\x00\x00\x00\x00"));
         assert!(!looks_like_texture(b"hello"));
@@ -2271,10 +3249,13 @@ pub(crate) mod tests {
         use std::io::{Read as _, Seek as _, SeekFrom};
         let spec = entry.extract_spec().unwrap();
         let mut file = std::fs::File::open(path).unwrap();
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic).unwrap();
+        let version = u32::from_le_bytes(magic);
         file.seek(SeekFrom::Start(spec.offset)).unwrap();
         let mut stored = vec![0u8; spec.stored_size as usize];
         file.read_exact(&mut stored).unwrap();
-        prepare_extracted(&spec, &stored, RPF7_MAGIC).unwrap()
+        prepare_extracted(&spec, &stored, version).unwrap()
     }
 
     #[test]
@@ -2338,6 +3319,83 @@ pub(crate) mod tests {
         assert_eq!(
             extract_entry(&destination, &rewritten.entries[4]),
             b"compressed data"
+        );
+    }
+
+    #[test]
+    fn adds_a_resource_file_to_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let archive = parse(&sample_rpf()).unwrap();
+        let destination = dir.path().join("out.rpf");
+        let resource = crate::ytd::tests::sample_ytd_two_textures();
+        let index = add_rpf7_resource(
+            &source,
+            &destination,
+            &archive,
+            0,
+            "added.ytd",
+            resource.clone(),
+        )
+        .unwrap();
+
+        let rewritten = parse_file(&destination).unwrap();
+        let entry = &rewritten.entries[index];
+        assert_eq!(entry.name, "added.ytd");
+        assert!(matches!(
+            entry.kind,
+            RpfEntryKind::Resource { packed_size: 0, .. }
+        ));
+        assert_eq!(entry.size(), Some(2560));
+        assert_eq!(extract_entry(&destination, entry), resource);
+        assert_eq!(extract_entry(&destination, &rewritten.entries[2]), b"hello");
+    }
+
+    #[test]
+    fn adding_a_resource_refuses_invalid_and_duplicate_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let archive = parse(&sample_rpf()).unwrap();
+        let destination = dir.path().join("out.rpf");
+        assert!(
+            add_rpf7_resource(
+                &source,
+                &destination,
+                &archive,
+                0,
+                "bad.ytd",
+                b"not a resource".to_vec(),
+            )
+            .is_err()
+        );
+        let mut truncated = crate::ytd::tests::sample_ytd(false);
+        truncated.pop();
+        assert!(
+            add_rpf7_resource(&source, &destination, &archive, 0, "bad.ytd", truncated,).is_err()
+        );
+        assert!(
+            add_rpf7_resource(
+                &source,
+                &destination,
+                &archive,
+                0,
+                "tex.ytd",
+                crate::ytd::tests::sample_ytd(false),
+            )
+            .is_err()
+        );
+        assert!(
+            add_rpf7_resource(
+                &source,
+                &destination,
+                &archive,
+                2,
+                "file.ytd",
+                crate::ytd::tests::sample_ytd(false),
+            )
+            .is_err()
         );
     }
 

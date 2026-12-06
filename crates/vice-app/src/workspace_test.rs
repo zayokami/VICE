@@ -2280,6 +2280,228 @@ fn adding_a_file_to_the_archive_keeps_a_backup(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn adding_a_resource_file_keeps_a_backup_and_previews(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let resource = crate::ytd::tests::sample_ytd_two_textures();
+    let source = temp.path().join("added.ytd");
+    fs::write(&source, &resource).unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+
+    let archive_path = temp.path().join("demo/assets/pack.rpf");
+    assert!(archive_path.with_file_name("pack.rpf.vice.bak").is_file());
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    let added = archive
+        .entries
+        .iter()
+        .find(|entry| entry.name == "added.ytd")
+        .expect("the added resource");
+    assert!(matches!(
+        added.kind,
+        crate::rpf::RpfEntryKind::Resource { packed_size: 0, .. }
+    ));
+    assert_eq!(added.size(), Some(2560));
+
+    view.update(|window, cx| window.render_frame(cx));
+    let row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        surface
+            .visible
+            .iter()
+            .position(|index| archive.entries[*index].name == "added.ytd")
+            .expect("the added row")
+    });
+    view.update(|window, cx| window.click(("rpf-row", row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-preview-texture", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .rpf
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .expect("the added resource preview");
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert_eq!(preview.textures.len(), 2);
+        assert!(preview.image.is_some());
+    });
+}
+
+fn archive_entry_bytes(path: &Path, entry: &crate::rpf::RpfEntry, version: u32) -> Vec<u8> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let spec = entry.extract_spec().unwrap();
+    let mut file = fs::File::open(path).unwrap();
+    file.seek(SeekFrom::Start(spec.offset)).unwrap();
+    let mut stored = vec![0u8; spec.stored_size as usize];
+    file.read_exact(&mut stored).unwrap();
+    crate::rpf::prepare_extracted(&spec, &stored, version).unwrap()
+}
+
+#[gpui_kit::test]
+fn writes_a_gta_iv_archive_with_wtd_resources(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/gtiv.rpf"),
+        crate::rpf::tests::sample_rpf2_with_data(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/gtiv.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    // Add a standalone WTD as a resource entry.
+    let wtd = crate::wtd::tests::sample_wtd();
+    let source = temp.path().join("added.wtd");
+    fs::write(&source, &wtd).unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+
+    let archive_path = temp.path().join("demo/assets/gtiv.rpf");
+    assert!(archive_path.with_file_name("gtiv.rpf.vice.bak").is_file());
+    let archive = crate::rpf::parse_any_file(&archive_path).unwrap();
+    let added = archive
+        .entries
+        .iter()
+        .find(|entry| entry.name == "added.wtd")
+        .expect("the added resource");
+    assert!(matches!(
+        added.kind,
+        crate::rpf::RpfEntryKind::Resource { .. }
+    ));
+    assert_eq!(
+        archive_entry_bytes(&archive_path, added, archive.header.version),
+        wtd
+    );
+
+    // Rebuild the existing tex.wtd from a DDS.
+    view.update(|window, cx| window.render_frame(cx));
+    let row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        surface
+            .visible
+            .iter()
+            .position(|index| archive.entries[*index].name == "tex.wtd")
+            .expect("the texture row")
+    });
+    view.update(|window, cx| window.click(("rpf-row", row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    let dds = temp.path().join("replacement.dds");
+    fs::write(&dds, crate::texture::sample_dxt1()).unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![dds.clone()]));
+    cx.run_until_parked();
+
+    let archive = crate::rpf::parse_any_file(&archive_path).unwrap();
+    let entry = archive
+        .entries
+        .iter()
+        .find(|entry| entry.name == "tex.wtd")
+        .expect("the replaced resource");
+    let resource = archive_entry_bytes(&archive_path, entry, archive.header.version);
+    let dictionary = crate::wtd::parse(&resource).unwrap();
+    assert_eq!(dictionary.textures.len(), 1);
+    assert_eq!(dictionary.textures[0].name, "tex");
+    assert_eq!(
+        (dictionary.textures[0].width, dictionary.textures[0].height),
+        (4, 4)
+    );
+}
+
+#[gpui_kit::test]
+fn writes_a_red_dead_redemption_archive_with_wtd_resources(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/rdr.rpf"),
+        crate::rpf::tests::sample_rpf6_with_data(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/rdr.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let wtd = crate::wtd::tests::sample_wtd();
+    let source = temp.path().join("added.wtd");
+    fs::write(&source, &wtd).unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+
+    let archive_path = temp.path().join("demo/assets/rdr.rpf");
+    let archive = crate::rpf::parse_any_file(&archive_path).unwrap();
+    let added = archive
+        .entries
+        .iter()
+        .find(|entry| entry.name == "added.wtd")
+        .expect("the added resource");
+    assert!(matches!(
+        added.kind,
+        crate::rpf::RpfEntryKind::Resource { .. }
+    ));
+    assert_eq!(
+        archive_entry_bytes(&archive_path, added, archive.header.version),
+        wtd
+    );
+    assert_eq!(
+        archive_entry_bytes(&archive_path, &archive.entries[2], archive.header.version,),
+        crate::wtd::tests::sample_wtd()
+    );
+}
+
+#[gpui_kit::test]
 fn selecting_a_gta_iv_rpf_opens_its_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

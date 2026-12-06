@@ -470,7 +470,12 @@ fn decode_archive_texture(
         Some("wtd") => "wtd",
         Some(_) => return Err("unsupported texture".to_owned()),
         None if bytes.starts_with(b"DDS ") => "dds",
-        None if bytes.starts_with(b"RSC5") => "wtd",
+        None if bytes
+            .get(..4)
+            .is_some_and(|magic| u32::from_le_bytes(magic.try_into().unwrap()) == 0x0543_5352) =>
+        {
+            "wtd"
+        }
         None if bytes.starts_with(b"RSC7") => "ytd",
         None => return Err("the entry is not a texture".to_owned()),
     };
@@ -525,6 +530,7 @@ fn reason_text(reason: &str) -> String {
         "the resource body size does not match its header" => t("rpf.reason_resource_body"),
         "the resource version does not match its flags" => t("rpf.reason_resource_version"),
         "the resource is too large to replace yet" => t("rpf.reason_resource_too_large"),
+        "the resource is too large to add yet" => t("rpf.reason_resource_add_too_large"),
         "a file with this name already exists" => t("texture.convert_exists"),
         "the file is not a DDS texture" => t("texture.reason_not_dds"),
         "the DDS header is invalid" => t("texture.reason_dds_header"),
@@ -536,6 +542,10 @@ fn reason_text(reason: &str) -> String {
         "the texture is too large" => t("texture.reason_too_large"),
         "this DDS format is not supported in a WTD" => t("texture.reason_wtd_format"),
         "only .ytd resources can be rebuilt from a DDS" => t("rpf.reason_resource_dds"),
+        "only .wtd resources can be rebuilt from a DDS" => t("rpf.reason_resource_wtd_dds"),
+        "the replacement is not an RSC5 resource file" => t("rpf.reason_resource_rsc5"),
+        "this entry cannot be replaced" => t("rpf.reason_entry_type"),
+        "the entry type does not match the replacement" => t("rpf.reason_entry_type"),
         "the conversion failed" => t("texture.reason_failed"),
         "the destination must differ from the source archive" => t("rpf.reason_same_path"),
         other => other.to_owned(),
@@ -1309,7 +1319,7 @@ fn remove_old_backup(backup: &Path) -> Result<(), String> {
     if !backup.is_file() {
         return Ok(());
     }
-    rpf::parse_file(backup).map_err(|reason| {
+    rpf::parse_any_file(backup).map_err(|reason| {
         format!(
             "{} already exists and is not a VICE backup ({reason})",
             backup.display()
@@ -1335,7 +1345,7 @@ fn replace_archive_on_disk(
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    let archive = rpf::parse_file(path)?;
+    let archive = rpf::parse_any_file(path)?;
     let entry = archive
         .entries
         .get(entry_index)
@@ -1343,7 +1353,7 @@ fn replace_archive_on_disk(
     if entry.name != expected_name {
         return Err("the archive changed while replacing".into());
     }
-    // A DDS chosen for a YTD resource is converted before the rewrite; other
+    // A DDS chosen for a resource is converted before the rewrite; other
     // entry types still take the chosen file's bytes verbatim.
     let bytes =
         if matches!(entry.kind, rpf::RpfEntryKind::Resource { .. }) && bytes.starts_with(b"DDS ") {
@@ -1351,15 +1361,22 @@ fn replace_archive_on_disk(
                 .extension()
                 .and_then(|extension| extension.to_str())
                 .unwrap_or_default();
-            if !extension.eq_ignore_ascii_case("ytd") {
-                return Err("only .ytd resources can be rebuilt from a DDS".into());
-            }
             let name = Path::new(expected_name)
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("texture");
             let dds = texture::parse_dds_texture(&bytes)?;
-            ytd::build_from_dds(&dds, name)?
+            if archive.header.version == rpf::RPF7_MAGIC {
+                if !extension.eq_ignore_ascii_case("ytd") {
+                    return Err("only .ytd resources can be rebuilt from a DDS".into());
+                }
+                ytd::build_from_dds(&dds, name)?
+            } else {
+                if !extension.eq_ignore_ascii_case("wtd") {
+                    return Err("only .wtd resources can be rebuilt from a DDS".into());
+                }
+                wtd::build_from_dds(&dds, name)?
+            }
         } else {
             bytes
         };
@@ -1368,24 +1385,28 @@ fn replace_archive_on_disk(
         .prefix(".vice-rpf-")
         .tempfile_in(parent)
         .map_err(|error| error.to_string())?;
-    match entry.kind {
-        rpf::RpfEntryKind::Binary {
-            encrypted: false, ..
-        } => rpf::replace_rpf7_entry(path, temp.path(), &archive, entry_index, &bytes)?,
-        rpf::RpfEntryKind::Resource { .. } => {
-            rpf::replace_rpf7_resource(path, temp.path(), &archive, entry_index, &bytes)?
+    if archive.header.version == rpf::RPF7_MAGIC {
+        match entry.kind {
+            rpf::RpfEntryKind::Binary {
+                encrypted: false, ..
+            } => rpf::replace_rpf7_entry(path, temp.path(), &archive, entry_index, &bytes)?,
+            rpf::RpfEntryKind::Resource { .. } => {
+                rpf::replace_rpf7_resource(path, temp.path(), &archive, entry_index, &bytes)?
+            }
+            _ => return Err("this entry cannot be replaced".into()),
         }
-        _ => {
-            return Err(
-                "only binary and resource entries in unencrypted RPF7 archives can be replaced"
-                    .into(),
-            );
-        }
+    } else {
+        let replacement = match entry.kind {
+            rpf::RpfEntryKind::Binary { .. } => rpf::LegacyNew::Binary(bytes.clone()),
+            rpf::RpfEntryKind::Resource { .. } => rpf::LegacyNew::Resource(bytes.clone()),
+            _ => return Err("this entry cannot be replaced".into()),
+        };
+        rpf::replace_legacy_entry(path, temp.path(), &archive, entry_index, replacement)?;
     }
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    let verified = rpf::parse_file(temp.path())?;
+    let verified = rpf::parse_any_file(temp.path())?;
     rpf::validate_data_ranges(temp.path(), &verified)?;
     let check = verified
         .entries
@@ -1470,7 +1491,7 @@ fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), Stri
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
 
-    let parsed = rpf::parse_file(temp.path())?;
+    let parsed = rpf::parse_any_file(temp.path())?;
     rpf::validate_data_ranges(temp.path(), &parsed)?;
     let backup = archive_backup_path(path);
     remove_old_backup(&backup)?;
@@ -1504,7 +1525,7 @@ fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), Stri
 
 #[cfg(not(windows))]
 fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
-    let parsed = rpf::parse_file(temp.path())?;
+    let parsed = rpf::parse_any_file(temp.path())?;
     rpf::validate_data_ranges(temp.path(), &parsed)?;
     let backup = archive_backup_path(path);
     remove_old_backup(&backup)?;
@@ -5131,7 +5152,7 @@ impl Shell {
         let Some(archive) = &surface.archive else {
             return;
         };
-        if archive.header.version != rpf::RPF7_MAGIC || !rpf::is_readable(&archive.header) {
+        if !rpf::is_writable(&archive.header) {
             self.feedback = Feedback::error(t("rpf.edit_unsupported"));
             cx.notify();
             return;
@@ -5275,7 +5296,7 @@ impl Shell {
                 if cancel.is_cancelled() {
                     return Err("cancelled".into());
                 }
-                let parsed = rpf::parse_file(&disk_path)?;
+                let parsed = rpf::parse_any_file(&disk_path)?;
                 let current = parsed
                     .entries
                     .get(entry)
@@ -5288,8 +5309,12 @@ impl Shell {
                     .prefix(".vice-rpf-")
                     .tempfile_in(parent)
                     .map_err(|error| error.to_string())?;
-                rpf::delete_rpf7_entry(&disk_path, temp.path(), &parsed, entry)?;
-                let verified = rpf::parse_file(temp.path())?;
+                if parsed.header.version == rpf::RPF7_MAGIC {
+                    rpf::delete_rpf7_entry(&disk_path, temp.path(), &parsed, entry)?;
+                } else {
+                    rpf::delete_legacy_entry(&disk_path, temp.path(), &parsed, entry)?;
+                }
+                let verified = rpf::parse_any_file(temp.path())?;
                 if verified.entries.len() >= parsed.entries.len() {
                     return Err("the rewritten archive did not verify".into());
                 }
@@ -6941,8 +6966,7 @@ impl Shell {
         let Some(entry) = archive.entries.get(entry_index) else {
             return;
         };
-        let supported = archive.header.version == rpf::RPF7_MAGIC
-            && rpf::is_readable(&archive.header)
+        let supported = rpf::is_writable(&archive.header)
             && matches!(
                 entry.kind,
                 rpf::RpfEntryKind::Binary {
@@ -7064,7 +7088,7 @@ impl Shell {
         let Some(archive) = &surface.archive else {
             return;
         };
-        if archive.header.version != rpf::RPF7_MAGIC || !rpf::is_readable(&archive.header) {
+        if !rpf::is_writable(&archive.header) {
             self.feedback = Feedback::error(t("rpf.edit_unsupported"));
             cx.notify();
             return;
@@ -7138,23 +7162,84 @@ impl Shell {
                             }
                             let bytes =
                                 std::fs::read(&source_file).map_err(|error| error.to_string())?;
-                            let parsed = rpf::parse_file(&job_path_for_job)?;
+                            let parsed = rpf::parse_any_file(&job_path_for_job)?;
+                            let resource = if parsed.header.version == rpf::RPF7_MAGIC {
+                                bytes.starts_with(b"RSC7")
+                            } else {
+                                rpf::rsc5_parts(&bytes).is_ok()
+                            };
+                            let expected_resource = resource.then(|| bytes.clone());
+                            let expected_len = bytes.len() as u32;
                             let folder =
                                 job_path_for_job.parent().unwrap_or_else(|| Path::new("."));
                             let temp = tempfile::Builder::new()
                                 .prefix(".vice-rpf-")
                                 .tempfile_in(folder)
                                 .map_err(|error| error.to_string())?;
-                            rpf::add_rpf7_file(
-                                &job_path_for_job,
-                                temp.path(),
-                                &parsed,
-                                parent,
-                                &job_name,
-                                bytes,
-                            )?;
-                            let verified = rpf::parse_file(temp.path())?;
+                            let new_index = if parsed.header.version == rpf::RPF7_MAGIC {
+                                if resource {
+                                    rpf::add_rpf7_resource(
+                                        &job_path_for_job,
+                                        temp.path(),
+                                        &parsed,
+                                        parent,
+                                        &job_name,
+                                        bytes,
+                                    )?
+                                } else {
+                                    rpf::add_rpf7_file(
+                                        &job_path_for_job,
+                                        temp.path(),
+                                        &parsed,
+                                        parent,
+                                        &job_name,
+                                        bytes,
+                                    )?
+                                }
+                            } else {
+                                let entry = if resource {
+                                    rpf::LegacyNew::Resource(bytes)
+                                } else {
+                                    rpf::LegacyNew::Binary(bytes)
+                                };
+                                rpf::add_legacy_entry(
+                                    &job_path_for_job,
+                                    temp.path(),
+                                    &parsed,
+                                    parent,
+                                    &job_name,
+                                    entry,
+                                )?
+                            };
+                            let verified = rpf::parse_any_file(temp.path())?;
                             if verified.entries.len() != parsed.entries.len() + 1 {
+                                return Err("the rewritten archive did not verify".into());
+                            }
+                            let entry = verified
+                                .entries
+                                .get(new_index)
+                                .ok_or_else(|| "the rewritten entry is missing".to_owned())?;
+                            if let Some(expected) = expected_resource {
+                                if !matches!(entry.kind, rpf::RpfEntryKind::Resource { .. }) {
+                                    return Err("the rewritten archive did not verify".into());
+                                }
+                                let spec = entry
+                                    .extract_spec()
+                                    .ok_or_else(|| "the rewritten entry is missing".to_owned())?;
+                                let stored = read_file_range(
+                                    temp.path(),
+                                    spec.offset,
+                                    spec.stored_size as usize,
+                                )?;
+                                let extracted = rpf::prepare_extracted(
+                                    &spec,
+                                    &stored,
+                                    verified.header.version,
+                                )?;
+                                if extracted != expected {
+                                    return Err("the rewritten archive did not verify".into());
+                                }
+                            } else if entry.size() != Some(expected_len) {
                                 return Err("the rewritten archive did not verify".into());
                             }
                             commit_archive(temp, &job_path_for_job)
@@ -7222,7 +7307,7 @@ impl Shell {
         if !self.begin_archive_write(&disk_path, cx) {
             return;
         }
-        if let Err(error) = rpf::parse_file(&backup) {
+        if let Err(error) = rpf::parse_any_file(&backup) {
             self.end_archive_write(&disk_path);
             self.feedback =
                 Feedback::error(tf("rpf.restore_failed", &[("reason", error.as_str())]));
