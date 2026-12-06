@@ -3,6 +3,7 @@
 mod battle_eye;
 mod browser;
 mod checksum;
+mod conflicts;
 mod crash;
 mod dead_hand;
 mod editor;

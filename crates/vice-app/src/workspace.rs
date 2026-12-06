@@ -1,6 +1,7 @@
 use crate::{
     browser::{Checksum, Directory, SortColumn, SortDirection, TreeRow, TreeRowKind},
     checksum::{Comparison, compare},
+    conflicts::{ConflictRow, ConflictState},
     hashgen::{Algorithm as HashAlgorithm, Format as HashFormat},
     hex::{self, ROW_BYTES, Signature},
     i18n::{t, tf},
@@ -896,6 +897,13 @@ impl Shell {
                         t("search.open"),
                         cx,
                         |shell, window, cx| shell.open_search(window, cx),
+                    ))
+                    .child(utility(
+                        "conflicts",
+                        IconName::TriangleAlert,
+                        t("conflicts.open"),
+                        cx,
+                        |shell, window, cx| shell.open_conflicts(window, cx),
                     ))
                     .child(utility(
                         "checksum-report",
@@ -2114,6 +2122,244 @@ impl Shell {
             .child(body)
     }
 
+    fn conflicts_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(view) = &self.conflicts else {
+            return div();
+        };
+        let failed = matches!(view.state, ConflictState::Failed(_));
+        let message = match &view.state {
+            ConflictState::Loading(_) => t("conflicts.reading"),
+            ConflictState::Computing(_) => t("conflicts.grouping"),
+            ConflictState::Failed(reason) => tf("conflicts.failed", &[("reason", reason)]),
+            ConflictState::Ready(report) => {
+                if report.rows.is_empty() {
+                    t("conflicts.none")
+                } else {
+                    tf(
+                        "conflicts.summary",
+                        &[
+                            ("groups", &report.groups.len().to_string()),
+                            ("files", &report.files.to_string()),
+                            ("entries", &report.archive_entries.to_string()),
+                        ],
+                    )
+                }
+            }
+        };
+        let mut summary = div()
+            .id("conflicts-summary")
+            .debug_selector(|| "conflicts-summary".into())
+            .role(if failed { Role::Alert } else { Role::Status })
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(28.))
+            .px(px(size::PANE_X))
+            .border_b_1()
+            .border_color(ink.line)
+            .text_size(px(size::META))
+            .text_color(if failed { ink.error } else { ink.quiet })
+            .child(message);
+        if let ConflictState::Ready(report) = &view.state {
+            if report.truncated {
+                summary = summary.child(
+                    div()
+                        .text_color(ink.warning)
+                        .child(t("conflicts.truncated")),
+                );
+            }
+            if report.skipped_archives > 0 {
+                summary = summary.child(div().text_color(ink.warning).child(tf(
+                    "conflicts.skipped",
+                    &[("count", &report.skipped_archives.to_string())],
+                )));
+            }
+        }
+        if failed {
+            summary = summary.child(command(
+                "conflicts-retry",
+                IconName::RefreshCw,
+                t("assets.retry"),
+                cx,
+                |shell, _, cx| shell.retry_conflicts(cx),
+            ));
+        }
+        let rows = match &view.state {
+            ConflictState::Ready(report) if !report.rows.is_empty() => Some(
+                uniform_list(
+                    "conflict-rows",
+                    report.rows.len(),
+                    cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|index| shell.conflict_row(index, ink, cx))
+                            .collect()
+                    }),
+                )
+                .track_scroll(&view.scroll)
+                .w_full()
+                .flex_1()
+                .min_h_0(),
+            ),
+            _ => None,
+        };
+        panel(ink)
+            .bg(ink.canvas)
+            .debug_selector(|| "conflicts-view".into())
+            .child(
+                bar(ink)
+                    .on_action(cx.listener(|shell, _: &Escape, window, cx| {
+                        shell.close_conflicts(window, cx)
+                    }))
+                    .child(icon(IconName::TriangleAlert, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(t("conflicts.open")),
+                    )
+                    .child(div().flex_1())
+                    .child(utility(
+                        "conflicts-close",
+                        IconName::Close,
+                        t("conflicts.close"),
+                        cx,
+                        |shell, window, cx| shell.close_conflicts(window, cx),
+                    )),
+            )
+            .child(summary)
+            .child(
+                div()
+                    .id("conflicts-focus")
+                    .test_support()
+                    .role(Role::ListBox)
+                    .aria_label(t("conflicts.open"))
+                    .track_focus(&view.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            shell.close_conflicts(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .children(rows),
+            )
+    }
+
+    fn conflict_row(&self, index: usize, ink: Ink, cx: &Context<Self>) -> AnyElement {
+        let Some(view) = &self.conflicts else {
+            return div().into_any_element();
+        };
+        let ConflictState::Ready(report) = &view.state else {
+            return div().into_any_element();
+        };
+        let Some(row) = report.rows.get(index) else {
+            return div().into_any_element();
+        };
+        match row {
+            ConflictRow::Group(group) => {
+                let Some(group) = report.groups.get(*group) else {
+                    return div().into_any_element();
+                };
+                let count = group.locations.len();
+                div()
+                    .id(("conflict-group", index))
+                    .w_full()
+                    .h(px(row_height(self.prefs.compact)))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(size::PANE_X))
+                    .border_t_1()
+                    .border_color(ink.line)
+                    .child(icon(IconName::TriangleAlert, size::ICON_SMALL, ink.warning))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(group.name.clone()),
+                    )
+                    .child(
+                        meta(tf(
+                            if count == 1 {
+                                "conflicts.count_one"
+                            } else {
+                                "conflicts.count_many"
+                            },
+                            &[("count", &count.to_string())],
+                        ))
+                        .flex_none()
+                        .text_color(ink.warning),
+                    )
+                    .into_any_element()
+            }
+            ConflictRow::Location { group, location } => {
+                let Some(entry) = report
+                    .groups
+                    .get(*group)
+                    .and_then(|group| group.locations.get(*location))
+                else {
+                    return div().into_any_element();
+                };
+                let context = match &entry.archive {
+                    Some(archive) => format!(
+                        "{} · {}",
+                        archive.display(),
+                        entry.display.trim_start_matches('/')
+                    ),
+                    None => entry
+                        .path
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_else(|| t("rpf.root")),
+                };
+                let glyph = if entry.archive.is_some() {
+                    IconName::FileArchive
+                } else {
+                    IconName::File
+                };
+                let group = *group;
+                let location = *location;
+                div()
+                    .id(("conflict-location", index))
+                    .test_support()
+                    .w_full()
+                    .h(px(row_height(self.prefs.compact)))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(size::PANE_X + 16.))
+                    .pr(px(size::PANE_X))
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(ink.hover))
+                    .child(icon(glyph, size::ICON_SMALL, ink.quiet))
+                    .child(meta(context).min_w_0().flex_1().truncate())
+                    .child(
+                        meta(bytes(entry.size))
+                            .w(px(SIZE_COLUMN))
+                            .flex_none()
+                            .text_right(),
+                    )
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.open_conflict_location(group, location, window, cx);
+                    }))
+                    .into_any_element()
+            }
+        }
+    }
+
     fn report_row(&self, index: usize, ink: Ink) -> AnyElement {
         let Some(report) = &self.report else {
             return div().into_any_element();
@@ -2486,7 +2732,7 @@ impl Shell {
                     rpf::RpfEntryKind::Binary {
                         encrypted: false,
                         ..
-                    }
+                    } | rpf::RpfEntryKind::Resource { .. }
                 );
                 if replaceable {
                     panel = panel.child(
@@ -5112,6 +5358,10 @@ impl Shell {
             _ if self.search.is_some() => (
                 "centre-search",
                 self.search_view(ink, cx).into_any_element(),
+            ),
+            _ if self.conflicts.is_some() => (
+                "centre-conflicts",
+                self.conflicts_view(ink, cx).into_any_element(),
             ),
             _ if self.report.is_some() => (
                 "centre-report",

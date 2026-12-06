@@ -1227,6 +1227,67 @@ pub fn replace_rpf7_entry(
     )
 }
 
+/// Rebuilds an unencrypted RPF7 archive, replacing one resource entry with a
+/// standalone RSC7 file. The file is stored uncompressed with its own header,
+/// and the entry's system and graphics flags are taken from that header.
+pub fn replace_rpf7_resource(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    entry_index: usize,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if !matches!(archive.header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
+        return Err("the archive table of contents is encrypted".into());
+    }
+    match archive.entries.get(entry_index).map(|entry| entry.kind) {
+        Some(RpfEntryKind::Resource { .. }) => {}
+        Some(_) => return Err("only resource entries can be replaced this way".into()),
+        None => return Err("the entry index is out of range".into()),
+    }
+    let (system_flags, graphics_flags, body) = rsc7_parts(bytes)?;
+    let expected = resource_size_from_flags(system_flags)
+        .checked_add(resource_size_from_flags(graphics_flags))
+        .ok_or_else(|| "the resource is too large".to_owned())?;
+    if body.len() as u64 != expected {
+        return Err("the resource body size does not match its header".into());
+    }
+    if bytes.len() > 0x00FF_FFFF {
+        return Err("the resource is too large to replace yet".into());
+    }
+    let (names, mut plans) = plan_from_archive(source, archive)?;
+    plans[entry_index].kind = PlanKind::Resource {
+        packed_size: 0,
+        system_flags,
+        graphics_flags,
+        offset_flag: true,
+    };
+    plans[entry_index].data = PlanData::New(bytes.to_vec());
+    write_rpf7_plan(
+        source,
+        destination,
+        archive.header.encryption,
+        &names,
+        &plans,
+    )
+}
+
+/// Splits a standalone RSC7 file into its flags and body, rejecting headers
+/// whose version does not match the page flags.
+fn rsc7_parts(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
+    if bytes.len() < 16 || &bytes[..4] != b"RSC7" {
+        return Err("the replacement is not an RSC7 resource file".into());
+    }
+    let version = u32_at(bytes, 4);
+    let system_flags = u32_at(bytes, 8);
+    let graphics_flags = u32_at(bytes, 12);
+    let expected_version = ((system_flags >> 28) << 4) | ((graphics_flags >> 28) & 0xF);
+    if version != expected_version {
+        return Err("the resource version does not match its flags".into());
+    }
+    Ok((system_flags, graphics_flags, &bytes[16..]))
+}
+
 /// Removes one entry, or a directory and its whole subtree, and rebuilds the
 /// archive. Names are left in the name pool even when unused.
 pub fn delete_rpf7_entry(
@@ -1687,6 +1748,27 @@ pub(crate) mod tests {
         file
     }
 
+    /// `sample_rpf` with its texture entry stored as an uncompressed GTA V
+    /// resource whose bytes are a complete standalone YTD.
+    pub(crate) fn sample_rpf_with_resource() -> Vec<u8> {
+        let mut file = sample_rpf();
+        let ytd = crate::ytd::tests::sample_ytd(false);
+        // Entry 3 (tex.ytd): uncompressed resource at block 4. Its record
+        // starts after the 16-byte header and three 16-byte entries.
+        put_u16(&mut file, 64, 18);
+        file[66] = 0;
+        file[67] = 0;
+        file[68] = 0;
+        file[69] = 4;
+        file[70] = 0;
+        file[71] = 0x80;
+        file[72..76].copy_from_slice(&ytd[8..12]);
+        file[76..80].copy_from_slice(&ytd[12..16]);
+        file.resize(512 * 4, 0);
+        file.extend_from_slice(&ytd);
+        file
+    }
+
     #[test]
     fn parses_names_sizes_and_the_directory_tree() {
         let archive = parse(&sample_rpf()).unwrap();
@@ -2119,6 +2201,70 @@ pub(crate) mod tests {
                 assert_eq!(offset % 512, 0);
             }
         }
+    }
+
+    #[test]
+    fn replaces_a_resource_entry_with_a_standalone_rsc7_file() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf_with_resource()).unwrap();
+        let original = parse_file(&source).unwrap();
+        assert!(matches!(
+            original.entries[3].kind,
+            RpfEntryKind::Resource { packed_size: 0, .. }
+        ));
+        assert_eq!(original.entries[3].size(), Some(2560));
+        let replacement = crate::ytd::tests::sample_ytd_two_textures();
+        let destination = dir.path().join("out.rpf");
+        replace_rpf7_resource(&source, &destination, &original, 3, &replacement).unwrap();
+
+        let rewritten = parse_file(&destination).unwrap();
+        let entry = &rewritten.entries[3];
+        assert_eq!(entry.name, "tex.ytd");
+        assert!(matches!(
+            entry.kind,
+            RpfEntryKind::Resource { packed_size: 0, .. }
+        ));
+        assert_eq!(entry.size(), Some(2560));
+        let spec = entry.extract_spec().unwrap();
+        let mut file = std::fs::File::open(&destination).unwrap();
+        let mut stored = vec![0u8; spec.stored_size as usize];
+        file.seek(SeekFrom::Start(spec.offset)).unwrap();
+        file.read_exact(&mut stored).unwrap();
+        assert_eq!(
+            prepare_extracted(&spec, &stored, rewritten.header.version).unwrap(),
+            replacement
+        );
+        // The binary and compressed entries are untouched.
+        assert_eq!(extract_entry(&destination, &rewritten.entries[2]), b"hello");
+        assert_eq!(
+            extract_entry(&destination, &rewritten.entries[4]),
+            b"compressed data"
+        );
+    }
+
+    #[test]
+    fn resource_replacement_rejects_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf_with_resource()).unwrap();
+        let archive = parse_file(&source).unwrap();
+        let destination = dir.path().join("out.rpf");
+        assert!(
+            replace_rpf7_resource(&source, &destination, &archive, 3, b"not a resource").is_err()
+        );
+
+        let mut truncated = crate::ytd::tests::sample_ytd(false);
+        truncated.pop();
+        assert!(replace_rpf7_resource(&source, &destination, &archive, 3, &truncated).is_err());
+
+        let mut wrong_version = crate::ytd::tests::sample_ytd(false);
+        wrong_version[4..8].copy_from_slice(&12u32.to_le_bytes());
+        assert!(replace_rpf7_resource(&source, &destination, &archive, 3, &wrong_version).is_err());
+
+        assert!(replace_rpf7_resource(&source, &destination, &archive, 2, b"RSC7").is_err());
     }
 
     fn extract_entry(path: &std::path::Path, entry: &RpfEntry) -> Vec<u8> {

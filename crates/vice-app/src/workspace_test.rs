@@ -1531,6 +1531,90 @@ fn archive_preview_lists_dictionary_textures(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn conflict_inspector_lists_duplicate_names(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::create_dir_all(temp.path().join("demo/mods/a")).unwrap();
+    fs::create_dir_all(temp.path().join("demo/mods/b")).unwrap();
+    fs::write(temp.path().join("demo/mods/a/vehicles.meta"), b"one").unwrap();
+    fs::write(temp.path().join("demo/mods/b/vehicles.meta"), b"two").unwrap();
+    fs::write(temp.path().join("demo/hello.txt"), b"hello").unwrap();
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.click("conflicts", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("conflicts-view").is_some());
+
+    let (names, project_row, archive_row) = cx.read(|cx| {
+        let shell = shell.read(cx);
+        let view = shell.conflicts.as_ref().expect("the conflict inspector");
+        let crate::conflicts::ConflictState::Ready(report) = &view.state else {
+            panic!("the conflict report should be ready");
+        };
+        let names = report
+            .groups
+            .iter()
+            .map(|group| group.name.clone())
+            .collect::<Vec<_>>();
+        let mut project_row = None;
+        let mut archive_row = None;
+        for (index, row) in report.rows.iter().enumerate() {
+            let crate::conflicts::ConflictRow::Location { group, location } = row else {
+                continue;
+            };
+            if report.groups[*group].name == "hello.txt" {
+                if report.groups[*group].locations[*location].archive.is_none() {
+                    project_row = Some(index);
+                } else {
+                    archive_row = Some(index);
+                }
+            }
+        }
+        (
+            names,
+            project_row.expect("a project location"),
+            archive_row.expect("an archive location"),
+        )
+    });
+    assert!(names.iter().any(|name| name == "vehicles.meta"));
+    assert!(names.iter().any(|name| name == "hello.txt"));
+
+    view.update(|window, cx| window.click(("conflict-location", project_row), cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert_eq!(
+            shell.read(cx).browser.selected.as_deref(),
+            Some(Path::new("hello.txt"))
+        );
+        assert!(shell.read(cx).conflicts.is_none());
+    });
+
+    // Open the report again and reveal the copy inside the archive.
+    cx.update_window(handle, |_, window, cx| window.click("conflicts", cx))
+        .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("conflict-location", archive_row), cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        let surface = shell.rpf.as_ref().expect("the archive surface");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        let selected = surface.lead_entry().expect("the selected entry");
+        assert_eq!(archive.entries[selected].name, "hello.txt");
+    });
+}
+
+#[gpui_kit::test]
 fn hash_generator_hashes_with_both_algorithms(cx: &mut TestAppContext) {
     use crate::hashgen::{Algorithm, Format};
 
@@ -1882,6 +1966,82 @@ fn replacing_an_archive_entry_keeps_a_backup_and_can_be_restored(cx: &mut TestAp
         crate::rpf::tests::sample_rpf()
     );
     assert!(!backup.exists());
+}
+
+#[gpui_kit::test]
+fn replacing_an_archive_resource_keeps_a_backup_and_previews(cx: &mut TestAppContext) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf_with_resource(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 2usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+
+    let replacement = crate::ytd::tests::sample_ytd_two_textures();
+    let replacement_file = temp.path().join("replacement.ytd");
+    fs::write(&replacement_file, &replacement).unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement_file.clone()]));
+    cx.run_until_parked();
+
+    let archive_path = temp.path().join("demo/assets/pack.rpf");
+    let backup = archive_path.with_file_name("pack.rpf.vice.bak");
+    assert!(backup.is_file());
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    let entry = &archive.entries[3];
+    assert_eq!(entry.name, "tex.ytd");
+    assert!(matches!(
+        entry.kind,
+        crate::rpf::RpfEntryKind::Resource { packed_size: 0, .. }
+    ));
+    let spec = entry.extract_spec().unwrap();
+    let mut file = fs::File::open(&archive_path).unwrap();
+    file.seek(SeekFrom::Start(spec.offset)).unwrap();
+    let mut stored = vec![0u8; spec.stored_size as usize];
+    file.read_exact(&mut stored).unwrap();
+    assert_eq!(
+        crate::rpf::prepare_extracted(&spec, &stored, archive.header.version).unwrap(),
+        replacement
+    );
+
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 2usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-preview-texture", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .rpf
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .expect("the replaced resource preview");
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert_eq!(preview.textures.len(), 2);
+        assert!(preview.image.is_some());
+    });
 }
 
 #[gpui_kit::test]

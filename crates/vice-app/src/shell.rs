@@ -1,6 +1,7 @@
 mod feedback;
 use crate::battle_eye::{self, BattlEyeState};
 use crate::browser::{Browser, Checksum, Directory};
+use crate::conflicts::{self, ConflictState, ConflictView};
 use crate::dead_hand;
 use crate::editor::Editor;
 use crate::game_keys;
@@ -520,6 +521,10 @@ fn reason_text(reason: &str) -> String {
         "the resource data is too short"
         | "the resource data has an unexpected size"
         | "the stored resource size is too small" => t("rpf.reason_resource_size"),
+        "the replacement is not an RSC7 resource file" => t("rpf.reason_resource_file"),
+        "the resource body size does not match its header" => t("rpf.reason_resource_body"),
+        "the resource version does not match its flags" => t("rpf.reason_resource_version"),
+        "the resource is too large to replace yet" => t("rpf.reason_resource_too_large"),
         "the destination must differ from the source archive" => t("rpf.reason_same_path"),
         other => other.to_owned(),
     }
@@ -1125,6 +1130,7 @@ pub struct Shell {
     hex_id: u64,
     pub report: Option<ChecksumReport>,
     report_request: u64,
+    pub conflicts: Option<ConflictView>,
     pub headers: Option<HeaderState>,
     pub texture_preview: Option<TexturePreview>,
     texture_request: u64,
@@ -1330,7 +1336,20 @@ fn replace_archive_on_disk(
         .prefix(".vice-rpf-")
         .tempfile_in(parent)
         .map_err(|error| error.to_string())?;
-    rpf::replace_rpf7_entry(path, temp.path(), &archive, entry_index, &bytes)?;
+    match entry.kind {
+        rpf::RpfEntryKind::Binary {
+            encrypted: false, ..
+        } => rpf::replace_rpf7_entry(path, temp.path(), &archive, entry_index, &bytes)?,
+        rpf::RpfEntryKind::Resource { .. } => {
+            rpf::replace_rpf7_resource(path, temp.path(), &archive, entry_index, &bytes)?
+        }
+        _ => {
+            return Err(
+                "only binary and resource entries in unencrypted RPF7 archives can be replaced"
+                    .into(),
+            );
+        }
+    }
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
@@ -1340,10 +1359,42 @@ fn replace_archive_on_disk(
         .entries
         .get(entry_index)
         .ok_or_else(|| "the rewritten entry is missing".to_owned())?;
-    if check.name != expected_name || check.size() != Some(bytes.len() as u32) {
+    if check.name != expected_name {
         return Err("the rewritten archive did not verify".into());
     }
+    match check.kind {
+        rpf::RpfEntryKind::Binary { .. } => {
+            if check.size() != Some(bytes.len() as u32) {
+                return Err("the rewritten archive did not verify".into());
+            }
+        }
+        rpf::RpfEntryKind::Resource { .. } => {
+            let spec = check
+                .extract_spec()
+                .ok_or_else(|| "the rewritten entry is missing".to_owned())?;
+            let stored = read_file_range(temp.path(), spec.offset, spec.stored_size as usize)?;
+            let extracted = rpf::prepare_extracted(&spec, &stored, verified.header.version)?;
+            if extracted != bytes {
+                return Err("the rewritten archive did not verify".into());
+            }
+        }
+        rpf::RpfEntryKind::Directory { .. } => {
+            return Err("the rewritten entry is not a file".to_owned());
+        }
+    }
     commit_archive(temp, path)
+}
+
+/// Reads an exact byte range from an archive or file.
+fn read_file_range(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| error.to_string())?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(bytes)
 }
 
 /// Verifies a rewritten archive and swaps it into place after keeping the
@@ -1481,6 +1532,7 @@ impl Shell {
         self.scheduler.cancel_prefix("extract:");
         self.scheduler.cancel_prefix("rpf-preview:");
         self.scheduler.cancel_prefix("rpf-sniff:");
+        self.scheduler.cancel_key("conflict-scan");
         self.hashgen = None;
     }
 
@@ -1619,6 +1671,7 @@ impl Shell {
             hex: None,
             hex_id: 0,
             report: None,
+            conflicts: None,
             report_request: 0,
             headers: None,
             texture_preview: None,
@@ -2486,6 +2539,7 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.report = None;
+        self.conflicts = None;
         self.headers = None;
         self.texture_preview = None;
         self.ytd = None;
@@ -2755,6 +2809,7 @@ impl Shell {
         self.crime_stars = 0;
         self.hex = None;
         self.report = None;
+        self.conflicts = None;
         self.headers = None;
         self.texture_preview = None;
         self.ytd = None;
@@ -2802,6 +2857,7 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
@@ -2850,6 +2906,7 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
@@ -2959,6 +3016,7 @@ impl Shell {
                                 shell.search_index = None;
                                 shell.ensure_search_index(cx);
                             }
+                            shell.maybe_compute_conflicts(cx);
                             cx.notify();
                         }
                     });
@@ -2979,6 +3037,7 @@ impl Shell {
                         SearchIndex::Failed(tf("search.failed", &[("reason", &read_reason(&err))]))
                     }
                 });
+                shell.maybe_compute_conflicts(cx);
                 shell.run_search(cx);
             });
         })
@@ -3101,14 +3160,16 @@ impl Shell {
                                     Some(search::ArchiveIndex::Failed(t("search.failed_panic")));
                             } else {
                                 shell.archive_index = None;
-                                if shell
-                                    .search
-                                    .as_ref()
-                                    .is_some_and(|search| search.scope.includes_archives())
+                                if shell.conflicts.is_some()
+                                    || shell
+                                        .search
+                                        .as_ref()
+                                        .is_some_and(|search| search.scope.includes_archives())
                                 {
                                     shell.ensure_archive_index(cx);
                                 }
                             }
+                            shell.maybe_compute_conflicts(cx);
                             cx.notify();
                         }
                     });
@@ -3127,14 +3188,16 @@ impl Shell {
                     Ok(index) => {
                         shell.archive_index =
                             Some(search::ArchiveIndex::Ready(Arc::new(index)));
+                        shell.maybe_compute_conflicts(cx);
                         shell.run_search(cx);
                     }
                     Err(ArchiveIndexError::Cancelled) => {
                         shell.archive_index = None;
-                        if shell
-                            .search
-                            .as_ref()
-                            .is_some_and(|search| search.scope.includes_archives())
+                        if shell.conflicts.is_some()
+                            || shell
+                                .search
+                                .as_ref()
+                                .is_some_and(|search| search.scope.includes_archives())
                         {
                             shell.ensure_archive_index(cx);
                         }
@@ -3144,6 +3207,7 @@ impl Shell {
                             "search.archives_failed",
                             &[("reason", &read_reason(&error))],
                         )));
+                        shell.maybe_compute_conflicts(cx);
                     }
                 }
                 cx.notify();
@@ -3352,6 +3416,7 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.ytd = None;
         self.wtd = None;
@@ -3460,6 +3525,7 @@ impl Shell {
         self.show_editor = false;
         self.hex = None;
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
@@ -3694,6 +3760,7 @@ impl Shell {
         self.show_editor = false;
         self.search = None;
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
@@ -3807,6 +3874,160 @@ impl Shell {
         self.start_report(project, root, Some(rows), window, cx);
     }
 
+    /// Opens the conflict inspector for the whole project.
+    pub fn open_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        self.cancel_surface_jobs();
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.search = None;
+        self.report = None;
+        self.hex = None;
+        self.texture_preview = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.wtd = None;
+        self.hashgen = None;
+        self.archive_filter = None;
+        self.compact_pane = CompactPane::Content;
+        let focus = cx.focus_handle().tab_stop(true);
+        self.conflicts = Some(ConflictView {
+            state: ConflictState::Loading(Arc::new(())),
+            focus: focus.clone(),
+            scroll: UniformListScrollHandle::new(),
+        });
+        window.focus(&focus, cx);
+        self.ensure_search_index(cx);
+        self.ensure_archive_index(cx);
+        self.maybe_compute_conflicts(cx);
+        cx.notify();
+    }
+
+    pub fn close_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scheduler.cancel_key("conflict-scan");
+        self.conflicts = None;
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    /// Reveals a conflict location in the file list or opens its archive entry.
+    pub fn open_conflict_location(
+        &mut self,
+        group: usize,
+        location: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(location) = self.conflicts.as_ref().and_then(|view| {
+            let ConflictState::Ready(report) = &view.state else {
+                return None;
+            };
+            let location = report.groups.get(group)?.locations.get(location)?;
+            Some((location.archive.clone(), location.path.clone()))
+        }) else {
+            return;
+        };
+        self.conflicts = None;
+        match location.0 {
+            Some(archive) => self.reveal_archive_entry(archive, location.1, false, window, cx),
+            None => self.reveal(location.1, window, cx),
+        }
+    }
+
+    pub fn retry_conflicts(&mut self, cx: &mut Context<Self>) {
+        if self.conflicts.is_none() {
+            return;
+        }
+        if matches!(&self.search_index, None | Some(SearchIndex::Failed(_))) {
+            self.search_index = None;
+            self.ensure_search_index(cx);
+        }
+        if matches!(
+            &self.archive_index,
+            None | Some(search::ArchiveIndex::Failed(_))
+        ) {
+            self.scheduler.cancel_key("archive-search-index");
+            self.archive_index = None;
+            self.ensure_archive_index(cx);
+        }
+        if let Some(view) = self.conflicts.as_mut() {
+            view.state = ConflictState::Loading(Arc::new(()));
+        }
+        self.maybe_compute_conflicts(cx);
+        cx.notify();
+    }
+
+    /// Starts the grouping job once both listings are ready.
+    fn maybe_compute_conflicts(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.conflicts.as_mut() else {
+            return;
+        };
+        let ConflictState::Loading(ticket) = &view.state else {
+            return;
+        };
+        if let Some(SearchIndex::Failed(reason)) = &self.search_index {
+            view.state = ConflictState::Failed(reason.clone());
+            return;
+        }
+        if let Some(search::ArchiveIndex::Failed(reason)) = &self.archive_index {
+            view.state = ConflictState::Failed(reason.clone());
+            return;
+        }
+        let (Some(SearchIndex::Ready(walk)), Some(search::ArchiveIndex::Ready(archives))) =
+            (&self.search_index, &self.archive_index)
+        else {
+            return;
+        };
+        let walk = Arc::clone(walk);
+        let archives = Arc::clone(archives);
+        let ticket = Arc::clone(ticket);
+        let current = Arc::downgrade(&ticket);
+        view.state = ConflictState::Computing(Arc::clone(&ticket));
+        let job = self.scheduler.submit(
+            Priority::Low,
+            Some("conflict-scan".into()),
+            move |_cancel| conflicts::scan(&walk, &archives),
+        );
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |shell, cx| {
+                let retry = {
+                    let Some(view) = shell.conflicts.as_mut() else {
+                        return;
+                    };
+                    let still_wanted = matches!(
+                        &view.state,
+                        ConflictState::Computing(state) if Arc::as_ptr(state) == current.as_ptr()
+                    );
+                    if !still_wanted {
+                        return;
+                    }
+                    match result {
+                        Ok(report) => {
+                            view.state = ConflictState::Ready(Arc::new(report));
+                            false
+                        }
+                        Err(error) if error.panicked => {
+                            view.state = ConflictState::Failed(t("search.failed_panic"));
+                            false
+                        }
+                        Err(_) => {
+                            view.state = ConflictState::Loading(Arc::new(()));
+                            true
+                        }
+                    }
+                };
+                if retry {
+                    shell.maybe_compute_conflicts(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_report(
         &mut self,
         project: Project,
@@ -3816,6 +4037,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.report_request += 1;
+        self.conflicts = None;
         let id = self.report_request;
         let selected_only = only.is_some();
         let request = Arc::new(());
@@ -4146,6 +4368,7 @@ impl Shell {
     pub fn close_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scheduler.cancel_prefix("report-");
         self.report = None;
+        self.conflicts = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
     }
@@ -5266,6 +5489,7 @@ impl Shell {
         self.hex = None;
         self.search = None;
         self.report = None;
+        self.conflicts = None;
         self.ytd = None;
         self.rpf = None;
         self.wtd = None;
@@ -5515,6 +5739,7 @@ impl Shell {
         self.hex = None;
         self.search = None;
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.rpf = None;
         self.wtd = None;
@@ -5750,6 +5975,7 @@ impl Shell {
         self.hex = None;
         self.search = None;
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.ytd = None;
         self.wtd = None;
@@ -6219,6 +6445,7 @@ impl Shell {
         self.scheduler.cancel_prefix("extract:");
         self.scheduler.cancel_prefix("rpf-preview:");
         self.scheduler.cancel_prefix("rpf-sniff:");
+        self.scheduler.cancel_key("conflict-scan");
         self.archive_filter = None;
         self.archive_texture_large = false;
         self.rpf = None;
@@ -6562,7 +6789,7 @@ impl Shell {
                 rpf::RpfEntryKind::Binary {
                     encrypted: false,
                     ..
-                }
+                } | rpf::RpfEntryKind::Resource { .. }
             );
         if !supported {
             self.feedback = Feedback::error(t("rpf.replace_unsupported"));
@@ -6904,6 +7131,7 @@ impl Shell {
         self.hex = None;
         self.search = None;
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
@@ -7242,6 +7470,7 @@ impl Shell {
         };
         self.cancel_surface_jobs();
         self.report = None;
+        self.conflicts = None;
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
@@ -7471,6 +7700,7 @@ impl Shell {
             self.search = None;
             self.hex = None;
             self.report = None;
+            self.conflicts = None;
             self.hashgen = None;
             self.texture_preview = None;
             self.ytd = None;
