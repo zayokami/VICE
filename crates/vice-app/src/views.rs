@@ -19,7 +19,7 @@ use gpui_kit::{
     *,
 };
 use std::{path::Path, rc::Rc};
-use vice_core::Game;
+use vice_core::{Game, MAX_BACKGROUND_JOBS};
 
 const FOLDER: &str = "icons/folder.svg";
 const OPEN: &str = "icons/folder-open.svg";
@@ -942,6 +942,24 @@ impl Shell {
             ],
             cx,
         );
+        let mut job_options: Vec<(String, MenuAction)> = vec![(
+            t("settings.background_auto"),
+            Rc::new(
+                |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
+                    shell.set_background_jobs(None, cx)
+                },
+            ) as MenuAction,
+        )];
+        for jobs in [2usize, 3, 4, 6, 8, 12, 16, 24, MAX_BACKGROUND_JOBS] {
+            job_options.push((
+                jobs.to_string(),
+                Rc::new(
+                    move |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
+                        shell.set_background_jobs(Some(jobs), cx)
+                    },
+                ) as MenuAction,
+            ));
+        }
         let background_jobs = dropdown(
             "background-jobs",
             self.prefs
@@ -953,40 +971,7 @@ impl Shell {
                         &[("count", &self.scheduler.max_running().to_string())],
                     )
                 }),
-            vec![
-                (
-                    t("settings.background_auto"),
-                    Rc::new(
-                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
-                            shell.set_background_jobs(None, cx)
-                        },
-                    ) as MenuAction,
-                ),
-                (
-                    "2".into(),
-                    Rc::new(
-                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
-                            shell.set_background_jobs(Some(2), cx)
-                        },
-                    ) as MenuAction,
-                ),
-                (
-                    "3".into(),
-                    Rc::new(
-                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
-                            shell.set_background_jobs(Some(3), cx)
-                        },
-                    ) as MenuAction,
-                ),
-                (
-                    "4".into(),
-                    Rc::new(
-                        |shell: &mut Shell, _window: &mut Window, cx: &mut Context<Shell>| {
-                            shell.set_background_jobs(Some(4), cx)
-                        },
-                    ) as MenuAction,
-                ),
-            ],
+            job_options,
             cx,
         );
         div().child(page_title(&t("settings.title"), ink)).child(

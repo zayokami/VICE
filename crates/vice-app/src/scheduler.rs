@@ -6,13 +6,16 @@
 //! texture work the user is looking at. Running jobs are cancelled through a
 //! token; CPU-bound work must check the token to stop early.
 
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+};
+use vice_core::MAX_BACKGROUND_JOBS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(usize)]
@@ -47,7 +50,7 @@ pub fn auto_max_running() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|value| value.get())
         .unwrap_or(2);
-    cpus.saturating_sub(1).clamp(2, 4)
+    cpus.saturating_sub(1).clamp(2, MAX_BACKGROUND_JOBS)
 }
 
 #[derive(Clone, Default)]
@@ -93,7 +96,7 @@ pub struct SchedulerStats {
     pub preempted: u64,
 }
 
-type Spawn = dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync;
+type Spawn = dyn Fn(Box<dyn FnOnce() + Send>, Priority) + Send + Sync;
 type Start = Box<dyn FnOnce() + Send>;
 type CancelCompletion = Box<dyn FnOnce() + Send>;
 
@@ -112,6 +115,8 @@ struct RunningJob {
     key: Option<String>,
     cancel: CancelToken,
     active: bool,
+    /// Monotonic start order; the youngest same-priority job yields first.
+    start_seq: u64,
     cancel_completion: Option<CancelCompletion>,
 }
 
@@ -122,6 +127,7 @@ struct State {
     completed: u64,
     cancelled: u64,
     preempted: u64,
+    next_start_seq: u64,
 }
 
 struct Inner {
@@ -139,13 +145,13 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(
-        spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static,
+        spawn: impl Fn(Box<dyn FnOnce() + Send>, Priority) + Send + Sync + 'static,
         config: SchedulerConfig,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 spawn: Arc::new(spawn),
-                max_running: AtomicUsize::new(config.max_running.max(1)),
+                max_running: AtomicUsize::new(config.max_running.clamp(1, MAX_BACKGROUND_JOBS)),
                 aging: config.aging,
                 next_id: AtomicU64::new(1),
                 state: Mutex::new(State {
@@ -155,6 +161,7 @@ impl Scheduler {
                     completed: 0,
                     cancelled: 0,
                     preempted: 0,
+                    next_start_seq: 0,
                 }),
             }),
         }
@@ -258,7 +265,11 @@ impl Scheduler {
                     .filter(|(_, job)| {
                         job.active && job.priority < priority && job.cancel_completion.is_some()
                     })
-                    .min_by_key(|(_, job)| job.priority)
+                    .min_by(|(_, left), (_, right)| {
+                        left.priority
+                            .cmp(&right.priority)
+                            .then_with(|| right.start_seq.cmp(&left.start_seq))
+                    })
                     .map(|(id, _)| *id);
                 let Some(preempt) = preempt else {
                     break;
@@ -293,8 +304,8 @@ impl Scheduler {
         for cancel in cancels {
             cancel();
         }
-        for start in starts {
-            (self.inner.spawn)(start);
+        for (start, priority) in starts {
+            (self.inner.spawn)(start, priority);
         }
         job
     }
@@ -357,21 +368,23 @@ impl Scheduler {
         for cancel in cancels {
             cancel();
         }
-        for start in starts {
-            (self.inner.spawn)(start);
+        for (start, priority) in starts {
+            (self.inner.spawn)(start, priority);
         }
     }
 
     /// Changes the number of jobs that may run at once. Lowering the limit
     /// lets current jobs finish but starts nothing new until a slot is free.
     pub fn set_max_running(&self, max: usize) {
-        self.inner.max_running.store(max.max(1), Ordering::Relaxed);
+        self.inner
+            .max_running
+            .store(max.clamp(1, MAX_BACKGROUND_JOBS), Ordering::Relaxed);
         let starts = {
             let mut state = self.inner.state.lock().unwrap();
             dispatch(&self.inner, &mut state)
         };
-        for start in starts {
-            (self.inner.spawn)(start);
+        for (start, priority) in starts {
+            (self.inner.spawn)(start, priority);
         }
     }
 
@@ -403,8 +416,8 @@ impl Scheduler {
             state.completed += 1;
             dispatch(&self.inner, &mut state)
         };
-        for start in starts {
-            (self.inner.spawn)(start);
+        for (start, priority) in starts {
+            (self.inner.spawn)(start, priority);
         }
     }
 
@@ -446,8 +459,8 @@ impl Scheduler {
         for cancel in cancels {
             cancel();
         }
-        for start in starts {
-            (self.inner.spawn)(start);
+        for (start, priority) in starts {
+            (self.inner.spawn)(start, priority);
         }
     }
 }
@@ -458,12 +471,20 @@ fn effective_priority(
     now: Instant,
     aging: Duration,
 ) -> usize {
+    // Critical work never ages past its own lane, and waiting lower lanes
+    // cannot overtake it; otherwise a long queue of background work could
+    // delay extraction or another must-finish task.
+    let cap = if priority == Priority::Critical {
+        LANES - 1
+    } else {
+        Priority::High as usize
+    };
     if aging.is_zero() {
-        return LANES - 1;
+        return (priority as usize).min(cap);
     }
     let levels =
         (now.duration_since(enqueued).as_nanos() / aging.as_nanos().max(1)).min(3) as usize;
-    (priority as usize).saturating_add(levels).min(LANES - 1)
+    (priority as usize).saturating_add(levels).min(cap)
 }
 
 fn pick(state: &State, aging: Duration, now: Instant) -> Option<usize> {
@@ -489,7 +510,16 @@ fn pick(state: &State, aging: Duration, now: Instant) -> Option<usize> {
     best.map(|(index, ..)| index)
 }
 
-fn dispatch(inner: &Inner, state: &mut State) -> Vec<Start> {
+fn priority_from_lane(lane: usize) -> Priority {
+    match lane {
+        0 => Priority::Low,
+        1 => Priority::Normal,
+        2 => Priority::High,
+        _ => Priority::Critical,
+    }
+}
+
+fn dispatch(inner: &Inner, state: &mut State) -> Vec<(Start, Priority)> {
     let now = Instant::now();
     let mut starts = Vec::new();
     while state.active < inner.max_running.load(Ordering::Relaxed).max(1) {
@@ -501,6 +531,8 @@ fn dispatch(inner: &Inner, state: &mut State) -> Vec<Start> {
             continue;
         }
         state.active += 1;
+        let start_seq = state.next_start_seq;
+        state.next_start_seq = state.next_start_seq.wrapping_add(1);
         state.running.insert(
             job.id,
             RunningJob {
@@ -508,10 +540,15 @@ fn dispatch(inner: &Inner, state: &mut State) -> Vec<Start> {
                 key: job.key,
                 cancel: job.cancel,
                 active: true,
+                start_seq,
                 cancel_completion: Some(job.cancel_completion),
             },
         );
-        starts.push(job.start);
+        // Hand the effective (aged) lane to the worker pool too, so a job
+        // that waited long enough is not overtaken by fresher light work
+        // inside the pool's own queues.
+        let effective = effective_priority(job.priority, job.enqueued, now, inner.aging);
+        starts.push((job.start, priority_from_lane(effective)));
     }
     starts
 }
@@ -596,12 +633,21 @@ mod tests {
     #[derive(Clone, Default)]
     struct ManualSpawner {
         jobs: ManualJobs,
+        priorities: Arc<Mutex<Vec<Priority>>>,
     }
 
     impl ManualSpawner {
-        fn closure(&self) -> impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static {
+        fn closure(&self) -> impl Fn(Box<dyn FnOnce() + Send>, Priority) + Send + Sync + 'static {
             let jobs = self.jobs.clone();
-            move |job| jobs.lock().unwrap().push_back(job)
+            let priorities = self.priorities.clone();
+            move |job, priority| {
+                priorities.lock().unwrap().push(priority);
+                jobs.lock().unwrap().push_back(job)
+            }
+        }
+
+        fn priorities(&self) -> Vec<Priority> {
+            self.priorities.lock().unwrap().clone()
         }
 
         fn run_next(&self) -> bool {
@@ -639,6 +685,74 @@ mod tests {
                 return result;
             }
             assert!(spawner.run_next(), "the job never started");
+        }
+    }
+
+    #[test]
+    fn preemption_chooses_the_youngest_lowest_priority_job() {
+        let (scheduler, spawner) = scheduler(2);
+        let mut older = scheduler.submit(Priority::Low, None, |_| "older");
+        let mut younger = scheduler.submit(Priority::Low, None, |_| "younger");
+        let mut high = scheduler.submit(Priority::High, None, |_| "high");
+        spawner.run_all();
+        assert_eq!(drive(&mut older, &spawner), Ok("older"));
+        assert_eq!(drive(&mut younger, &spawner), Err(Cancelled::CANCELLED));
+        assert_eq!(drive(&mut high, &spawner), Ok("high"));
+    }
+
+    #[test]
+    fn aging_cannot_outrank_critical_work() {
+        let now = Instant::now();
+        let old = now.checked_sub(Duration::from_secs(60)).unwrap();
+        assert_eq!(
+            effective_priority(Priority::Low, old, now, Duration::from_secs(1)),
+            Priority::High as usize
+        );
+        assert_eq!(
+            effective_priority(Priority::Critical, old, now, Duration::from_secs(1)),
+            Priority::Critical as usize
+        );
+        assert_eq!(
+            effective_priority(Priority::Low, old, now, Duration::ZERO),
+            Priority::Low as usize
+        );
+    }
+
+    #[test]
+    fn aged_work_carries_its_effective_lane_to_the_worker_pool() {
+        let spawner = ManualSpawner::default();
+        let scheduler = Scheduler::new(
+            spawner.closure(),
+            SchedulerConfig {
+                max_running: 1,
+                aging: Duration::from_millis(1),
+            },
+        );
+        let mut running = scheduler.submit(Priority::Normal, None, |_| ());
+        let mut waiting = scheduler.submit(Priority::Low, None, |_| ());
+        std::thread::sleep(Duration::from_millis(20));
+        spawner.run_all();
+        assert_eq!(
+            spawner.priorities(),
+            vec![Priority::Normal, Priority::High],
+            "the aged job was handed to the pool in its effective lane"
+        );
+        assert_eq!(drive(&mut running, &spawner), Ok(()));
+        assert_eq!(drive(&mut waiting, &spawner), Ok(()));
+    }
+
+    #[test]
+    fn thirty_two_slots_are_available() {
+        let (scheduler, spawner) = scheduler(32);
+        let mut jobs = (0..40)
+            .map(|index| scheduler.submit(Priority::Normal, None, move |_| index))
+            .collect::<Vec<_>>();
+        let stats = scheduler.stats();
+        assert_eq!(stats.active, 32);
+        assert_eq!(stats.queued, 8);
+        spawner.run_all();
+        for (index, job) in jobs.iter_mut().enumerate() {
+            assert_eq!(drive(job, &spawner), Ok(index as i32));
         }
     }
 

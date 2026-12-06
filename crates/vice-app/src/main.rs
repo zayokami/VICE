@@ -26,6 +26,7 @@ mod sponsor;
 mod style;
 mod texture;
 mod views;
+mod worker_pool;
 mod workspace;
 #[cfg(test)]
 mod workspace_test;

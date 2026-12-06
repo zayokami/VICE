@@ -80,7 +80,7 @@
   "settings.background_activity": "顯示背景活動",
   "settings.background_activity_note": "在狀態列顯示執行中和排隊的背景工作。",
   "settings.background_jobs": "背景工作",
-  "settings.background_jobs_note": "同時執行的背景工作數量。自動模式依 CPU 數量減一，範圍 2–4。",
+  "settings.background_jobs_note": "同時執行的背景工作數量。自動模式依 CPU 數量減一，範圍 2–32。",
   "settings.background_auto": "自動",
   "settings.background_auto_current": "自動（{count}）",
   "settings.location": "其他遊戲專案位置",

@@ -80,7 +80,7 @@
   "settings.background_activity": "Показывать фоновую активность",
   "settings.background_activity_note": "Показывать выполняемые и ожидающие фоновые задачи в строке состояния.",
   "settings.background_jobs": "Фоновые задачи",
-  "settings.background_jobs_note": "Сколько фоновых задач может выполняться одновременно. «Авто» — на одну меньше числа ядер, от двух до четырёх.",
+  "settings.background_jobs_note": "Сколько фоновых задач может выполняться одновременно. «Авто» — на одну меньше числа ядер, от двух до тридцати двух.",
   "settings.background_auto": "Авто",
   "settings.background_auto_current": "Авто ({count})",
   "settings.location": "Расположение проектов Other Game",

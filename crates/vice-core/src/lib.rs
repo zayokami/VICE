@@ -15,5 +15,5 @@ pub use resource::{
     RSC7_HEADER_BYTES, RSC7_MAGIC, RSC8_MAGIC, Resource7, ResourceHeader, parse_resource_header,
     resource_size_from_flags,
 };
-pub use settings::{Preferences, Recent, SettingsStore};
+pub use settings::{MAX_BACKGROUND_JOBS, Preferences, Recent, SettingsStore};
 pub use text::TextDocument;

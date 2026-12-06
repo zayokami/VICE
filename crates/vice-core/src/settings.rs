@@ -7,6 +7,9 @@ use std::{
 };
 use uuid::Uuid;
 
+/// The largest number of background jobs the user can select.
+pub const MAX_BACKGROUND_JOBS: usize = 32;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preferences {
@@ -233,7 +236,9 @@ impl SettingsStore {
         let (mut prefs, recovered) = self.read_recovering::<Preferences>("settings.json")?;
         prefs.explorer_width = prefs.explorer_width.clamp(180., 480.);
         prefs.inspector_width = prefs.inspector_width.clamp(220., 420.);
-        prefs.background_jobs = prefs.background_jobs.map(|jobs| jobs.clamp(2, 4));
+        prefs.background_jobs = prefs
+            .background_jobs
+            .map(|jobs| jobs.clamp(2, MAX_BACKGROUND_JOBS));
         Ok((prefs, recovered))
     }
     pub fn save_preferences(&self, value: &Preferences) -> io::Result<()> {

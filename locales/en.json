@@ -80,7 +80,7 @@
   "settings.background_activity": "Show background activity",
   "settings.background_activity_note": "Show running and queued background jobs in the status line.",
   "settings.background_jobs": "Background tasks",
-  "settings.background_jobs_note": "How many background jobs may run at once. Auto uses one fewer than the CPU count, between two and four.",
+  "settings.background_jobs_note": "How many background jobs may run at once. Auto uses one fewer than the CPU count, between two and thirty-two.",
   "settings.background_auto": "Auto",
   "settings.background_auto_current": "Auto ({count})",
   "settings.location": "Other Game project location",

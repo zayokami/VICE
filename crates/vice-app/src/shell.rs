@@ -16,6 +16,7 @@ use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
 use crate::scheduler::{CancelToken, Priority, Scheduler, SchedulerConfig, auto_max_running};
 use crate::search::{self, ProjectSearch, SearchHit, SearchIndex, SearchScope};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
+use crate::worker_pool::WorkerPool;
 use crate::wtd::{self, WtdError, WtdHeader, WtdSurface};
 use crate::ytd::{self, YtdDictionary, YtdError, YtdSurface};
 pub(crate) use feedback::read_reason;
@@ -31,8 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vice_core::{
-    EntryKind, Game, Preferences, Project, Recent, ResourceHeader, SettingsStore,
-    parse_resource_header,
+    EntryKind, Game, MAX_BACKGROUND_JOBS, Preferences, Project, Recent, ResourceHeader,
+    SettingsStore, parse_resource_header,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1302,6 +1303,8 @@ pub struct Shell {
     pub history: Vec<Recent>,
     pub feedback: Feedback,
     pub scheduler: Scheduler,
+    /// Long-lived threads the scheduler starts jobs on.
+    background_pool: WorkerPool,
     /// Whether GTA V Enhanced was last launched with BattlEye.
     pub battle_eye: BattlEyeState,
     pub battle_eye_dismissed: bool,
@@ -2220,15 +2223,23 @@ impl Shell {
             .and_then(|(prefs, _)| prefs.background_jobs);
         let mut scheduler_config = SchedulerConfig::default();
         if let Some(jobs) = background_jobs {
-            scheduler_config.max_running = jobs;
+            scheduler_config.max_running = jobs.clamp(2, MAX_BACKGROUND_JOBS);
         }
-        let executor = cx.background_executor().clone();
-        let scheduler = Scheduler::new(
-            move |job| {
-                executor.spawn(async move { job() }).detach();
-            },
-            scheduler_config,
-        );
+        let background_pool = WorkerPool::new(scheduler_config.max_running);
+        // GPUI's test context can only wait for tasks on its own executor;
+        // production jobs use VICE's fixed worker threads instead.
+        #[cfg(test)]
+        let scheduler = {
+            let executor = cx.background_executor().clone();
+            Scheduler::new(
+                move |job, _priority| {
+                    executor.spawn(async move { job() }).detach();
+                },
+                scheduler_config,
+            )
+        };
+        #[cfg(not(test))]
+        let scheduler = Scheduler::new(background_pool.spawner(), scheduler_config);
         let mut shell = Self {
             page: Page::Home,
             ui_debug: false,
@@ -2322,6 +2333,7 @@ impl Shell {
                 Feedback::error(errors.join("\n"))
             },
             scheduler,
+            background_pool,
             battle_eye: BattlEyeState::Unknown,
             battle_eye_dismissed: false,
             battle_eye_request: 0,
@@ -2515,10 +2527,11 @@ impl Shell {
     }
 
     pub fn set_background_jobs(&mut self, jobs: Option<usize>, cx: &mut Context<Self>) {
-        let jobs = jobs.map(|jobs| jobs.clamp(2, 4));
+        let jobs = jobs.map(|jobs| jobs.clamp(2, MAX_BACKGROUND_JOBS));
         self.prefs.background_jobs = jobs;
-        self.scheduler
-            .set_max_running(jobs.unwrap_or_else(auto_max_running));
+        let max = jobs.unwrap_or_else(auto_max_running);
+        self.scheduler.set_max_running(max);
+        self.background_pool.resize(max);
         self.save_prefs(cx);
     }
 

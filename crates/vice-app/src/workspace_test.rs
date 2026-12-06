@@ -708,7 +708,7 @@ fn settings_remember_editor_background_and_startup_choices(cx: &mut TestAppConte
             shell.set_show_background_activity(false, cx);
             shell.set_reopen_last_project(true, cx);
             shell.set_use_local_archive_keys(false, cx);
-            shell.set_background_jobs(Some(3), cx);
+            shell.set_background_jobs(Some(32), cx);
         });
     })
     .unwrap();
@@ -719,8 +719,8 @@ fn settings_remember_editor_background_and_startup_choices(cx: &mut TestAppConte
     assert!(!saved.show_background_activity);
     assert!(saved.reopen_last_project);
     assert!(!saved.use_local_archive_keys);
-    assert_eq!(saved.background_jobs, Some(3));
-    assert_eq!(cx.read(|cx| shell.read(cx).scheduler.max_running()), 3);
+    assert_eq!(saved.background_jobs, Some(32));
+    assert_eq!(cx.read(|cx| shell.read(cx).scheduler.max_running()), 32);
 }
 
 #[gpui_kit::test]

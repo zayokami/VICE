@@ -704,6 +704,24 @@ fn legacy_preferences_default_only_the_missing_fields() {
 }
 
 #[test]
+fn background_job_limits_are_clamped_to_the_supported_range() {
+    let home = tempdir().unwrap();
+    let store = SettingsStore(home.path().join("settings"));
+    let mut prefs = Preferences {
+        background_jobs: Some(64),
+        ..Preferences::default()
+    };
+    store.save_preferences(&prefs).unwrap();
+    assert_eq!(store.preferences().unwrap().background_jobs, Some(32));
+    prefs.background_jobs = Some(1);
+    store.save_preferences(&prefs).unwrap();
+    assert_eq!(store.preferences().unwrap().background_jobs, Some(2));
+    prefs.background_jobs = None;
+    store.save_preferences(&prefs).unwrap();
+    assert_eq!(store.preferences().unwrap().background_jobs, None);
+}
+
+#[test]
 fn preferences_and_history_survive_a_fresh_session() {
     let home = tempdir().unwrap();
     let project = Project::create(&home.path().join("demo")).unwrap();
