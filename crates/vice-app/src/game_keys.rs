@@ -3,7 +3,7 @@
 
 use aes::Aes256;
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 
 pub(crate) const KEY_BYTES: usize = 32;
 
@@ -29,6 +29,10 @@ impl KeyLayout {
 
 pub(crate) fn decrypt_archive(data: &mut [u8], key: &[u8; KEY_BYTES], layout: KeyLayout) {
     decrypt_aes(data, key, layout.rounds());
+}
+
+pub(crate) fn encrypt_archive(data: &mut [u8], key: &[u8; KEY_BYTES], layout: KeyLayout) {
+    encrypt_aes(data, key, layout.rounds());
 }
 
 fn decrypt_aes(data: &mut [u8], key: &[u8; KEY_BYTES], rounds: usize) {
@@ -110,11 +114,7 @@ fn plausible_root(layout: KeyLayout, plain: &[u8; 32], entries: u32) -> bool {
     }
 }
 
-#[cfg(test)]
-use aes::cipher::BlockEncrypt;
-
-/// Encrypts the way the games do, for tests only.
-#[cfg(test)]
+/// Encrypts the way the games do.
 pub(crate) fn encrypt_aes(data: &mut [u8], key: &[u8; KEY_BYTES], rounds: usize) {
     let cipher = Aes256::new_from_slice(key).expect("a 32-byte AES key");
     let full = data.len() & !15;

@@ -159,7 +159,7 @@ pub fn is_writable(header: &RpfHeader) -> bool {
     matches!(
         header.version,
         RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC | RPF7_MAGIC
-    ) && is_readable(header)
+    ) && (is_readable(header) || is_decryptable(header))
 }
 
 /// Whether a key read from a local game executable can unlock this archive.
@@ -3024,6 +3024,27 @@ pub(crate) mod tests {
         let archive = parse_decrypted(&file, None).unwrap();
         assert_eq!(archive.entries[1].name, "hello.txt");
         assert_eq!(archive.entries[2].name, "tex.wtd");
+    }
+
+    pub(crate) fn sample_rpf2_with_data_encrypted() -> (Vec<u8>, [u8; 32]) {
+        let mut file = sample_rpf2_with_data();
+        let key = crate::game_keys::test_key();
+        file[16..20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let size = u32_at(&file, 4) as usize;
+        let full = size & !15;
+        crate::game_keys::encrypt_aes(&mut file[0x800..0x800 + full], &key, 16);
+        (file, key)
+    }
+
+    pub(crate) fn sample_rpf6_with_data_encrypted() -> (Vec<u8>, [u8; 32]) {
+        let mut file = sample_rpf6_with_data();
+        let key = crate::game_keys::test_key();
+        file[12..16].copy_from_slice(&0xFFFF_FFFDu32.to_be_bytes());
+        crate::game_keys::encrypt_aes(&mut file[16..96], &key, 16);
+        let debug_start = 0x3008;
+        let aligned = (file.len() - debug_start) & !15;
+        crate::game_keys::encrypt_aes(&mut file[debug_start..debug_start + aligned], &key, 16);
+        (file, key)
     }
 
     pub(crate) fn sample_rpf_encrypted() -> (Vec<u8>, [u8; 32]) {

@@ -2838,6 +2838,49 @@ fn encrypted_gta_iv_archive_uses_a_local_game_key(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn replaces_an_entry_in_an_encrypted_gta_v_archive(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let (file, key) = crate::rpf::tests::sample_rpf_encrypted();
+    fs::write(temp.path().join("demo/assets/pack.rpf"), file).unwrap();
+    let mut exe = vec![0u8; 2048];
+    exe[512..544].copy_from_slice(&key);
+    fs::write(temp.path().join("GTA5.exe"), exe).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 1usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+
+    let replacement = b"encrypted replacement payload".to_vec();
+    let source = temp.path().join("replacement.bin");
+    fs::write(&source, &replacement).unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+
+    assert!(temp.path().join("demo/assets/pack.rpf.vice.bak").is_file());
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        assert!(surface.error.is_none());
+        let archive = surface.archive.as_ref().expect("the decrypted archive");
+        assert_eq!(archive.entries[2].name, "hello.txt");
+        assert_eq!(archive.entries[2].size(), Some(replacement.len() as u32));
+    });
+}
+
+#[gpui_kit::test]
 fn encrypted_gta_v_archive_uses_a_local_game_key(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

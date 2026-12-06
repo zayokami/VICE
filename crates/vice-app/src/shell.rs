@@ -580,6 +580,10 @@ fn reason_text(reason: &str) -> String {
         "the dictionary changed while replacing" => t("texture.reason_changed"),
         "the backup file is not a VICE dictionary backup" => t("texture.reason_backup"),
         "the dictionary is too large" => t("texture.reason_dict_too_large"),
+        "local game keys are disabled" => t("rpf.key_disabled"),
+        "the archive key was not found in a local game executable" => t("rpf.key_missing"),
+        "this archive cannot be edited" => t("rpf.edit_unsupported"),
+        "encrypted file data is not supported" => t("rpf.reason_encrypted_data"),
         "only .ytd resources can be rebuilt from a DDS" => t("rpf.reason_resource_dds"),
         "only .wtd resources can be rebuilt from a DDS" => t("rpf.reason_resource_wtd_dds"),
         "the nested archive is encrypted" => t("rpf.nested_encrypted"),
@@ -1398,11 +1402,29 @@ pub(crate) fn archive_has_backup(path: &Path) -> bool {
 
 /// Removes the previous backup, refusing to delete an unrelated file that
 /// happens to share the reserved name.
+/// Recognises a backup even when its table of contents is encrypted; the key
+/// is only needed to read it, not to keep it.
+fn backup_is_archive(path: &Path) -> Result<(), String> {
+    if rpf::parse_any_file(path).is_ok() {
+        return Ok(());
+    }
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut head = [0u8; 20];
+    let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    let header = rpf::parse_header(&head[..read]).ok_or_else(|| "not an RPF archive".to_owned())?;
+    if rpf::is_writable(&header) {
+        Ok(())
+    } else {
+        Err("not a readable or encrypted RPF archive".into())
+    }
+}
+
 fn remove_old_backup(backup: &Path) -> Result<(), String> {
     if !backup.is_file() {
         return Ok(());
     }
-    rpf::parse_any_file(backup).map_err(|reason| {
+    backup_is_archive(backup).map_err(|reason| {
         format!(
             "{} already exists and is not a VICE backup ({reason})",
             backup.display()
@@ -1411,15 +1433,327 @@ fn remove_old_backup(backup: &Path) -> Result<(), String> {
     std::fs::remove_file(backup).map_err(|error| error.to_string())
 }
 
+/// An archive prepared for rewriting: unencrypted archives use the file
+/// directly; encrypted archives are opened through a decrypted working copy.
+struct WriteSource {
+    archive: rpf::RpfArchive,
+    source: PathBuf,
+    key: Option<[u8; game_keys::KEY_BYTES]>,
+    encryption: u32,
+    _working: Option<tempfile::NamedTempFile>,
+}
+
+impl Drop for WriteSource {
+    fn drop(&mut self) {
+        if let Some(key) = &mut self.key {
+            key.fill(0);
+        }
+    }
+}
+
+fn decrypt_archive_ranges(
+    version: u32,
+    header: &RpfHeader,
+    toc: &mut [u8],
+    key: &[u8; game_keys::KEY_BYTES],
+) -> Result<(), String> {
+    match version {
+        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => {
+            let body = toc
+                .get_mut(0x800..)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::decrypt_archive(body, key, game_keys::KeyLayout::Rpf2);
+        }
+        rpf::RPF6_MAGIC => {
+            let body = toc
+                .get_mut(16..)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::decrypt_archive(body, key, game_keys::KeyLayout::Rpf6);
+        }
+        rpf::RPF7_MAGIC => {
+            let entries_start = 16usize;
+            let entries_size = (header.entries as usize)
+                .checked_mul(16)
+                .ok_or_else(|| "the table of contents is too large".to_owned())?;
+            let names_start = entries_start
+                .checked_add(entries_size)
+                .ok_or_else(|| "the table of contents is too large".to_owned())?;
+            let names_end = names_start
+                .checked_add(header.size as usize)
+                .ok_or_else(|| "the table of contents is too large".to_owned())?;
+            let entry_bytes = toc
+                .get_mut(entries_start..names_start)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::decrypt_archive(entry_bytes, key, game_keys::KeyLayout::Rpf7Aes);
+            let name_bytes = toc
+                .get_mut(names_start..names_end)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::decrypt_archive(name_bytes, key, game_keys::KeyLayout::Rpf7Aes);
+        }
+        _ => return Err("this archive version cannot be edited".into()),
+    }
+    Ok(())
+}
+
+fn encrypt_archive_ranges(
+    version: u32,
+    header: &RpfHeader,
+    toc: &mut [u8],
+    key: &[u8; game_keys::KEY_BYTES],
+) -> Result<(), String> {
+    match version {
+        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => {
+            let body = toc
+                .get_mut(0x800..)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::encrypt_archive(body, key, game_keys::KeyLayout::Rpf2);
+        }
+        rpf::RPF6_MAGIC => {
+            let body = toc
+                .get_mut(16..)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::encrypt_archive(body, key, game_keys::KeyLayout::Rpf6);
+        }
+        rpf::RPF7_MAGIC => {
+            let entries_start = 16usize;
+            let entries_size = (header.entries as usize)
+                .checked_mul(16)
+                .ok_or_else(|| "the table of contents is too large".to_owned())?;
+            let names_start = entries_start
+                .checked_add(entries_size)
+                .ok_or_else(|| "the table of contents is too large".to_owned())?;
+            let names_end = names_start
+                .checked_add(header.size as usize)
+                .ok_or_else(|| "the table of contents is too large".to_owned())?;
+            let entry_bytes = toc
+                .get_mut(entries_start..names_start)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::encrypt_archive(entry_bytes, key, game_keys::KeyLayout::Rpf7Aes);
+            let name_bytes = toc
+                .get_mut(names_start..names_end)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::encrypt_archive(name_bytes, key, game_keys::KeyLayout::Rpf7Aes);
+        }
+        _ => return Err("this archive version cannot be edited".into()),
+    }
+    Ok(())
+}
+
+/// Finds the key and produces a working copy whose table of contents is
+/// plaintext, so the existing writers can plan and rewrite it.
+fn prepare_write_source(
+    project: &Project,
+    path: &Path,
+    last_game: Option<&Path>,
+    allow_keys: bool,
+    cancel: &CancelToken,
+) -> Result<WriteSource, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut head = [0u8; 20];
+    let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    let header = rpf::parse_header(&head[..read]).ok_or_else(|| "not an RPF archive".to_owned())?;
+    if rpf::is_readable(&header) {
+        let archive = rpf::parse_any_file(path)?;
+        return Ok(WriteSource {
+            archive,
+            source: path.to_path_buf(),
+            key: None,
+            encryption: header.encryption,
+            _working: None,
+        });
+    }
+    if !rpf::is_decryptable(&header) {
+        return Err("this archive cannot be edited".into());
+    }
+    if !allow_keys {
+        return Err("local game keys are disabled".into());
+    }
+    let need = rpf::toc_length(&header)
+        .filter(|need| *need <= rpf::MAX_TOC_BYTES)
+        .ok_or_else(|| "the table of contents is too large".to_owned())?;
+    let need =
+        usize::try_from(need).map_err(|_| "the table of contents is too large".to_owned())?;
+    let mut toc = vec![0u8; need];
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    file.read_exact(&mut toc)
+        .map_err(|error| error.to_string())?;
+    let key = archive_key_from_local_game(project, last_game, &header, &toc, cancel)
+        .map_err(|_| "the archive key was not found in a local game executable".to_owned())?;
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    decrypt_archive_ranges(header.version, &header, &mut toc, &key)?;
+    let debug = if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
+        file.seek(SeekFrom::Start(header.debug_offset))
+            .map_err(|error| error.to_string())?;
+        let mut debug = Vec::new();
+        file.take(rpf::MAX_RPF6_NAMES + 1)
+            .read_to_end(&mut debug)
+            .map_err(|error| error.to_string())?;
+        if debug.len() as u64 > rpf::MAX_RPF6_NAMES {
+            return Err("the debug names are too large".into());
+        }
+        game_keys::decrypt_archive(&mut debug, &key, game_keys::KeyLayout::Rpf6);
+        Some(debug)
+    } else {
+        None
+    };
+    match header.version {
+        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => toc[16..20].copy_from_slice(&0u32.to_le_bytes()),
+        rpf::RPF6_MAGIC => toc[12..16].copy_from_slice(&0u32.to_be_bytes()),
+        _ => toc[12..16].copy_from_slice(&0u32.to_le_bytes()),
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let working = tempfile::Builder::new()
+        .prefix(".vice-dec-")
+        .tempfile_in(parent)
+        .map_err(|error| error.to_string())?;
+    std::fs::copy(path, working.path()).map_err(|error| error.to_string())?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .open(working.path())
+        .map_err(|error| error.to_string())?;
+    out.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    out.write_all(&toc).map_err(|error| error.to_string())?;
+    if let Some(debug) = debug {
+        out.seek(SeekFrom::Start(header.debug_offset))
+            .map_err(|error| error.to_string())?;
+        out.write_all(&debug).map_err(|error| error.to_string())?;
+    }
+    out.sync_all().map_err(|error| error.to_string())?;
+    drop(out);
+    let archive = rpf::parse_any_file(working.path())?;
+    Ok(WriteSource {
+        archive,
+        source: working.path().to_path_buf(),
+        key: Some(key),
+        encryption: header.encryption,
+        _working: Some(working),
+    })
+}
+
+/// Re-encrypts a rewritten archive's table of contents and restores its
+/// encryption marker.
+fn encrypt_written_archive(
+    path: &Path,
+    key: &[u8; game_keys::KEY_BYTES],
+    encryption: u32,
+) -> Result<(), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    let mut head = [0u8; 20];
+    let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    let header = rpf::parse_header(&head[..read]).ok_or_else(|| "not an RPF archive".to_owned())?;
+    let need = rpf::toc_length(&header)
+        .filter(|need| *need <= rpf::MAX_TOC_BYTES)
+        .ok_or_else(|| "the table of contents is too large".to_owned())?;
+    let need =
+        usize::try_from(need).map_err(|_| "the table of contents is too large".to_owned())?;
+    let mut toc = vec![0u8; need];
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    file.read_exact(&mut toc)
+        .map_err(|error| error.to_string())?;
+    encrypt_archive_ranges(header.version, &header, &mut toc, key)?;
+    match header.version {
+        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => toc[16..20].copy_from_slice(&encryption.to_le_bytes()),
+        rpf::RPF6_MAGIC => toc[12..16].copy_from_slice(&encryption.to_be_bytes()),
+        _ => toc[12..16].copy_from_slice(&encryption.to_le_bytes()),
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    file.write_all(&toc).map_err(|error| error.to_string())?;
+    if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
+        let start = header.debug_offset;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|error| error.to_string())?;
+        let mut debug = Vec::new();
+        file.read_to_end(&mut debug)
+            .map_err(|error| error.to_string())?;
+        game_keys::encrypt_archive(&mut debug, key, game_keys::KeyLayout::Rpf6);
+        file.seek(SeekFrom::Start(start))
+            .map_err(|error| error.to_string())?;
+        file.write_all(&debug).map_err(|error| error.to_string())?;
+    }
+    file.sync_all().map_err(|error| error.to_string())
+}
+
+/// Parses a rewritten archive, decrypting its table of contents when the
+/// source was encrypted.
+fn parse_written_archive(
+    path: &Path,
+    key: Option<&[u8; game_keys::KEY_BYTES]>,
+) -> Result<rpf::RpfArchive, String> {
+    let Some(key) = key else {
+        return rpf::parse_any_file(path);
+    };
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut head = [0u8; 20];
+    let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    let header = rpf::parse_header(&head[..read]).ok_or_else(|| "not an RPF archive".to_owned())?;
+    let need = rpf::toc_length(&header)
+        .filter(|need| *need <= rpf::MAX_TOC_BYTES)
+        .ok_or_else(|| "the table of contents is too large".to_owned())?;
+    let need =
+        usize::try_from(need).map_err(|_| "the table of contents is too large".to_owned())?;
+    let mut toc = vec![0u8; need];
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    file.read_exact(&mut toc)
+        .map_err(|error| error.to_string())?;
+    decrypt_archive_ranges(header.version, &header, &mut toc, key)?;
+    let debug = if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
+        file.seek(SeekFrom::Start(header.debug_offset))
+            .map_err(|error| error.to_string())?;
+        let mut debug = Vec::new();
+        file.take(rpf::MAX_RPF6_NAMES + 1)
+            .read_to_end(&mut debug)
+            .map_err(|error| error.to_string())?;
+        if debug.len() as u64 > rpf::MAX_RPF6_NAMES {
+            return Err("the debug names are too large".into());
+        }
+        game_keys::decrypt_archive(&mut debug, key, game_keys::KeyLayout::Rpf6);
+        Some(debug)
+    } else {
+        None
+    };
+    rpf::parse_decrypted(&toc, debug.as_deref()).map_err(|error| error.to_string())
+}
+
+struct ReplaceRequest<'a> {
+    project: &'a Project,
+    last_game: Option<&'a Path>,
+    allow_keys: bool,
+    path: &'a Path,
+    entry_index: usize,
+    expected_name: &'a str,
+    replacement: &'a Path,
+    cancel: &'a CancelToken,
+}
+
 /// Rewrites the archive beside itself, verifies the result, and swaps it in
 /// after keeping the original as `<archive>.vice.bak`.
-fn replace_archive_on_disk(
-    path: &Path,
-    entry_index: usize,
-    expected_name: &str,
-    replacement: &Path,
-    cancel: &CancelToken,
-) -> Result<(), String> {
+fn replace_archive_on_disk(request: ReplaceRequest<'_>) -> Result<(), String> {
+    let ReplaceRequest {
+        project,
+        last_game,
+        allow_keys,
+        path,
+        entry_index,
+        expected_name,
+        replacement,
+        cancel,
+    } = request;
     let metadata = std::fs::metadata(replacement).map_err(|error| error.to_string())?;
     if metadata.len() > rpf::MAX_EXTRACT_BYTES {
         return Err("the replacement file is too large".into());
@@ -1428,13 +1762,22 @@ fn replace_archive_on_disk(
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    let archive = rpf::parse_any_file(path)?;
+    let source = prepare_write_source(project, path, last_game, allow_keys, cancel)?;
+    let archive = &source.archive;
     let entry = archive
         .entries
         .get(entry_index)
         .ok_or_else(|| "the entry index is out of range".to_owned())?;
     if entry.name != expected_name {
         return Err("the archive changed while replacing".into());
+    }
+    if source.key.is_some()
+        && archive.header.version == rpf::RPF7_MAGIC
+        && source.encryption == rpf::ENCRYPTION_AES
+        && matches!(entry.kind, rpf::RpfEntryKind::Resource { .. })
+        && entry.name.to_ascii_lowercase().ends_with(".ysc")
+    {
+        return Err("encrypted file data is not supported".into());
     }
     // A DDS chosen for a resource is converted before the rewrite; other
     // entry types still take the chosen file's bytes verbatim.
@@ -1472,10 +1815,16 @@ fn replace_archive_on_disk(
         match entry.kind {
             rpf::RpfEntryKind::Binary {
                 encrypted: false, ..
-            } => rpf::replace_rpf7_entry(path, temp.path(), &archive, entry_index, &bytes)?,
-            rpf::RpfEntryKind::Resource { .. } => {
-                rpf::replace_rpf7_resource(path, temp.path(), &archive, entry_index, &bytes)?
+            } => {
+                rpf::replace_rpf7_entry(&source.source, temp.path(), archive, entry_index, &bytes)?
             }
+            rpf::RpfEntryKind::Resource { .. } => rpf::replace_rpf7_resource(
+                &source.source,
+                temp.path(),
+                archive,
+                entry_index,
+                &bytes,
+            )?,
             _ => return Err("this entry cannot be replaced".into()),
         }
     } else {
@@ -1484,12 +1833,21 @@ fn replace_archive_on_disk(
             rpf::RpfEntryKind::Resource { .. } => rpf::LegacyNew::Resource(bytes.clone()),
             _ => return Err("this entry cannot be replaced".into()),
         };
-        rpf::replace_legacy_entry(path, temp.path(), &archive, entry_index, replacement)?;
+        rpf::replace_legacy_entry(
+            &source.source,
+            temp.path(),
+            archive,
+            entry_index,
+            replacement,
+        )?;
     }
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    let verified = rpf::parse_any_file(temp.path())?;
+    if let Some(key) = &source.key {
+        encrypt_written_archive(temp.path(), key, source.encryption)?;
+    }
+    let verified = parse_written_archive(temp.path(), source.key.as_ref())?;
     rpf::validate_data_ranges(temp.path(), &verified)?;
     let check = verified
         .entries
@@ -1518,7 +1876,7 @@ fn replace_archive_on_disk(
             return Err("the rewritten entry is not a file".to_owned());
         }
     }
-    commit_archive(temp, path)
+    commit_archive(temp, path, &verified)
 }
 
 /// Reads an exact byte range from an archive or file.
@@ -1620,12 +1978,15 @@ fn texture_import_extension(game: Game) -> Option<&'static str> {
 /// Verifies a rewritten archive and swaps it into place after keeping the
 /// previous archive as `<archive>.vice.bak`.
 #[cfg(windows)]
-fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
+fn commit_archive(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    verified: &rpf::RpfArchive,
+) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
 
-    let parsed = rpf::parse_any_file(temp.path())?;
-    rpf::validate_data_ranges(temp.path(), &parsed)?;
+    rpf::validate_data_ranges(temp.path(), verified)?;
     let backup = archive_backup_path(path);
     remove_old_backup(&backup)?;
     let wide = |value: &Path| {
@@ -1657,9 +2018,12 @@ fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), Stri
 }
 
 #[cfg(not(windows))]
-fn commit_archive(temp: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
-    let parsed = rpf::parse_any_file(temp.path())?;
-    rpf::validate_data_ranges(temp.path(), &parsed)?;
+fn commit_archive(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    verified: &rpf::RpfArchive,
+) -> Result<(), String> {
+    rpf::validate_data_ranges(temp.path(), verified)?;
     let backup = archive_backup_path(path);
     remove_old_backup(&backup)?;
     std::fs::rename(path, &backup).map_err(|error| error.to_string())?;
@@ -5429,6 +5793,9 @@ impl Shell {
         let done_path = disk_path.clone();
         let expected_name = name.clone();
         let scheduler = self.scheduler.clone();
+        let last_game = self.prefs.last_game_directory.clone();
+        let allow_keys = self.prefs.use_local_archive_keys;
+        let job_project = project.clone();
         let job = scheduler.submit(
             Priority::Critical,
             Some(format!("archive-write:{}", disk_path.display())),
@@ -5436,7 +5803,14 @@ impl Shell {
                 if cancel.is_cancelled() {
                     return Err("cancelled".into());
                 }
-                let parsed = rpf::parse_any_file(&disk_path)?;
+                let source = prepare_write_source(
+                    &job_project,
+                    &disk_path,
+                    last_game.as_deref(),
+                    allow_keys,
+                    &cancel,
+                )?;
+                let parsed = &source.archive;
                 let current = parsed
                     .entries
                     .get(entry)
@@ -5450,15 +5824,18 @@ impl Shell {
                     .tempfile_in(parent)
                     .map_err(|error| error.to_string())?;
                 if parsed.header.version == rpf::RPF7_MAGIC {
-                    rpf::delete_rpf7_entry(&disk_path, temp.path(), &parsed, entry)?;
+                    rpf::delete_rpf7_entry(&source.source, temp.path(), parsed, entry)?;
                 } else {
-                    rpf::delete_legacy_entry(&disk_path, temp.path(), &parsed, entry)?;
+                    rpf::delete_legacy_entry(&source.source, temp.path(), parsed, entry)?;
                 }
-                let verified = rpf::parse_any_file(temp.path())?;
+                if let Some(key) = &source.key {
+                    encrypt_written_archive(temp.path(), key, source.encryption)?;
+                }
+                let verified = parse_written_archive(temp.path(), source.key.as_ref())?;
                 if verified.entries.len() >= parsed.entries.len() {
                     return Err("the rewritten archive did not verify".into());
                 }
-                commit_archive(temp, &disk_path)
+                commit_archive(temp, &disk_path, &verified)
             },
         );
         cx.spawn(async move |this, cx| {
@@ -7557,17 +7934,23 @@ impl Shell {
                     let scheduler = shell.scheduler.clone();
                     let job_name = name.clone();
                     let job_path_for_job = job_path.clone();
+                    let job_project = project.clone();
+                    let last_game = shell.prefs.last_game_directory.clone();
+                    let allow_keys = shell.prefs.use_local_archive_keys;
                     let job = scheduler.submit(
                         Priority::Critical,
                         Some(format!("archive-write:{}", job_path.display())),
                         move |cancel| {
-                            replace_archive_on_disk(
-                                &job_path_for_job,
+                            replace_archive_on_disk(ReplaceRequest {
+                                project: &job_project,
+                                last_game: last_game.as_deref(),
+                                allow_keys,
+                                path: &job_path_for_job,
                                 entry_index,
-                                &job_name,
-                                &replacement,
-                                &cancel,
-                            )
+                                expected_name: &job_name,
+                                replacement: &replacement,
+                                cancel: &cancel,
+                            })
                         },
                     );
                     Some((project, path, restore_target, job, job_path, surface_id))
@@ -7683,6 +8066,9 @@ impl Shell {
                     let scheduler = shell.scheduler.clone();
                     let job_name = name.clone();
                     let job_path_for_job = job_path.clone();
+                    let job_project = project.clone();
+                    let last_game = shell.prefs.last_game_directory.clone();
+                    let allow_keys = shell.prefs.use_local_archive_keys;
                     let job = scheduler.submit(
                         Priority::Critical,
                         Some(format!("archive-write:{}", job_path.display())),
@@ -7697,7 +8083,14 @@ impl Shell {
                             }
                             let bytes =
                                 std::fs::read(&source_file).map_err(|error| error.to_string())?;
-                            let parsed = rpf::parse_any_file(&job_path_for_job)?;
+                            let source = prepare_write_source(
+                                &job_project,
+                                &job_path_for_job,
+                                last_game.as_deref(),
+                                allow_keys,
+                                &cancel,
+                            )?;
+                            let parsed = &source.archive;
                             let resource = if parsed.header.version == rpf::RPF7_MAGIC {
                                 bytes.starts_with(b"RSC7")
                             } else {
@@ -7714,18 +8107,18 @@ impl Shell {
                             let new_index = if parsed.header.version == rpf::RPF7_MAGIC {
                                 if resource {
                                     rpf::add_rpf7_resource(
-                                        &job_path_for_job,
+                                        &source.source,
                                         temp.path(),
-                                        &parsed,
+                                        parsed,
                                         parent,
                                         &job_name,
                                         bytes,
                                     )?
                                 } else {
                                     rpf::add_rpf7_file(
-                                        &job_path_for_job,
+                                        &source.source,
                                         temp.path(),
-                                        &parsed,
+                                        parsed,
                                         parent,
                                         &job_name,
                                         bytes,
@@ -7738,15 +8131,18 @@ impl Shell {
                                     rpf::LegacyNew::Binary(bytes)
                                 };
                                 rpf::add_legacy_entry(
-                                    &job_path_for_job,
+                                    &source.source,
                                     temp.path(),
-                                    &parsed,
+                                    parsed,
                                     parent,
                                     &job_name,
                                     entry,
                                 )?
                             };
-                            let verified = rpf::parse_any_file(temp.path())?;
+                            if let Some(key) = &source.key {
+                                encrypt_written_archive(temp.path(), key, source.encryption)?;
+                            }
+                            let verified = parse_written_archive(temp.path(), source.key.as_ref())?;
                             if verified.entries.len() != parsed.entries.len() + 1 {
                                 return Err("the rewritten archive did not verify".into());
                             }
@@ -7777,7 +8173,7 @@ impl Shell {
                             } else if entry.size() != Some(expected_len) {
                                 return Err("the rewritten archive did not verify".into());
                             }
-                            commit_archive(temp, &job_path_for_job)
+                            commit_archive(temp, &job_path_for_job, &verified)
                         },
                     );
                     Some((project, path, restore_target, job, job_path, surface_id))
@@ -7847,7 +8243,7 @@ impl Shell {
         if !self.begin_archive_write(&disk_path, cx) {
             return;
         }
-        if let Err(error) = rpf::parse_any_file(&backup) {
+        if let Err(error) = backup_is_archive(&backup) {
             self.end_archive_write(&disk_path);
             self.feedback =
                 Feedback::error(tf("rpf.restore_failed", &[("reason", error.as_str())]));
@@ -8541,6 +8937,86 @@ mod export_tests {
             read_dds_export(&project, Path::new("wall.dds")).ok(),
             Some(bytes)
         );
+    }
+}
+
+#[cfg(test)]
+mod encrypted_write_tests {
+    use super::{encrypt_written_archive, parse_written_archive, prepare_write_source};
+    use crate::rpf;
+    use crate::scheduler::CancelToken;
+    use std::fs;
+    use vice_core::{Game, Project};
+
+    fn write_key(exe: &str, key: &[u8; 32]) {
+        let mut bytes = vec![0u8; 2048];
+        bytes[512..544].copy_from_slice(key);
+        fs::write(exe, bytes).unwrap();
+    }
+
+    #[test]
+    fn decrypts_plans_rewrites_and_reencrypts_each_layout() {
+        for (name, fixture, exe, hello) in [
+            (
+                "rpf7",
+                crate::rpf::tests::sample_rpf_encrypted() as (Vec<u8>, [u8; 32]),
+                "GTA5.exe",
+                2usize,
+            ),
+            (
+                "rpf2",
+                crate::rpf::tests::sample_rpf2_with_data_encrypted(),
+                "GTAIV.exe",
+                1,
+            ),
+            (
+                "rpf6",
+                crate::rpf::tests::sample_rpf6_with_data_encrypted(),
+                "rdr.exe",
+                3,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let project =
+                Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+            let source_path = temp.path().join(format!("{name}.rpf"));
+            fs::write(&source_path, &fixture.0).unwrap();
+            write_key(&temp.path().join(exe).display().to_string(), &fixture.1);
+            let cancel = CancelToken::never();
+            let source = prepare_write_source(&project, &source_path, None, true, &cancel).unwrap();
+            assert!(source.key.is_some(), "{name} should use a key");
+            let rewritten = temp.path().join(format!("{name}.out"));
+            let replacement = b"encrypted replacement".to_vec();
+            if source.archive.header.version == rpf::RPF7_MAGIC {
+                rpf::replace_rpf7_entry(
+                    &source.source,
+                    &rewritten,
+                    &source.archive,
+                    hello,
+                    &replacement,
+                )
+                .unwrap();
+            } else {
+                rpf::replace_legacy_entry(
+                    &source.source,
+                    &rewritten,
+                    &source.archive,
+                    hello,
+                    rpf::LegacyNew::Binary(replacement.clone()),
+                )
+                .unwrap();
+            }
+            encrypt_written_archive(&rewritten, source.key.as_ref().unwrap(), source.encryption)
+                .unwrap();
+            let verified = parse_written_archive(&rewritten, source.key.as_ref()).unwrap();
+            rpf::validate_data_ranges(&rewritten, &verified).unwrap();
+            assert_eq!(
+                verified.entries[hello].size(),
+                Some(replacement.len() as u32),
+                "{name}"
+            );
+            assert_eq!(verified.entries[hello].name, "hello.txt");
+        }
     }
 }
 
