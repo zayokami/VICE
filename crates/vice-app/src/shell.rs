@@ -429,6 +429,41 @@ enum ArchiveIndexError {
 /// Bound the archive search index so a pathological project cannot exhaust
 /// memory. The search view says when the cap was reached.
 const MAX_ARCHIVE_SEARCH_ENTRIES: usize = 500_000;
+/// A nested archive is read completely into memory.
+const MAX_NESTED_BYTES: u64 = 256 * 1024 * 1024;
+/// Prevent pathological chains of archives inside archives.
+const MAX_NESTED_LEVELS: usize = 8;
+
+/// Parses an archive stored inside another archive.
+fn parse_archive_bytes(bytes: &[u8]) -> Result<rpf::RpfArchive, String> {
+    let head = bytes
+        .get(..20)
+        .ok_or_else(|| "the nested archive is incomplete".to_owned())?;
+    let header =
+        rpf::parse_header(head).ok_or_else(|| "the nested archive is not an RPF".to_owned())?;
+    if !rpf::is_readable(&header) {
+        return Err("the nested archive is encrypted".into());
+    }
+    let length = rpf::toc_length(&header)
+        .filter(|length| *length <= rpf::MAX_TOC_BYTES)
+        .ok_or_else(|| "the nested archive is too large".to_owned())?;
+    let length =
+        usize::try_from(length).map_err(|_| "the nested archive is too large".to_owned())?;
+    let toc = bytes
+        .get(..length)
+        .ok_or_else(|| "the nested archive is incomplete".to_owned())?;
+    let debug = if header.version == rpf::RPF6_MAGIC && header.debug_offset != 0 {
+        let start = usize::try_from(header.debug_offset)
+            .map_err(|_| "the nested archive is too large".to_owned())?;
+        bytes.get(start..).map(|debug| {
+            let len = debug.len().min(rpf::MAX_RPF6_NAMES as usize);
+            &debug[..len]
+        })
+    } else {
+        None
+    };
+    rpf::parse_with_debug(toc, debug).map_err(|error| error.to_string())
+}
 
 enum ExtractError {
     Read(std::io::Error),
@@ -541,8 +576,14 @@ fn reason_text(reason: &str) -> String {
         "the texture name is too long" => t("texture.reason_name"),
         "the texture is too large" => t("texture.reason_too_large"),
         "this DDS format is not supported in a WTD" => t("texture.reason_wtd_format"),
+        "cube and volume textures cannot be replaced yet" => t("texture.reason_shape_replace"),
+        "the dictionary changed while replacing" => t("texture.reason_changed"),
+        "the backup file is not a VICE dictionary backup" => t("texture.reason_backup"),
+        "the dictionary is too large" => t("texture.reason_dict_too_large"),
         "only .ytd resources can be rebuilt from a DDS" => t("rpf.reason_resource_dds"),
         "only .wtd resources can be rebuilt from a DDS" => t("rpf.reason_resource_wtd_dds"),
+        "the nested archive is encrypted" => t("rpf.nested_encrypted"),
+        "the nested archive is too large" => t("rpf.nested_too_large"),
         "the replacement is not an RSC5 resource file" => t("rpf.reason_resource_rsc5"),
         "this entry cannot be replaced" => t("rpf.reason_entry_type"),
         "the entry type does not match the replacement" => t("rpf.reason_entry_type"),
@@ -559,21 +600,34 @@ struct ExtractAllSummary {
     cancelled: bool,
 }
 
+/// Which dictionary surface a texture replacement targets.
+#[derive(Clone, Copy)]
+enum DictionaryKind {
+    Ytd,
+    Wtd,
+}
+
+/// Where archive entry data comes from: a project file or a nested archive.
+struct ArchiveSource {
+    path: PathBuf,
+    bytes: Option<Arc<Vec<u8>>>,
+    version: u32,
+}
+
 /// Resolves a resource's extended stored size from its 16-byte prefix.
 fn resolve_extract_spec(
     project: &Project,
     source: &Path,
+    source_bytes: Option<&Arc<Vec<u8>>>,
     mut spec: rpf::RpfExtractSpec,
 ) -> Result<rpf::RpfExtractSpec, ExtractError> {
     if spec.extended_size {
-        let prefix = project
-            .read_asset_range(source, spec.offset, 16)
+        let prefix = read_archive_range(project, source, source_bytes, spec.offset, 16)
             .map_err(ExtractError::Read)?;
-        if prefix.bytes.len() < 16 {
+        if prefix.len() < 16 {
             return Err(ExtractError::Failed("the entry data is incomplete".into()));
         }
-        spec.stored_size =
-            rpf::resource_extended_size(&prefix.bytes).map_err(ExtractError::Failed)?;
+        spec.stored_size = rpf::resource_extended_size(&prefix).map_err(ExtractError::Failed)?;
         if u64::from(spec.stored_size) > rpf::MAX_EXTRACT_BYTES {
             return Err(ExtractError::TooLarge);
         }
@@ -581,11 +635,36 @@ fn resolve_extract_spec(
     Ok(spec)
 }
 
+/// Reads a byte range from the project file or from an in-memory nested
+/// archive. Short ranges come back short, matching the project reader.
+fn read_archive_range(
+    project: &Project,
+    source: &Path,
+    source_bytes: Option<&Arc<Vec<u8>>>,
+    offset: u64,
+    len: usize,
+) -> std::io::Result<Vec<u8>> {
+    if let Some(bytes) = source_bytes {
+        let start = usize::try_from(offset).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset too large")
+        })?;
+        if start >= bytes.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(len).min(bytes.len());
+        return Ok(bytes[start..end].to_vec());
+    }
+    project
+        .read_asset_range(source, offset, len)
+        .map(|range| range.bytes)
+}
+
 /// Reads, prepares, and atomically writes one archive entry. The temporary file
 /// lives beside the target so a crash never leaves a truncated final file.
 fn write_archive_entry(
     project: &Project,
     source: &Path,
+    source_bytes: Option<&Arc<Vec<u8>>>,
     target: &Path,
     version: u32,
     spec: &rpf::RpfExtractSpec,
@@ -596,18 +675,22 @@ fn write_archive_entry(
     if target.symlink_metadata().is_ok() {
         return Err(ExtractError::Exists);
     }
-    let spec = resolve_extract_spec(project, source, *spec)?;
-    let range = project
-        .read_asset_range(source, spec.offset, spec.stored_size as usize)
-        .map_err(ExtractError::Read)?;
-    if range.bytes.len() < spec.stored_size as usize {
+    let spec = resolve_extract_spec(project, source, source_bytes, *spec)?;
+    let range = read_archive_range(
+        project,
+        source,
+        source_bytes,
+        spec.offset,
+        spec.stored_size as usize,
+    )
+    .map_err(ExtractError::Read)?;
+    if range.len() < spec.stored_size as usize {
         return Err(ExtractError::Failed("the entry data is incomplete".into()));
     }
     if cancel.is_cancelled() {
         return Err(ExtractError::Failed("the extraction was cancelled".into()));
     }
-    let data =
-        rpf::prepare_extracted(&spec, &range.bytes, version).map_err(ExtractError::Failed)?;
+    let data = rpf::prepare_extracted(&spec, &range, version).map_err(ExtractError::Failed)?;
     if cancel.is_cancelled() {
         return Err(ExtractError::Failed("the extraction was cancelled".into()));
     }
@@ -1476,6 +1559,56 @@ fn write_new_project_file(project: &Project, relative: &Path, bytes: &[u8]) -> R
     }
 }
 
+/// Writes a rebuilt texture dictionary over its project file. The previous
+/// file is kept as `<file>.vice.bak` after checking that an existing backup
+/// really is a dictionary.
+fn write_dictionary_file(
+    project: &Project,
+    relative: &Path,
+    bytes: &[u8],
+    is_wtd: bool,
+) -> Result<(), String> {
+    let target = project.root.join(relative);
+    let metadata = target
+        .symlink_metadata()
+        .map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("the target is not a regular file".into());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "the target escaped the project".to_owned())?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| "the target has no name".to_owned())?
+        .to_string_lossy();
+    let backup = target.with_file_name(format!("{name}.vice.bak"));
+    if backup.symlink_metadata().is_ok() {
+        let old = std::fs::read(&backup).map_err(|error| error.to_string())?;
+        let valid = if is_wtd {
+            wtd::parse(&old).is_ok()
+        } else {
+            ytd::parse(&old).is_ok()
+        };
+        if !valid {
+            return Err("the backup file is not a VICE dictionary backup".into());
+        }
+        std::fs::remove_file(&backup).map_err(|error| error.to_string())?;
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix(".vice-dict-")
+        .tempfile_in(parent)
+        .map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    std::fs::copy(&target, &backup).map_err(|error| error.to_string())?;
+    file.persist(&target)
+        .map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
 fn texture_import_extension(game: Game) -> Option<&'static str> {
     match game {
         Game::GtaVLegacy => Some("ytd"),
@@ -1619,7 +1752,9 @@ impl Shell {
         self.scheduler.cancel_prefix("extract:");
         self.scheduler.cancel_prefix("rpf-preview:");
         self.scheduler.cancel_prefix("rpf-sniff:");
+        self.scheduler.cancel_prefix("nested-read:");
         self.scheduler.cancel_key("conflict-scan");
+        self.scheduler.cancel_key("dictionary-replace");
         self.hashgen = None;
     }
 
@@ -5149,6 +5284,11 @@ impl Shell {
         let Some(surface) = &self.rpf else {
             return;
         };
+        if surface.source_bytes.is_some() {
+            self.feedback = Feedback::error(t("rpf.nested_read_only"));
+            cx.notify();
+            return;
+        }
         let Some(archive) = &surface.archive else {
             return;
         };
@@ -6127,6 +6267,181 @@ impl Shell {
         self.start_ytd(project, path, window, cx);
     }
 
+    pub fn replace_ytd_texture(&mut self, cx: &mut Context<Self>) {
+        self.replace_dictionary_texture(DictionaryKind::Ytd, cx);
+    }
+
+    pub fn replace_wtd_texture(&mut self, cx: &mut Context<Self>) {
+        self.replace_dictionary_texture(DictionaryKind::Wtd, cx);
+    }
+
+    fn replace_dictionary_texture(&mut self, kind: DictionaryKind, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let prepared = match kind {
+            DictionaryKind::Ytd => self.ytd.as_ref().and_then(|surface| {
+                let dictionary = surface.dictionary.as_ref()?;
+                let index = surface.selected?;
+                Some((
+                    surface.path.clone(),
+                    surface.id,
+                    index,
+                    dictionary.textures.get(index)?.name.clone(),
+                ))
+            }),
+            DictionaryKind::Wtd => self.wtd.as_ref().and_then(|surface| {
+                let dictionary = surface.dictionary.as_ref()?;
+                let index = surface.selected?;
+                Some((
+                    surface.path.clone(),
+                    surface.id,
+                    index,
+                    dictionary.textures.get(index)?.name.clone(),
+                ))
+            }),
+        };
+        let Some((path, id, index, name)) = prepared else {
+            self.feedback = Feedback::error(t("texture.replace_missing"));
+            cx.notify();
+            return;
+        };
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("texture.choose_dds").into()),
+        });
+        let scheduler = self.scheduler.clone();
+        cx.spawn(async move |this, cx| {
+            let chosen = match dialog.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.feedback = Feedback::error(tf(
+                            "error.open_picker",
+                            &[("reason", &error.to_string())],
+                        ));
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(_) => None,
+            };
+            let Some(dds_path) = chosen else {
+                return;
+            };
+            let job_path = path.clone();
+            let job_name = name.clone();
+            let job_project = project.clone();
+            let job = scheduler.submit(
+                Priority::Normal,
+                Some("dictionary-replace".into()),
+                move |cancel| {
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    let metadata =
+                        std::fs::metadata(&dds_path).map_err(|error| error.to_string())?;
+                    if metadata.len() > texture::MAX_TEXTURE_BYTES {
+                        return Err("the DDS is too large".into());
+                    }
+                    let dds_bytes = std::fs::read(&dds_path).map_err(|error| error.to_string())?;
+                    let dds = texture::parse_dds_texture(&dds_bytes)?;
+                    let probe = job_project
+                        .read_asset_range(&job_path, 0, 0)
+                        .map_err(|error| error.to_string())?;
+                    let limit = match kind {
+                        DictionaryKind::Ytd => ytd::MAX_YTD_BYTES,
+                        DictionaryKind::Wtd => wtd::MAX_WTD_BYTES,
+                    };
+                    if probe.len > limit {
+                        return Err("the dictionary is too large".into());
+                    }
+                    let range = job_project
+                        .read_asset_range(&job_path, 0, probe.len as usize)
+                        .map_err(|error| error.to_string())?;
+                    if range.bytes.len() as u64 != probe.len {
+                        return Err("the dictionary changed while replacing".into());
+                    }
+                    let rebuilt = match kind {
+                        DictionaryKind::Ytd => {
+                            let dictionary =
+                                ytd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                            if dictionary
+                                .textures
+                                .get(index)
+                                .map(|texture| texture.name.as_str())
+                                != Some(job_name.as_str())
+                            {
+                                return Err("the dictionary changed while replacing".into());
+                            }
+                            let rebuilt = dictionary.replace_with_dds(index, &dds)?;
+                            ytd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                            rebuilt
+                        }
+                        DictionaryKind::Wtd => {
+                            let dictionary =
+                                wtd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                            if dictionary
+                                .textures
+                                .get(index)
+                                .map(|texture| texture.name.as_str())
+                                != Some(job_name.as_str())
+                            {
+                                return Err("the dictionary changed while replacing".into());
+                            }
+                            let rebuilt = dictionary.replace_with_dds(index, &dds)?;
+                            wtd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                            rebuilt
+                        }
+                    };
+                    write_dictionary_file(
+                        &job_project,
+                        &job_path,
+                        &rebuilt,
+                        matches!(kind, DictionaryKind::Wtd),
+                    )?;
+                    Ok(())
+                },
+            );
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(()) => {
+                    shell.feedback = Feedback::Text(tf("texture.replace_done", &[("name", &name)]));
+                    match kind {
+                        DictionaryKind::Ytd => {
+                            if shell.ytd.as_ref().is_some_and(|surface| surface.id == id) {
+                                shell.start_ytd(project, path, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                        DictionaryKind::Wtd => {
+                            if shell.wtd.as_ref().is_some_and(|surface| surface.id == id) {
+                                shell.start_wtd(project, path, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf(
+                        "texture.replace_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn retry_ytd_texture(&mut self, cx: &mut Context<Self>) {
         let Some(index) = self.ytd.as_ref().and_then(|surface| surface.selected) else {
             return;
@@ -6136,6 +6451,7 @@ impl Shell {
 
     pub fn close_ytd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scheduler.cancel_prefix("ytd-");
+        self.scheduler.cancel_key("dictionary-replace");
         self.ytd = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -6196,6 +6512,9 @@ impl Shell {
             scroll: UniformListScrollHandle::new(),
             preview: None,
             texture_candidates: HashMap::new(),
+            source_bytes: None,
+            levels: Vec::new(),
+            nested_labels: Vec::new(),
         });
         window.focus(&focus, cx);
         cx.notify();
@@ -6267,30 +6586,172 @@ impl Shell {
     }
 
     pub fn archive_enter(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(surface) = self.rpf.as_mut() else {
+        let mut nested = false;
+        {
+            let Some(surface) = self.rpf.as_mut() else {
+                return;
+            };
+            surface.preview = None;
+            let Some(entry_index) = surface.visible.get(index).copied() else {
+                return;
+            };
+            let Some(archive) = surface.archive.as_ref() else {
+                return;
+            };
+            let entry = &archive.entries[entry_index];
+            let is_dir = entry.is_dir();
+            let is_nested = entry.name.to_ascii_lowercase().ends_with(".rpf");
+            if is_dir {
+                let query = surface.query.clone();
+                let children = rpf::filtered_children(archive, entry_index, &query);
+                surface.current = entry_index;
+                surface.visible = children;
+                surface.selected = None;
+                surface.selection.clear();
+                surface.anchor = None;
+                surface.scroll = UniformListScrollHandle::new();
+            } else {
+                surface.select(index);
+                nested = is_nested;
+            }
+        }
+        cx.notify();
+        if nested {
+            self.open_nested_archive(index, cx);
+        } else {
+            self.probe_archive_texture(cx);
+        }
+    }
+
+    /// Opens the selected entry when it is a nested `.rpf`.
+    pub fn open_selected_nested_archive(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.rpf.as_ref().and_then(|surface| surface.selected) else {
             return;
         };
-        surface.preview = None;
-        let Some(entry_index) = surface.visible.get(index).copied() else {
+        self.open_nested_archive(index, cx);
+    }
+
+    fn open_nested_archive(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(surface) = self.rpf.as_ref() else {
             return;
         };
+        if surface.levels.len() >= MAX_NESTED_LEVELS {
+            self.feedback = Feedback::error(t("rpf.nested_depth"));
+            cx.notify();
+            return;
+        }
         let Some(archive) = surface.archive.as_ref() else {
             return;
         };
-        if archive.entries[entry_index].is_dir() {
-            let query = surface.query.clone();
-            let children = rpf::filtered_children(archive, entry_index, &query);
-            surface.current = entry_index;
-            surface.visible = children;
-            surface.selected = None;
-            surface.selection.clear();
-            surface.anchor = None;
-            surface.scroll = UniformListScrollHandle::new();
-        } else {
-            surface.select(index);
+        let Some(entry_index) = surface.visible.get(index).copied() else {
+            return;
+        };
+        let Some(entry) = archive.entries.get(entry_index) else {
+            return;
+        };
+        let Some(spec) = entry.extract_spec() else {
+            return;
+        };
+        if spec.encrypted
+            || spec.resource
+            || u64::from(spec.stored_size) > MAX_NESTED_BYTES
+            || u64::from(spec.output_size) > MAX_NESTED_BYTES
+        {
+            self.feedback = Feedback::error(t("rpf.nested_unsupported"));
+            cx.notify();
+            return;
         }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let source = surface.path.clone();
+        let source_bytes = surface.source_bytes.clone();
+        let version = archive.header.version;
+        let id = surface.id;
+        let name = entry.name.clone();
+        self.scheduler.cancel_prefix(&format!("rpf-preview:{id}:"));
+        self.scheduler.cancel_key(&format!("rpf-sniff:{id}"));
+        self.feedback = Feedback::Idle;
         cx.notify();
-        self.probe_archive_texture(cx);
+        let job = self.scheduler.submit(
+            Priority::High,
+            Some(format!("nested-read:{id}")),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                let raw = read_archive_range(
+                    &project,
+                    &source,
+                    source_bytes.as_ref(),
+                    spec.offset,
+                    spec.stored_size as usize,
+                )
+                .map_err(|error| error.to_string())?;
+                if raw.len() < spec.stored_size as usize {
+                    return Err("the nested archive is incomplete".into());
+                }
+                let bytes = rpf::prepare_extracted(&spec, &raw, version)?;
+                if bytes.len() as u64 > MAX_NESTED_BYTES {
+                    return Err("the nested archive is too large".into());
+                }
+                let archive = parse_archive_bytes(&bytes)?;
+                Ok((Arc::new(bytes), archive))
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let Some(surface) = shell.rpf.as_mut().filter(|surface| surface.id == id) else {
+                    return;
+                };
+                match result {
+                    Ok((bytes, archive)) => {
+                        let Some(previous) = surface.archive.take() else {
+                            return;
+                        };
+                        let current = rpf::ArchiveLevel {
+                            archive: previous,
+                            source_bytes: surface.source_bytes.take(),
+                            current: surface.current,
+                            visible: std::mem::take(&mut surface.visible),
+                            selected: surface.selected.take(),
+                            selection: std::mem::take(&mut surface.selection),
+                            anchor: surface.anchor.take(),
+                            query: std::mem::take(&mut surface.query),
+                            scroll: std::mem::replace(
+                                &mut surface.scroll,
+                                UniformListScrollHandle::new(),
+                            ),
+                        };
+                        surface.levels.push(current);
+                        surface.nested_labels.push(name);
+                        surface.current = 0;
+                        surface.visible = rpf::sorted_children(&archive, 0);
+                        surface.selected = None;
+                        surface.selection.clear();
+                        surface.anchor = None;
+                        surface.query.clear();
+                        surface.scroll = UniformListScrollHandle::new();
+                        surface.preview = None;
+                        surface.texture_candidates.clear();
+                        surface.archive = Some(archive);
+                        surface.source_bytes = Some(bytes);
+                    }
+                    Err(reason) => {
+                        shell.feedback = Feedback::error(tf(
+                            "rpf.nested_failed",
+                            &[("reason", &reason_text(&reason))],
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn archive_select(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -6383,6 +6844,7 @@ impl Shell {
             return;
         };
         let source = surface.path.clone();
+        let source_bytes = surface.source_bytes.clone();
         let version = archive.header.version;
         let id = surface.id;
         surface.preview = Some(rpf::ArchivePreview {
@@ -6404,14 +6866,20 @@ impl Shell {
                 if cancel.is_cancelled() {
                     return Err("cancelled".to_owned());
                 }
-                let spec = resolve_extract_spec(&project, &source, spec).map_err(extract_reason)?;
-                let range = project
-                    .read_asset_range(&source, spec.offset, spec.stored_size as usize)
-                    .map_err(|error| error.to_string())?;
-                if range.bytes.len() < spec.stored_size as usize {
+                let spec = resolve_extract_spec(&project, &source, source_bytes.as_ref(), spec)
+                    .map_err(extract_reason)?;
+                let range = read_archive_range(
+                    &project,
+                    &source,
+                    source_bytes.as_ref(),
+                    spec.offset,
+                    spec.stored_size as usize,
+                )
+                .map_err(|error| error.to_string())?;
+                if range.len() < spec.stored_size as usize {
                     return Err("the entry data is incomplete".to_owned());
                 }
-                let bytes = rpf::prepare_extracted(&spec, &range.bytes, version)?;
+                let bytes = rpf::prepare_extracted(&spec, &range, version)?;
                 decode_archive_texture(extension.as_deref(), &bytes, texture_index)
             },
         );
@@ -6506,6 +6974,7 @@ impl Shell {
             return;
         };
         let source = surface.path.clone();
+        let source_bytes = surface.source_bytes.clone();
         let id = surface.id;
         let job = self.scheduler.submit(
             Priority::Normal,
@@ -6514,10 +6983,12 @@ impl Shell {
                 if cancel.is_cancelled() {
                     return false;
                 }
-                let Ok(range) = project.read_asset_range(&source, spec.offset, 16) else {
+                let Ok(range) =
+                    read_archive_range(&project, &source, source_bytes.as_ref(), spec.offset, 16)
+                else {
                     return false;
                 };
-                rpf::looks_like_texture(&range.bytes)
+                rpf::looks_like_texture(&range)
             },
         );
         cx.spawn(async move |this, cx| {
@@ -6602,6 +7073,29 @@ impl Shell {
         let Some(surface) = self.rpf.as_mut() else {
             return;
         };
+        if surface.current == 0
+            && let Some(level) = surface.levels.pop()
+        {
+            surface.nested_labels.pop();
+            surface.archive = Some(level.archive);
+            surface.source_bytes = level.source_bytes;
+            surface.current = level.current;
+            surface.visible = level.visible;
+            surface.selected = level.selected;
+            surface.selection = level.selection;
+            surface.anchor = level.anchor;
+            surface.query = level.query;
+            surface.scroll = level.scroll;
+            surface.preview = None;
+            surface.texture_candidates.clear();
+            self.scheduler
+                .cancel_prefix(&format!("rpf-preview:{}:", surface.id));
+            self.scheduler
+                .cancel_key(&format!("rpf-sniff:{}", surface.id));
+            cx.notify();
+            self.probe_archive_texture(cx);
+            return;
+        }
         let Some(archive) = surface.archive.as_ref() else {
             return;
         };
@@ -6629,7 +7123,9 @@ impl Shell {
         self.scheduler.cancel_prefix("extract:");
         self.scheduler.cancel_prefix("rpf-preview:");
         self.scheduler.cancel_prefix("rpf-sniff:");
+        self.scheduler.cancel_prefix("nested-read:");
         self.scheduler.cancel_key("conflict-scan");
+        self.scheduler.cancel_key("dictionary-replace");
         self.archive_filter = None;
         self.archive_texture_large = false;
         self.rpf = None;
@@ -6667,12 +7163,14 @@ impl Shell {
                 spec,
                 relative,
                 surface.path.clone(),
+                surface.source_bytes.clone(),
                 archive.header.version,
                 entry.name.clone(),
                 archive.header.encryption,
             ))
         };
-        let Some((spec, relative, source, version, name, encryption)) = prepared else {
+        let Some((spec, relative, source, source_bytes, version, name, encryption)) = prepared
+        else {
             return;
         };
         if spec.encrypted
@@ -6707,7 +7205,15 @@ impl Shell {
         let extract = self
             .scheduler
             .submit(Priority::Critical, Some(key), move |cancel| {
-                write_archive_entry(&project, &source, &target, version, &spec, &cancel)
+                write_archive_entry(
+                    &project,
+                    &source,
+                    source_bytes.as_ref(),
+                    &target,
+                    version,
+                    &spec,
+                    &cancel,
+                )
             });
         cx.spawn(async move |this, cx| {
             let result = match extract.await {
@@ -6748,7 +7254,6 @@ impl Shell {
         let Some(project) = self.project.clone() else {
             return;
         };
-        let source = surface.path.clone();
         let version = archive.header.version;
         let encryption = archive.header.encryption;
         let mut pending = Vec::new();
@@ -6784,7 +7289,12 @@ impl Shell {
                 pending.push((spec, relative));
             }
         }
-        self.extract_archive_entries(project, source, version, pending, skipped, cx);
+        let source = ArchiveSource {
+            path: surface.path.clone(),
+            bytes: surface.source_bytes.clone(),
+            version,
+        };
+        self.extract_archive_entries(project, source, pending, skipped, cx);
     }
 
     /// Extracts only the selected archive entries. Selected folders include
@@ -6842,10 +7352,18 @@ impl Shell {
                 }
                 pending.push((spec, relative));
             }
-            (surface.path.clone(), version, pending, skipped)
+            (
+                ArchiveSource {
+                    path: surface.path.clone(),
+                    bytes: surface.source_bytes.clone(),
+                    version,
+                },
+                pending,
+                skipped,
+            )
         };
-        let (source, version, pending, skipped) = prepared;
-        self.extract_archive_entries(project, source, version, pending, skipped, cx);
+        let (source, pending, skipped) = prepared;
+        self.extract_archive_entries(project, source, pending, skipped, cx);
     }
 
     /// Runs one batch extraction with the shared summary and cancellation
@@ -6853,8 +7371,7 @@ impl Shell {
     fn extract_archive_entries(
         &mut self,
         project: Project,
-        source: PathBuf,
-        version: u32,
+        source: ArchiveSource,
         pending: Vec<(rpf::RpfExtractSpec, PathBuf)>,
         skipped: usize,
         cx: &mut Context<Self>,
@@ -6891,7 +7408,15 @@ impl Shell {
                         break;
                     }
                     let target = project.root.join(&relative);
-                    match write_archive_entry(&project, &source, &target, version, &spec, &cancel) {
+                    match write_archive_entry(
+                        &project,
+                        &source.path,
+                        source.bytes.as_ref(),
+                        &target,
+                        source.version,
+                        &spec,
+                        &cancel,
+                    ) {
                         Ok(()) => summary.written += 1,
                         Err(ExtractError::Exists) => summary.skipped += 1,
                         Err(_) => summary.failed += 1,
@@ -6954,6 +7479,11 @@ impl Shell {
         let Some(surface) = &self.rpf else {
             return;
         };
+        if surface.source_bytes.is_some() {
+            self.feedback = Feedback::error(t("rpf.nested_read_only"));
+            cx.notify();
+            return;
+        }
         let Some(archive) = &surface.archive else {
             return;
         };
@@ -7085,6 +7615,11 @@ impl Shell {
         let Some(surface) = &self.rpf else {
             return;
         };
+        if surface.source_bytes.is_some() {
+            self.feedback = Feedback::error(t("rpf.nested_read_only"));
+            cx.notify();
+            return;
+        }
         let Some(archive) = &surface.archive else {
             return;
         };
@@ -7286,6 +7821,11 @@ impl Shell {
         let Some(surface) = &self.rpf else {
             return;
         };
+        if surface.source_bytes.is_some() {
+            self.feedback = Feedback::error(t("rpf.nested_read_only"));
+            cx.notify();
+            return;
+        }
         let path = surface.path.clone();
         let restore_target = if surface.current == 0 {
             None
@@ -7588,6 +8128,7 @@ impl Shell {
 
     pub fn close_wtd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scheduler.cancel_prefix("wtd-");
+        self.scheduler.cancel_key("dictionary-replace");
         self.wtd = None;
         window.focus(&self.list_focus, cx);
         cx.notify();

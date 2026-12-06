@@ -2563,6 +2563,15 @@ impl Shell {
         let inner = archive
             .map(|archive| rpf::inner_path(archive, surface.current))
             .unwrap_or_else(|| "/".into());
+        let inner = if surface.nested_labels.is_empty() {
+            inner
+        } else {
+            format!(
+                "{} / {}",
+                surface.nested_labels.join(" / "),
+                inner.trim_start_matches('/')
+            )
+        };
         let count = surface.visible.len();
         let total = archive
             .map(|archive| rpf::sorted_children(archive, surface.current).len())
@@ -2697,6 +2706,19 @@ impl Shell {
                         ..
                     }
                 );
+                if entry.name.to_ascii_lowercase().ends_with(".rpf") && !encrypted {
+                    panel = panel.child(
+                        action(
+                            "rpf-open-nested",
+                            t("rpf.open_nested"),
+                            cx,
+                            |shell, _, cx| shell.open_selected_nested_archive(cx),
+                        )
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.)),
+                    );
+                }
                 panel = panel.child(
                     action("rpf-extract", t("rpf.extract"), cx, |shell, _, cx| {
                         shell.extract_archive_entry(cx)
@@ -2725,7 +2747,8 @@ impl Shell {
                         .px(px(8.)),
                     );
                 }
-                let replaceable = archive.is_some_and(|archive| rpf::is_writable(&archive.header))
+                let replaceable = surface.source_bytes.is_none()
+                    && archive.is_some_and(|archive| rpf::is_writable(&archive.header))
                     && matches!(
                         entry.kind,
                         rpf::RpfEntryKind::Binary {
@@ -2744,7 +2767,9 @@ impl Shell {
                     );
                 }
             }
-            if archive.is_some_and(|archive| rpf::is_writable(&archive.header)) {
+            if surface.source_bytes.is_none()
+                && archive.is_some_and(|archive| rpf::is_writable(&archive.header))
+            {
                 panel = panel.child(
                     action(
                         "rpf-delete-entry",
@@ -2935,7 +2960,9 @@ impl Shell {
                             .disabled(surface.selection.is_empty()),
                         )
                         .when(
-                            archive.is_some_and(|archive| rpf::is_writable(&archive.header)),
+                            archive.is_some_and(|archive| {
+                                surface.source_bytes.is_none() && rpf::is_writable(&archive.header)
+                            }),
                             |bar| {
                                 bar.child(
                                     action(
@@ -2952,9 +2979,10 @@ impl Shell {
                             },
                         )
                         .when(
-                            self.project.as_ref().is_some_and(|project| {
-                                archive_has_backup(&project.root.join(&surface.path))
-                            }),
+                            surface.source_bytes.is_none()
+                                && self.project.as_ref().is_some_and(|project| {
+                                    archive_has_backup(&project.root.join(&surface.path))
+                                }),
                             |bar| {
                                 bar.child(
                                     action(
@@ -3404,6 +3432,16 @@ impl Shell {
                     )
                     .child(
                         utility(
+                            "wtd-replace",
+                            IconName::Replace,
+                            t("texture.replace_with_dds"),
+                            cx,
+                            |shell, _, cx| shell.replace_wtd_texture(cx),
+                        )
+                        .disabled(surface.selected.is_none()),
+                    )
+                    .child(
+                        utility(
                             "wtd-export",
                             IconName::Download,
                             t("texture.export"),
@@ -3734,6 +3772,16 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate(),
+                    )
+                    .child(
+                        utility(
+                            "ytd-replace",
+                            IconName::Replace,
+                            t("texture.replace_with_dds"),
+                            cx,
+                            |shell, _, cx| shell.replace_ytd_texture(cx),
+                        )
+                        .disabled(surface.selected.is_none()),
                     )
                     .child(
                         utility(

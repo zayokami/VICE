@@ -135,11 +135,140 @@ pub struct WtdTexture {
     pub kind: u8,
     pub data_offset: usize,
     pub data_size: usize,
+    /// Byte offset of this texture's info structure in the system section.
+    pub info_offset: usize,
 }
 
 pub struct WtdDictionary {
+    system: Vec<u8>,
     graphics: Vec<u8>,
     pub textures: Vec<WtdTexture>,
+}
+
+impl WtdDictionary {
+    /// Rebuilds this dictionary with one texture replaced by a DDS texture,
+    /// keeping every other texture and the system section's unknown fields.
+    pub fn replace_with_dds(
+        &self,
+        index: usize,
+        dds: &crate::texture::DdsTexture,
+    ) -> Result<Vec<u8>, String> {
+        use crate::texture::DdsTextureFormat;
+        let texture = self
+            .textures
+            .get(index)
+            .ok_or_else(|| "texture index out of range".to_owned())?;
+        if texture.kind != 0 {
+            return Err("cube and volume textures cannot be replaced yet".into());
+        }
+        let format = match dds.format {
+            DdsTextureFormat::Dxt1 => WtdFormat::Dxt1,
+            DdsTextureFormat::Dxt3 => WtdFormat::Dxt3,
+            DdsTextureFormat::Dxt5 => WtdFormat::Dxt5,
+            _ => return Err("this DDS format is not supported in a WTD".into()),
+        };
+        let expected = mip_chain_size(format, dds.width, dds.height, dds.levels)
+            .ok_or_else(|| "the DDS mip data does not match its header".to_owned())?;
+        if expected != dds.data.len() {
+            return Err("the DDS mip data does not match its header".into());
+        }
+        let mut system = self.system.clone();
+        let mut graphics = Vec::new();
+        for (texture_index, texture) in self.textures.iter().enumerate() {
+            let payload = if texture_index == index {
+                dds.data.as_slice()
+            } else {
+                let size = mip_chain_size(
+                    texture.format,
+                    texture.width,
+                    texture.height,
+                    texture.levels,
+                )
+                .unwrap_or(texture.data_size);
+                self.graphics
+                    .get(texture.data_offset..texture.data_offset + size)
+                    .ok_or_else(|| "a texture's pixel data is out of bounds".to_owned())?
+            };
+            let offset = align_16(graphics.len() as u64) as usize;
+            graphics.resize(offset, 0);
+            graphics.extend_from_slice(payload);
+            if texture.info_offset + 0x64 > system.len() {
+                return Err("a texture structure is out of bounds".into());
+            }
+            put_u32(
+                &mut system,
+                texture.info_offset + 0x44,
+                GRAPHICS_BASE | offset as u32,
+            );
+        }
+        graphics.resize(align_512(graphics.len() as u64) as usize, 0);
+        let info = texture.info_offset;
+        put_u16(&mut system, info + 0x1C, dds.width);
+        put_u16(&mut system, info + 0x1E, dds.height);
+        let code = match format {
+            WtdFormat::Dxt1 => 0x3154_5844,
+            WtdFormat::Dxt3 => 0x3354_5844,
+            _ => 0x3554_5844,
+        };
+        put_u32(&mut system, info + 0x20, code);
+        put_u16(
+            &mut system,
+            info + 0x24,
+            row_pitch(format, dds.width)
+                .unwrap_or(0)
+                .min(usize::from(u16::MAX)) as u16,
+        );
+        system[info + 0x26] = 0;
+        system[info + 0x27] = dds.levels;
+        put_u32(&mut system, info + 0x48, 0);
+        encode_wtd(&system, &graphics)
+    }
+}
+
+fn align_16(value: u64) -> u64 {
+    value.div_ceil(16) * 16
+}
+
+fn row_pitch(format: WtdFormat, width: u16) -> Option<usize> {
+    let blocks = usize::from(width).div_ceil(4).max(1);
+    match format {
+        WtdFormat::Dxt1 => Some(blocks * 8),
+        WtdFormat::Dxt3 | WtdFormat::Dxt5 => Some(blocks * 16),
+        WtdFormat::A8R8G8B8 => Some(usize::from(width) * 4),
+        WtdFormat::L8 => Some(usize::from(width)),
+        WtdFormat::Unknown(_) => None,
+    }
+}
+
+fn mip_chain_size(format: WtdFormat, width: u16, height: u16, levels: u8) -> Option<usize> {
+    let mut total = 0usize;
+    let (mut width, mut height) = (width, height);
+    for _ in 0..levels.max(1) {
+        total = total.checked_add(format.base_size(width, height)?)?;
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    Some(total)
+}
+
+fn encode_wtd(system: &[u8], graphics: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::write::DeflateEncoder;
+    use std::io::Write as _;
+
+    let flags = wtd_flags(system.len() as u64, graphics.len() as u64)?;
+    let combined = [system, graphics].concat();
+    let mut encoder = DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&combined)
+        .map_err(|error| error.to_string())?;
+    let compressed = encoder.finish().map_err(|error| error.to_string())?;
+    let mut file = Vec::with_capacity(14 + compressed.len());
+    file.extend_from_slice(&WTD_MAGIC.to_le_bytes());
+    file.extend_from_slice(&TEXTURE_TYPE.to_le_bytes());
+    file.extend_from_slice(&flags.to_le_bytes());
+    file.extend_from_slice(&CODEC_DEFLATE.to_le_bytes());
+    file.extend_from_slice(&compressed);
+    Ok(file)
 }
 
 impl WtdDictionary {
@@ -215,7 +344,7 @@ pub fn parse(bytes: &[u8]) -> Result<WtdDictionary, WtdError> {
             "the decompressed data is shorter than the system section",
         ));
     }
-    let system = &decompressed[..system_size as usize];
+    let system = decompressed[..system_size as usize].to_vec();
     let graphics = decompressed
         .get(system_size as usize..)
         .unwrap_or(&[])
@@ -225,8 +354,12 @@ pub fn parse(bytes: &[u8]) -> Result<WtdDictionary, WtdError> {
             "the decompressed data is shorter than the graphics section",
         ));
     }
-    let textures = parse_dictionary(system, &graphics)?;
-    Ok(WtdDictionary { graphics, textures })
+    let textures = parse_dictionary(&system, &graphics)?;
+    Ok(WtdDictionary {
+        system,
+        graphics,
+        textures,
+    })
 }
 
 fn parse_dictionary(system: &[u8], graphics: &[u8]) -> Result<Vec<WtdTexture>, WtdError> {
@@ -286,6 +419,7 @@ fn parse_dictionary(system: &[u8], graphics: &[u8]) -> Result<Vec<WtdTexture>, W
             kind,
             data_offset,
             data_size,
+            info_offset,
         });
     }
     Ok(textures)
@@ -608,6 +742,24 @@ pub(crate) mod tests {
         assert_eq!(texture.format, WtdFormat::Dxt1);
         assert_eq!(texture.levels, 1);
         let decoded = crate::texture::decode_dds(&dictionary.to_dds(0).unwrap(), 0).unwrap();
+        assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn replaces_a_wtd_texture() {
+        let file = sample_wtd();
+        let dictionary = parse(&file).unwrap();
+        let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+        let rebuilt = dictionary.replace_with_dds(0, &dds).unwrap();
+        let rewritten = parse(&rebuilt).unwrap();
+        assert_eq!(rewritten.textures.len(), 1);
+        assert_eq!(rewritten.textures[0].name, "wall");
+        assert_eq!(
+            (rewritten.textures[0].width, rewritten.textures[0].height),
+            (4, 4)
+        );
+        assert_eq!(rewritten.textures[0].format, WtdFormat::Dxt1);
+        let decoded = crate::texture::decode_dds(&rewritten.to_dds(0).unwrap(), 0).unwrap();
         assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
     }
 

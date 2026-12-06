@@ -2291,6 +2291,19 @@ fn joaat_with(text: &str, case_sensitive: bool) -> u32 {
     hash.wrapping_add(hash << 15)
 }
 
+/// A saved outer archive while a nested `.rpf` is open.
+pub struct ArchiveLevel {
+    pub archive: RpfArchive,
+    pub source_bytes: Option<Arc<Vec<u8>>>,
+    pub current: usize,
+    pub visible: Vec<usize>,
+    pub selected: Option<usize>,
+    pub selection: Vec<usize>,
+    pub anchor: Option<usize>,
+    pub query: String,
+    pub scroll: UniformListScrollHandle,
+}
+
 /// The open archive surface. `archive` and `error` are both empty while the
 /// table of contents is read.
 pub struct RpfSurface {
@@ -2316,6 +2329,13 @@ pub struct RpfSurface {
     pub preview: Option<ArchivePreview>,
     /// Content-sniff results for entries whose names do not say "texture".
     pub texture_candidates: HashMap<usize, bool>,
+    /// Bytes of the archive currently shown when it is nested. `None` for the
+    /// project file on disk.
+    pub source_bytes: Option<Arc<Vec<u8>>>,
+    /// Outer archives saved while nested archives are open.
+    pub levels: Vec<ArchiveLevel>,
+    /// Names of the nested archives from the outermost inward.
+    pub nested_labels: Vec<String>,
 }
 
 pub struct ArchivePreview {

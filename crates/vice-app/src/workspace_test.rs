@@ -1292,6 +1292,97 @@ fn selecting_a_ytd_opens_its_texture_dictionary(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn replaces_one_texture_in_a_ytd_dictionary(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/textures.ytd"),
+        crate::ytd::tests::sample_ytd_two_textures(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/textures.ytd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_ytd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("ytd-texture", 1usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+
+    let dds = temp.path().join("replacement.dds");
+    fs::write(&dds, crate::texture::sample_dxt1()).unwrap();
+    shell.update(cx, |shell, cx| shell.replace_ytd_texture(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![dds.clone()]));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/textures.ytd");
+    assert!(path.with_file_name("textures.ytd.vice.bak").is_file());
+    let dictionary = crate::ytd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 2);
+    assert_eq!(dictionary.textures[0].name, "wall");
+    assert_eq!(dictionary.textures[1].name, "floor");
+    assert_eq!(
+        (dictionary.textures[1].width, dictionary.textures[1].height),
+        (4, 4)
+    );
+    let decoded = crate::ytd::decode_texture(&dictionary, 1).unwrap();
+    assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+}
+
+#[gpui_kit::test]
+fn replaces_one_texture_in_a_wtd_dictionary(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/wall.wtd"),
+        crate::wtd::tests::sample_wtd(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.wtd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_wtd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let dds = temp.path().join("replacement.dds");
+    fs::write(&dds, crate::texture::sample_dxt1()).unwrap();
+    shell.update(cx, |shell, cx| shell.replace_wtd_texture(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![dds.clone()]));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/wall.wtd");
+    assert!(path.with_file_name("wall.wtd.vice.bak").is_file());
+    let dictionary = crate::wtd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 1);
+    assert_eq!(dictionary.textures[0].name, "wall");
+    let decoded = crate::wtd::decode_texture(&dictionary, 0).unwrap();
+    assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+}
+
+#[gpui_kit::test]
 fn selecting_an_rpf_opens_its_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);
@@ -2362,6 +2453,104 @@ fn archive_entry_bytes(path: &Path, entry: &crate::rpf::RpfEntry, version: u32) 
     let mut stored = vec![0u8; spec.stored_size as usize];
     file.read_exact(&mut stored).unwrap();
     crate::rpf::prepare_extracted(&spec, &stored, version).unwrap()
+}
+
+#[gpui_kit::test]
+fn nested_archives_open_extract_preview_and_return(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let outer = temp.path().join("demo/assets/outer.rpf");
+    fs::write(&outer, crate::rpf::tests::sample_rpf()).unwrap();
+    let archive = crate::rpf::parse_file(&outer).unwrap();
+    let rebuilt = temp.path().join("demo/assets/outer.rebuilt");
+    crate::rpf::add_rpf7_file(
+        &outer,
+        &rebuilt,
+        &archive,
+        0,
+        "inner.rpf",
+        crate::rpf::tests::sample_rpf_with_resource(),
+    )
+    .unwrap();
+    fs::rename(&rebuilt, &outer).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/outer.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    let row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the outer archive");
+        let archive = surface.archive.as_ref().expect("the outer archive");
+        surface
+            .visible
+            .iter()
+            .position(|index| archive.entries[*index].name == "inner.rpf")
+            .expect("the nested archive row")
+    });
+    view.update(|window, cx| window.click(("rpf-row", row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-open-nested", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        assert_eq!(surface.nested_labels, vec!["inner.rpf"]);
+        assert_eq!(surface.levels.len(), 1);
+        let archive = surface.archive.as_ref().unwrap();
+        assert_eq!(archive.entries.len(), 5);
+        assert_eq!(surface.visible, vec![1, 2, 3]);
+    });
+
+    // Nested archives are read-only.
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(!cx.did_prompt_for_paths());
+
+    // Extract the nested hello.txt into the project.
+    view.update(|window, cx| window.click(("rpf-row", 1usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-extract", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(temp.path().join("demo/hello.txt")).unwrap(),
+        b"hello"
+    );
+
+    // Preview the nested texture dictionary.
+    view.update(|window, cx| window.click(("rpf-row", 2usize), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-preview-texture", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .rpf
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .expect("the nested texture preview");
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert_eq!(preview.textures.len(), 1);
+        assert!(preview.image.is_some());
+    });
+
+    // Return to the outer archive.
+    shell.update(cx, |shell, cx| shell.archive_up(cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        assert!(surface.levels.is_empty());
+        assert!(surface.nested_labels.is_empty());
+        assert_eq!(surface.archive.as_ref().unwrap().entries.len(), 6);
+    });
 }
 
 #[gpui_kit::test]

@@ -134,10 +134,16 @@ pub struct YtdTexture {
     pub stride: u16,
     pub pixel_offset: usize,
     pub pixel_size: usize,
+    /// Byte offset of this texture's 0x90-byte structure in the system section.
+    pub info_offset: usize,
 }
 
 pub struct YtdDictionary {
+    system: Vec<u8>,
     graphics: Vec<u8>,
+    version: u32,
+    system_flags: u32,
+    graphics_flags: u32,
     pub textures: Vec<YtdTexture>,
 }
 
@@ -163,6 +169,77 @@ pub fn decode_texture(
 ) -> Result<crate::texture::DecodedTexture, String> {
     let dds = dictionary.to_dds(index)?;
     crate::texture::decode_dds(&dds, 0)
+}
+
+impl YtdDictionary {
+    /// Rebuilds this dictionary with one texture replaced by a DDS textures,
+    /// keeping every other texture and the system section's unknown fields.
+    pub fn replace_with_dds(
+        &self,
+        index: usize,
+        dds: &crate::texture::DdsTexture,
+    ) -> Result<Vec<u8>, String> {
+        let texture = self
+            .textures
+            .get(index)
+            .ok_or_else(|| "texture index out of range".to_owned())?;
+        if texture.depth > 1 {
+            return Err("cube and volume textures cannot be replaced yet".into());
+        }
+        let expected = pixel_data_size(
+            YtdFormat::from_u32(dds.format.fourcc()),
+            dds.width,
+            dds.height,
+            dds.levels,
+        )
+        .ok_or_else(|| "the DDS mip data does not match its header".to_owned())?;
+        if expected != dds.data.len() {
+            return Err("the DDS mip data does not match its header".into());
+        }
+        let mut system = self.system.clone();
+        let mut graphics = Vec::new();
+        for (texture_index, texture) in self.textures.iter().enumerate() {
+            let payload = if texture_index == index {
+                dds.data.as_slice()
+            } else {
+                self.graphics
+                    .get(texture.pixel_offset..texture.pixel_offset + texture.pixel_size)
+                    .ok_or_else(|| "a texture's pixel data is out of bounds".to_owned())?
+            };
+            let offset = align(graphics.len() as u64, 16) as usize;
+            graphics.resize(offset, 0);
+            graphics.extend_from_slice(payload);
+            if texture.info_offset + TEXTURE_SIZE > system.len() {
+                return Err("a texture structure is out of bounds".into());
+            }
+            put_u64(
+                &mut system,
+                texture.info_offset + 0x70,
+                GRAPHICS_BASE + offset as u64,
+            );
+        }
+        graphics.resize(align(graphics.len() as u64, 0x200) as usize, 0);
+        if texture.info_offset + TEXTURE_SIZE > system.len() {
+            return Err("a texture structure is out of bounds".into());
+        }
+        let info = texture.info_offset;
+        put_u16(&mut system, info + 0x50, dds.width);
+        put_u16(&mut system, info + 0x52, dds.height);
+        put_u16(&mut system, info + 0x54, 1);
+        put_u16(&mut system, info + 0x56, dds.stride());
+        put_u32(&mut system, info + 0x58, dds.format.fourcc());
+        system[info + 0x5D] = dds.levels;
+        let system_flags = size_flags(system.len() as u64, (self.system_flags >> 28) & 0xF)?;
+        let graphics_flags = size_flags(graphics.len() as u64, (self.graphics_flags >> 28) & 0xF)?;
+        let mut file = Vec::with_capacity(16 + system.len() + graphics.len());
+        file.extend_from_slice(b"RSC7");
+        file.extend_from_slice(&self.version.to_le_bytes());
+        file.extend_from_slice(&system_flags.to_le_bytes());
+        file.extend_from_slice(&graphics_flags.to_le_bytes());
+        file.extend_from_slice(&system);
+        file.extend_from_slice(&graphics);
+        Ok(file)
+    }
 }
 
 impl YtdDictionary {
@@ -214,7 +291,14 @@ pub fn parse(bytes: &[u8]) -> Result<YtdDictionary, YtdError> {
     }
     let (system, graphics) = sections(&bytes[16..], system_size, graphics_size)?;
     let textures = parse_dictionary(&system, &graphics)?;
-    Ok(YtdDictionary { graphics, textures })
+    Ok(YtdDictionary {
+        system,
+        graphics,
+        version,
+        system_flags,
+        graphics_flags,
+        textures,
+    })
 }
 
 fn sections(
@@ -287,6 +371,10 @@ fn parse_dictionary(system: &[u8], graphics: &[u8]) -> Result<Vec<YtdTexture>, Y
             YtdError::Malformed("a texture's pixel data is out of bounds"),
         )?;
         let name = string_at(system, name_pointer).unwrap_or_default();
+        let info_offset = texture_pointer
+            .checked_sub(SYSTEM_BASE)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(YtdError::Malformed("a texture structure is out of bounds"))?;
         textures.push(YtdTexture {
             name,
             width,
@@ -297,6 +385,7 @@ fn parse_dictionary(system: &[u8], graphics: &[u8]) -> Result<Vec<YtdTexture>, Y
             stride,
             pixel_offset,
             pixel_size,
+            info_offset,
         });
     }
     Ok(textures)
@@ -689,6 +778,27 @@ pub(crate) mod tests {
         assert_eq!((texture.levels, texture.stride), (1, 2));
         let decoded = crate::texture::decode_dds(&dictionary.to_dds(0).unwrap(), 0).unwrap();
         assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn replaces_one_texture_and_keeps_the_others() {
+        let file = sample_ytd_two_textures();
+        let dictionary = parse(&file).unwrap();
+        let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+        let rebuilt = dictionary.replace_with_dds(1, &dds).unwrap();
+        let rewritten = parse(&rebuilt).unwrap();
+        assert_eq!(rewritten.textures.len(), 2);
+        assert_eq!(rewritten.textures[0].name, "wall");
+        assert_eq!(rewritten.textures[1].name, "floor");
+        assert_eq!(
+            (rewritten.textures[1].width, rewritten.textures[1].height),
+            (4, 4)
+        );
+        assert_eq!(rewritten.textures[1].format, YtdFormat::Dxt1);
+        let first = crate::texture::decode_dds(&rewritten.to_dds(0).unwrap(), 0).unwrap();
+        assert_eq!(&first.pixels[..4], &[0, 0, 255, 255]);
+        let second = crate::texture::decode_dds(&rewritten.to_dds(1).unwrap(), 0).unwrap();
+        assert_eq!(&second.pixels[..4], &[0, 0, 255, 255]);
     }
 
     #[test]
