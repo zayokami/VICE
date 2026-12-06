@@ -421,6 +421,8 @@
   "rpf.extract_unsupported": "暂不支持提取此条目。",
   "rpf.preview_texture": "预览纹理",
   "rpf.preview_loading": "正在解码纹理…",
+  "rpf.preview_larger": "放大查看",
+  "rpf.preview_close": "关闭纹理预览",
   "rpf.extract_failed": "无法提取此文件。{reason}",
   "rpf.extract_all": "全部提取",
   "rpf.replace": "替换文件…",

@@ -2258,6 +2258,57 @@ impl Shell {
             .into_any_element()
     }
 
+    fn rpf_preview_texture_row(&self, index: usize, ink: Ink, cx: &Context<Self>) -> AnyElement {
+        let Some(surface) = &self.rpf else {
+            return div().into_any_element();
+        };
+        let Some(preview) = &surface.preview else {
+            return div().into_any_element();
+        };
+        let Some(texture) = preview.textures.get(index) else {
+            return div().into_any_element();
+        };
+        let selected = preview.selected_texture == index;
+        let name = if texture.name.is_empty() {
+            t("wtd.unnamed")
+        } else {
+            texture.name.clone()
+        };
+        div()
+            .id(("rpf-preview-texture-row", index))
+            .test_support()
+            .w_full()
+            .h(px(row_height(self.prefs.compact)))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(size::PANE_X))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(ink.selected))
+            .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_color(ink.text)
+                    .child(name),
+            )
+            .child(
+                meta(format!("{} × {}", texture.width, texture.height))
+                    .flex_none()
+                    .text_color(ink.quiet),
+            )
+            .on_click(cx.listener(move |shell, _, window, cx| {
+                shell.select_archive_texture(index, cx);
+                if let Some(surface) = &shell.rpf {
+                    window.focus(&surface.focus, cx);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     fn rpf_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let Some(surface) = &self.rpf else {
             return div();
@@ -2409,7 +2460,12 @@ impl Shell {
                     .px(px(8.))
                     .disabled(encrypted),
                 );
-                let previewable = rpf::texture_preview_extension(&entry.name).is_some();
+                let previewable = rpf::texture_preview_extension(&entry.name).is_some()
+                    || surface
+                        .texture_candidates
+                        .get(&entry_index)
+                        .copied()
+                        .unwrap_or(false);
                 if previewable {
                     panel = panel.child(
                         action(
@@ -2463,6 +2519,36 @@ impl Shell {
                 .as_ref()
                 .filter(|preview| preview.entry == entry_index)
             {
+                if preview.textures.len() > 1 {
+                    let count = preview.textures.len();
+                    panel = panel.child(
+                        div()
+                            .id("rpf-preview-textures")
+                            .debug_selector(|| "rpf-preview-textures".into())
+                            .w_full()
+                            .mt(px(4.))
+                            .border_1()
+                            .border_color(ink.line)
+                            .child(
+                                uniform_list(
+                                    "rpf-preview-texture-rows",
+                                    count,
+                                    cx.processor(
+                                        move |shell, range: std::ops::Range<usize>, _, cx| {
+                                            range
+                                                .map(|index| {
+                                                    shell.rpf_preview_texture_row(index, ink, cx)
+                                                })
+                                                .collect()
+                                        },
+                                    ),
+                                )
+                                .track_scroll(&preview.texture_scroll)
+                                .w_full()
+                                .h(px(96.)),
+                            ),
+                    );
+                }
                 let content = if preview.loading {
                     div()
                         .text_size(px(size::META))
@@ -2501,12 +2587,26 @@ impl Shell {
                 panel = panel.child(
                     div()
                         .id("rpf-preview")
+                        .debug_selector(|| "rpf-preview".into())
                         .flex()
                         .flex_col()
                         .gap(px(4.))
                         .mt(px(4.))
                         .child(content),
                 );
+                if preview.image.is_some() && !preview.loading {
+                    panel = panel.child(
+                        action(
+                            "rpf-preview-larger",
+                            t("rpf.preview_larger"),
+                            cx,
+                            |shell, window, cx| shell.open_archive_texture_large(window, cx),
+                        )
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.)),
+                    );
+                }
             }
             panel
         });

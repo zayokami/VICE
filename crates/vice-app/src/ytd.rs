@@ -535,6 +535,43 @@ pub(crate) mod tests {
         file
     }
 
+    pub(crate) fn sample_ytd_two_textures() -> Vec<u8> {
+        let mut system = vec![0u8; 0x800];
+        let mut graphics = vec![0u8; 0x200];
+        put_u64(&mut system, 0x20, SYSTEM_BASE + 0x100);
+        put_u16(&mut system, 0x28, 1);
+        put_u64(&mut system, 0x30, SYSTEM_BASE + 0x200);
+        put_u16(&mut system, 0x38, 2);
+        put_u32(&mut system, 0x100, 0x1234_5678);
+        put_u64(&mut system, 0x200, SYSTEM_BASE + 0x300);
+        put_u64(&mut system, 0x208, SYSTEM_BASE + 0x390);
+        for (base, name_pointer, data_pointer) in [
+            (0x300, SYSTEM_BASE + 0x440, GRAPHICS_BASE),
+            (0x390, SYSTEM_BASE + 0x450, GRAPHICS_BASE + 8),
+        ] {
+            put_u64(&mut system, base + 0x28, name_pointer);
+            put_u16(&mut system, base + 0x50, 4);
+            put_u16(&mut system, base + 0x52, 4);
+            put_u16(&mut system, base + 0x54, 1);
+            put_u16(&mut system, base + 0x56, 2);
+            put_u32(&mut system, base + 0x58, 0x3154_5844);
+            system[base + 0x5D] = 1;
+            put_u64(&mut system, base + 0x70, data_pointer);
+        }
+        system[0x440..0x445].copy_from_slice(b"wall\0");
+        system[0x450..0x456].copy_from_slice(b"floor\0");
+        graphics[..8].copy_from_slice(&[0x00, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        graphics[8..16].copy_from_slice(&[0xE0, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let body = [system, graphics].concat();
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RSC7");
+        file.extend_from_slice(&YTD_VERSION.to_le_bytes());
+        file.extend_from_slice(&0x0200_0000u32.to_le_bytes());
+        file.extend_from_slice(&0xD800_0000u32.to_le_bytes());
+        file.extend_from_slice(&body);
+        file
+    }
+
     #[test]
     fn parses_stored_and_deflated_dictionaries() {
         for compressed in [false, true] {

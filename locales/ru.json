@@ -421,6 +421,8 @@
   "rpf.extract_unsupported": "Эту запись пока нельзя извлечь.",
   "rpf.preview_texture": "Просмотр текстуры",
   "rpf.preview_loading": "Декодирование текстуры…",
+  "rpf.preview_larger": "Открыть крупнее",
+  "rpf.preview_close": "Закрыть просмотр текстуры",
   "rpf.extract_failed": "Не удалось извлечь файл. {reason}",
   "rpf.extract_all": "Извлечь всё",
   "rpf.replace": "Заменить файл…",

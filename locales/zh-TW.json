@@ -421,6 +421,8 @@
   "rpf.extract_unsupported": "暫不支援擷取此項目。",
   "rpf.preview_texture": "預覽紋理",
   "rpf.preview_loading": "正在解碼紋理…",
+  "rpf.preview_larger": "放大檢視",
+  "rpf.preview_close": "關閉紋理預覽",
   "rpf.extract_failed": "無法擷取此檔案。{reason}",
   "rpf.extract_all": "全部擷取",
   "rpf.replace": "取代檔案…",

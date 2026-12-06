@@ -1403,6 +1403,12 @@ pub fn texture_preview_extension(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Recognises texture content by its leading bytes, for entries whose names
+/// were renamed or never had an extension.
+pub fn looks_like_texture(head: &[u8]) -> bool {
+    head.starts_with(b"DDS ") || head.starts_with(b"RSC5") || head.starts_with(b"RSC7")
+}
+
 /// Joaat over the exact bytes, including their case.
 pub fn joaat_case_sensitive(text: &str) -> u32 {
     joaat_with(text, true)
@@ -1448,15 +1454,28 @@ pub struct RpfSurface {
     pub scroll: UniformListScrollHandle,
     /// Decoded texture for the selected entry, without extracting it.
     pub preview: Option<ArchivePreview>,
+    /// Content-sniff results for entries whose names do not say "texture".
+    pub texture_candidates: HashMap<usize, bool>,
 }
 
 pub struct ArchivePreview {
     pub entry: usize,
     /// Incremented per request; stale job results are discarded.
     pub generation: u64,
+    /// Textures inside the entry, when it is a dictionary. Empty for DDS.
+    pub textures: Vec<ArchiveTextureInfo>,
+    pub selected_texture: usize,
+    pub texture_scroll: UniformListScrollHandle,
     pub image: Option<Arc<RenderImage>>,
     pub error: Option<String>,
     pub loading: bool,
+}
+
+#[derive(Clone)]
+pub struct ArchiveTextureInfo {
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
 }
 
 impl RpfSurface {
@@ -1797,6 +1816,17 @@ pub(crate) mod tests {
         assert_eq!(texture_preview_extension("wtd"), None);
         assert_eq!(texture_preview_extension("tex."), None);
         assert_eq!(texture_preview_extension(""), None);
+    }
+
+    #[test]
+    fn texture_content_is_recognised_from_the_header() {
+        assert!(looks_like_texture(b"DDS |"));
+        assert!(looks_like_texture(b"RSC5\x00\x00\x00\x00"));
+        assert!(looks_like_texture(b"RSC7\x00\x00\x00\x00"));
+        assert!(!looks_like_texture(b"RSC8\x00\x00\x00\x00"));
+        assert!(!looks_like_texture(b"hello"));
+        assert!(!looks_like_texture(b"DDS"));
+        assert!(!looks_like_texture(b""));
     }
 
     #[test]

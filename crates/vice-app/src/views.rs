@@ -2537,6 +2537,135 @@ impl Shell {
         )
     }
 
+    /// The decoded archive texture in a larger overlay.
+    fn archive_texture_window(
+        &mut self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.archive_texture_large {
+            return None;
+        }
+        let surface = self.rpf.as_ref()?;
+        let preview = surface.preview.as_ref()?;
+        let image = preview.image.as_ref()?;
+        let name = preview
+            .textures
+            .get(preview.selected_texture)
+            .map(|texture| {
+                if texture.name.is_empty() {
+                    t("wtd.unnamed")
+                } else {
+                    texture.name.clone()
+                }
+            })
+            .or_else(|| {
+                self.rpf
+                    .as_ref()?
+                    .archive
+                    .as_ref()?
+                    .entries
+                    .get(preview.entry)
+                    .map(|entry| entry.name.clone())
+            })
+            .unwrap_or_else(|| t("rpf.preview_texture"));
+        Some(
+            div()
+                .id("rpf-preview-backdrop")
+                .debug_selector(|| "rpf-preview-backdrop".into())
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| {
+                        shell.close_archive_texture_large(window, cx)
+                    }),
+                )
+                .child(crate::motion::reveal(
+                    "rpf-preview-large",
+                    div()
+                        .id("rpf-preview-large")
+                        .debug_selector(|| "rpf-preview-large".into())
+                        .track_focus(&self.archive_texture_focus)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.close_archive_texture_large(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .w(px(760.))
+                        .max_w(relative(0.9))
+                        .h(px(560.))
+                        .max_h(relative(0.85))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ink.text)
+                                        .child(name),
+                                )
+                                .child(
+                                    Button::new("rpf-preview-large-close")
+                                        .icon(Icon::new(IconName::Close).with_size(px(size::ICON)))
+                                        .accessibility_label(t("rpf.preview_close"))
+                                        .tooltip(t("rpf.preview_close"))
+                                        .tab_stop(true)
+                                        .ghost()
+                                        .size(px(size::ICON_BUTTON))
+                                        .on_click(cx.listener(|shell, _, window, cx| {
+                                            shell.close_archive_texture_large(window, cx)
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(image.clone())
+                                        .object_fit(ObjectFit::Contain)
+                                        .w_full()
+                                        .h_full(),
+                                ),
+                        ),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// The Edit Mode confirmation: turning writes back on asks first.
     fn unlock_edit_window(
         &mut self,
@@ -3714,6 +3843,7 @@ impl Render for Shell {
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
             .children(self.eight_ball_window(ink, window, cx))
+            .children(self.archive_texture_window(ink, window, cx))
             .children(self.new_project_window(ink, cx))
             .children(self.file_prompt_window(ink, window, cx))
             .children(self.delete_prompt_window(ink, window, cx))

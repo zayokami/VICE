@@ -1356,6 +1356,181 @@ fn archive_previews_a_texture_without_extracting_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn archive_preview_recognises_renamed_texture_content(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let pack = temp.path().join("demo/assets/pack.rpf");
+    fs::write(&pack, crate::rpf::tests::sample_rpf()).unwrap();
+    let archive = crate::rpf::parse_file(&pack).unwrap();
+    let rebuilt = temp.path().join("demo/assets/pack.rebuilt");
+    crate::rpf::add_rpf7_file(
+        &pack,
+        &rebuilt,
+        &archive,
+        0,
+        "mystery.bin",
+        crate::texture::sample_dxt1(),
+    )
+    .unwrap();
+    fs::rename(&rebuilt, &pack).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    let row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        surface
+            .visible
+            .iter()
+            .position(|entry| archive.entries[*entry].name == "mystery.bin")
+            .expect("the renamed entry")
+    });
+    view.update(|window, cx| window.click(("rpf-row", row), cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    let entry = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        surface.visible[row]
+    });
+    assert_eq!(
+        cx.read(|cx| shell
+            .read(cx)
+            .rpf
+            .as_ref()
+            .unwrap()
+            .texture_candidates
+            .get(&entry)
+            .copied()),
+        Some(true)
+    );
+    view.update(|window, cx| window.click("rpf-preview-texture", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .rpf
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .expect("the sniffed texture preview");
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert!(preview.image.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn archive_preview_lists_dictionary_textures(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let pack = temp.path().join("demo/assets/pack.rpf");
+    fs::write(&pack, crate::rpf::tests::sample_rpf()).unwrap();
+    let archive = crate::rpf::parse_file(&pack).unwrap();
+    let rebuilt = temp.path().join("demo/assets/pack.rebuilt");
+    crate::rpf::add_rpf7_file(
+        &pack,
+        &rebuilt,
+        &archive,
+        0,
+        "dictionary.ytd",
+        crate::ytd::tests::sample_ytd_two_textures(),
+    )
+    .unwrap();
+    fs::rename(&rebuilt, &pack).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    let row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive view");
+        let archive = surface.archive.as_ref().expect("the parsed archive");
+        surface
+            .visible
+            .iter()
+            .position(|entry| archive.entries[*entry].name == "dictionary.ytd")
+            .expect("the dictionary entry")
+    });
+    view.update(|window, cx| window.click(("rpf-row", row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-preview-texture", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(
+        view.debug_bounds("rpf-preview").is_some(),
+        "the preview panel must be laid out"
+    );
+    // The virtual row list registers its rows on the frame after it appears.
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .rpf
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .expect("the dictionary preview");
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert_eq!(preview.textures.len(), 2);
+        assert_eq!(preview.textures[0].name, "wall");
+        assert_eq!(preview.textures[1].name, "floor");
+        assert_eq!(preview.selected_texture, 0);
+        assert!(preview.image.is_some());
+    });
+
+    assert!(
+        view.debug_bounds("rpf-preview-textures").is_some(),
+        "the dictionary texture list must be laid out"
+    );
+    view.update(|window, cx| window.click(("rpf-preview-texture-row", 1usize), cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .rpf
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap();
+        assert_eq!(preview.selected_texture, 1);
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert!(preview.image.is_some());
+    });
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-preview-larger", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("rpf-preview-large").is_some());
+    view.update(|window, cx| window.press("escape", cx));
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| shell.read(cx).archive_texture_large));
+}
+
+#[gpui_kit::test]
 fn hash_generator_hashes_with_both_algorithms(cx: &mut TestAppContext) {
     use crate::hashgen::{Algorithm, Format};
 

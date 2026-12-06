@@ -421,6 +421,8 @@
   "rpf.extract_unsupported": "This entry can’t be extracted yet.",
   "rpf.preview_texture": "Preview Texture",
   "rpf.preview_loading": "Decoding texture…",
+  "rpf.preview_larger": "Open Larger",
+  "rpf.preview_close": "Close texture preview",
   "rpf.extract_failed": "Couldn’t extract this file. {reason}",
   "rpf.extract_all": "Extract All",
   "rpf.replace": "Replace File…",
