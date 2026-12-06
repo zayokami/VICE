@@ -1059,6 +1059,51 @@ fn selecting_an_rsc5_resource_shows_its_header_in_properties(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn selecting_a_wdr_shows_its_drawable_metadata(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/model.wdr"),
+        crate::wdr::tests::sample_wdr(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/model.wdr").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("model-section").is_some());
+    let shaders = view.update(|window, _| window.find("model-shaders").label().map(str::to_owned));
+    assert_eq!(shaders, Some("1".into()));
+    let vertices =
+        view.update(|window, _| window.find("model-vertices").label().map(str::to_owned));
+    assert_eq!(vertices, Some("4".into()));
+    cx.read(|cx| {
+        let Some(state) = &shell.read(cx).headers else {
+            panic!("the file headers were not read");
+        };
+        let Some(Ok(headers)) = &state.result else {
+            panic!("the file headers could not be read");
+        };
+        let Some(Ok(model)) = &headers.model else {
+            panic!("expected parsed drawable metadata");
+        };
+        assert_eq!(model.lods, 1);
+        assert_eq!(model.models, 1);
+        assert_eq!(model.shaders.len(), 1);
+        assert_eq!(model.shaders[0].name, "gta_normal");
+        assert_eq!(model.textures, vec!["wall".to_owned()]);
+        assert_eq!((model.vertices, model.indices, model.faces), (4, 6, 2));
+    });
+}
+
+#[gpui_kit::test]
 fn selecting_a_dds_texture_shows_its_header_and_previews_it(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

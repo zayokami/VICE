@@ -80,6 +80,7 @@ The manifest travels with the project. Preferences and recent projects stay on y
 - Standalone `.dds` files are supported. Textures packed inside other RSC7 resources are not decoded yet.
 - Selecting a GTA V Legacy `.ytd` adds a **Texture dictionary** section; **Open Texture Dictionary** lists every texture with its dimensions and format and previews the selected one. Use **Up**/**Down** or click a row; **Esc** or **Close** returns to the list. Only RSC7 version 13 (GTA V Legacy) is supported; RSC8 and other versions show a note. Dictionaries over 256 MiB, or with more than 512 MiB of decompressed data, are refused. **Export DDS** writes the selected texture, including its mip chain, to a folder you choose.
 - Selecting a GTA IV `.wtd` opens the same kind of texture dictionary. VICE reads the RSC5 resource header and its Deflate-compressed system/graphics sections; only Deflate files are supported, not LZX. The base mip of each 2D texture is previewed; cube and volume textures show their metadata but are not decoded. **Export DDS** saves the selected 2D texture to a folder you choose.
+- Selecting a GTA IV `.wdr` adds a **Drawable** section with its bounding box and sphere, LOD groups, models, shaders and effects, unique texture references, and geometry/vertex/index/face totals. This is metadata only: model preview and vertex/index decoding are not implemented, and `.wdd`/`.wft` resources are not parsed yet.
 
 ### Browse archives
 

@@ -16,6 +16,7 @@ use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
 use crate::scheduler::{CancelToken, Priority, Scheduler, SchedulerConfig, auto_max_running};
 use crate::search::{self, ProjectSearch, SearchHit, SearchIndex, SearchScope};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
+use crate::wdr::{self, WdrMetadata};
 use crate::worker_pool::WorkerPool;
 use crate::wtd::{self, WtdError, WtdHeader, WtdSurface};
 use crate::ytd::{self, YtdDictionary, YtdError, YtdSurface};
@@ -405,6 +406,8 @@ pub struct FileHeaders {
     pub dds: Option<DdsHeader>,
     pub rpf: Option<RpfHeader>,
     pub wtd: Option<WtdHeader>,
+    /// Metadata parsed from a GTA IV `.wdr`; `None` for other files.
+    pub model: Option<Result<WdrMetadata, String>>,
 }
 
 /// The selected file's headers, read when the selection changes. `result` is
@@ -562,7 +565,7 @@ fn decode_archive_texture(
 
 /// Localizes the fixed reasons produced inside archive jobs. Unknown reasons
 /// are format details and stay in their original wording.
-fn reason_text(reason: &str) -> String {
+pub(crate) fn reason_text(reason: &str) -> String {
     match reason {
         "cancelled" | "the extraction was cancelled" => t("error.cancelled"),
         "the entry data is incomplete" => t("rpf.reason_incomplete"),
@@ -595,6 +598,12 @@ fn reason_text(reason: &str) -> String {
         "the backup file is not a VICE dictionary backup" => t("texture.reason_backup"),
         "the dictionary is too large" => t("texture.reason_dict_too_large"),
         "no matching textures" => t("texture.batch_no_match"),
+        "the file is not a drawable" => t("props.model_not_drawable"),
+        "the drawable is incomplete" => t("props.model_incomplete"),
+        "this drawable uses LZX compression" => t("props.model_lzx"),
+        "this drawable uses an unsupported compression codec" => t("props.model_unsupported_codec"),
+        "the drawable is too large" => t("props.model_too_large"),
+        "the drawable could not be decompressed" => t("props.model_deflate"),
         "local game keys are disabled" => t("rpf.key_disabled"),
         "the archive key was not found in a local game executable" => t("rpf.key_missing"),
         "this archive cannot be edited" => t("rpf.edit_unsupported"),
@@ -6308,10 +6317,26 @@ impl Shell {
         });
         cx.notify();
         let read_path = path.clone();
+        let is_wdr = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("wdr"));
         let read = self
             .scheduler
             .submit(Priority::High, Some("headers".into()), move |_cancel| {
-                project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)
+                if !is_wdr {
+                    let range =
+                        project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)?;
+                    return Ok((range, None));
+                }
+                let probe = project.read_asset_range(&read_path, 0, 0)?;
+                if probe.len > wdr::MAX_WDR_BYTES {
+                    let range =
+                        project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)?;
+                    return Ok((range, Some(Err("the drawable is too large".to_owned()))));
+                }
+                let range = project.read_asset_range(&read_path, 0, probe.len as usize)?;
+                let model = wdr::parse(&range.bytes).map_err(|error| error.to_string());
+                Ok((range, Some(model)))
             });
         let cancelled_path = path.clone();
         cx.spawn(async move |this, cx| {
@@ -6344,11 +6369,12 @@ impl Shell {
                     return;
                 }
                 let result = match result {
-                    Ok(range) => Ok(FileHeaders {
+                    Ok((range, model)) => Ok(FileHeaders {
                         resource: parse_resource_header(&range.bytes, range.len),
                         dds: texture::parse_dds_header(&range.bytes),
                         rpf: rpf::parse_header(&range.bytes),
                         wtd: wtd::parse_header(&range.bytes),
+                        model,
                     }),
                     Err(error) => Err(read_reason(&error)),
                 };

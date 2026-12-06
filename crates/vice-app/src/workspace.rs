@@ -8,7 +8,7 @@ use crate::{
     report::CompareStatus,
     rpf,
     search::{ArchiveIndex, SearchHit, SearchIndex, SearchScope},
-    shell::{CompactPane, Shell, archive_has_backup},
+    shell::{CompactPane, Shell, archive_has_backup, reason_text},
     style::{Ink, meta_font, row_height, size, ui_font},
     texture::DdsHeader,
     views::{MenuAction, action, dropdown, game_label},
@@ -250,6 +250,61 @@ fn size_with_bytes(value: Option<u64>) -> String {
             &[("size", &bytes(Some(value))), ("bytes", &grouped(value))],
         ),
     }
+}
+
+fn vector_text(values: &[f32; 4]) -> String {
+    if values.iter().all(|value| value.is_finite()) {
+        format!(
+            "{:.2}, {:.2}, {:.2}, {:.2}",
+            values[0], values[1], values[2], values[3]
+        )
+    } else {
+        "—".into()
+    }
+}
+
+/// A label/value row for a narrow Properties section.
+fn property_field(id: &'static str, label: String, value: String, ink: Ink) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(size::META))
+                .line_height(px(size::META_LINE))
+                .text_color(ink.quiet)
+                .child(label),
+        )
+        .child(
+            meta(value.clone())
+                .id(id)
+                .aria_label(value)
+                .test_support()
+                .min_w_0()
+                .text_right(),
+        )
+}
+
+/// A label followed by a wrapped list, for shader and texture references.
+fn wrapped_field(id: &'static str, label: String, value: String, ink: Ink) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .debug_selector(move || id.into())
+        .child(
+            div()
+                .text_size(px(size::META))
+                .line_height(px(size::META_LINE))
+                .text_color(ink.quiet)
+                .child(label),
+        )
+        .child(meta(value).whitespace_normal().text_color(ink.text))
 }
 fn panel(ink: Ink) -> Div {
     div()
@@ -4711,6 +4766,143 @@ impl Shell {
         )
     }
 
+    /// GTA IV `.wdr` metadata, when the selected file parsed as a drawable.
+    fn model_section(&self, ink: Ink) -> Option<Div> {
+        let state = self.headers.as_ref()?;
+        let headers = state.result.as_ref()?.as_ref().ok()?;
+        let model = headers.model.as_ref()?;
+        let field =
+            |id: &'static str, label: String, value: String| property_field(id, label, value, ink);
+        let body = match model {
+            Ok(model) => {
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field(
+                        "model-format",
+                        t("props.model_format"),
+                        "GTA IV WDR".into(),
+                    ))
+                    .child(field(
+                        "model-bounds-min",
+                        t("props.model_bounds_min"),
+                        vector_text(&model.bounds_min),
+                    ))
+                    .child(field(
+                        "model-bounds-max",
+                        t("props.model_bounds_max"),
+                        vector_text(&model.bounds_max),
+                    ))
+                    .child(field(
+                        "model-sphere",
+                        t("props.model_sphere"),
+                        vector_text(&model.sphere),
+                    ))
+                    .child(field(
+                        "model-lods",
+                        t("props.model_lods"),
+                        model.lods.to_string(),
+                    ))
+                    .child(field(
+                        "model-models",
+                        t("props.model_models"),
+                        model.models.to_string(),
+                    ))
+                    .child(field(
+                        "model-shaders",
+                        t("props.model_shaders"),
+                        model.shaders.len().to_string(),
+                    ))
+                    .child(field(
+                        "model-geometries",
+                        t("props.model_geometries"),
+                        model.geometries.to_string(),
+                    ))
+                    .child(field(
+                        "model-vertices",
+                        t("props.model_vertices"),
+                        model.vertices.to_string(),
+                    ))
+                    .child(field(
+                        "model-indices",
+                        t("props.model_indices"),
+                        model.indices.to_string(),
+                    ))
+                    .child(field(
+                        "model-faces",
+                        t("props.model_faces"),
+                        model.faces.to_string(),
+                    ));
+                if !model.shaders.is_empty() {
+                    let mut names = model
+                        .shaders
+                        .iter()
+                        .take(8)
+                        .map(|shader| {
+                            if shader.effect.is_empty() {
+                                shader.name.clone()
+                            } else {
+                                format!("{} ({})", shader.name, shader.effect)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if model.shaders.len() > 8 {
+                        names.push(' ');
+                        names.push_str(&tf(
+                            "props.model_more",
+                            &[("count", &(model.shaders.len() - 8).to_string())],
+                        ));
+                    }
+                    body = body.child(wrapped_field(
+                        "model-shader-names",
+                        t("props.model_shader_names"),
+                        names,
+                        ink,
+                    ));
+                }
+                if !model.textures.is_empty() {
+                    let mut names = model
+                        .textures
+                        .iter()
+                        .take(16)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if model.textures.len() > 16 {
+                        names.push(' ');
+                        names.push_str(&tf(
+                            "props.model_more",
+                            &[("count", &(model.textures.len() - 16).to_string())],
+                        ));
+                    }
+                    body = body.child(wrapped_field(
+                        "model-textures",
+                        t("props.model_textures"),
+                        names,
+                        ink,
+                    ));
+                }
+                body.into_any_element()
+            }
+            Err(reason) => div()
+                .text_color(ink.warning)
+                .whitespace_normal()
+                .child(tf(
+                    "props.model_failed",
+                    &[("reason", &reason_text(reason))],
+                ))
+                .into_any_element(),
+        };
+        Some(
+            section(ink)
+                .debug_selector(|| "model-section".into())
+                .child(section_label(t("props.model"), ink))
+                .child(body),
+        )
+    }
+
     /// The selected RPF archive can open read-only when its TOC is not encrypted.
     fn archive_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
         let state = self.headers.as_ref()?;
@@ -5348,6 +5540,7 @@ impl Shell {
                         )
                         .children(self.ytd_section(ink, cx))
                         .children(self.wtd_section(ink, cx))
+                        .children(self.model_section(ink))
                         .children(self.archive_section(ink, cx))
                         .children(self.resource_section(ink))
                         .children(self.texture_section(ink, cx))
