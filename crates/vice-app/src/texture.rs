@@ -184,6 +184,7 @@ pub enum DdsTextureFormat {
     Ati1,
     Ati2,
     Bc7,
+    A8R8G8B8,
 }
 
 impl DdsTextureFormat {
@@ -195,6 +196,7 @@ impl DdsTextureFormat {
             Self::Ati1 => 0x3149_5441,
             Self::Ati2 => 0x3249_5441,
             Self::Bc7 => 0x2037_4342,
+            Self::A8R8G8B8 => 21,
         }
     }
 
@@ -202,17 +204,32 @@ impl DdsTextureFormat {
         match self {
             Self::Dxt1 | Self::Ati1 => 8,
             Self::Dxt3 | Self::Dxt5 | Self::Ati2 | Self::Bc7 => 16,
+            Self::A8R8G8B8 => 4,
         }
     }
 
     /// Bytes in level zero of a texture with these dimensions.
     fn level_size(self, width: u32, height: u32) -> u64 {
+        if self == Self::A8R8G8B8 {
+            return u64::from(width) * u64::from(height) * 4;
+        }
         let blocks = u64::from(width.div_ceil(4).max(1)) * u64::from(height.div_ceil(4).max(1));
         blocks * self.block_bytes()
     }
 
     fn row_pitch(self, width: u32) -> u64 {
+        if self == Self::A8R8G8B8 {
+            return u64::from(width) * 4;
+        }
         u64::from(width.div_ceil(4).max(1)) * self.block_bytes()
+    }
+
+    fn slice_pitch(self, width: u32, height: u32) -> u64 {
+        if self == Self::A8R8G8B8 {
+            self.row_pitch(width) * u64::from(height)
+        } else {
+            self.row_pitch(width) * u64::from(height.div_ceil(4).max(1))
+        }
     }
 
     fn mip_chain_size(self, width: u32, height: u32, levels: u8) -> Option<u64> {
@@ -229,8 +246,8 @@ impl DdsTextureFormat {
 
 impl DdsTexture {
     pub fn slice_pitch(&self) -> u64 {
-        self.format.row_pitch(u32::from(self.width))
-            * u64::from(u32::from(self.height).div_ceil(4).max(1))
+        self.format
+            .slice_pitch(u32::from(self.width), u32::from(self.height))
     }
 
     pub fn row_pitch(&self) -> u64 {
@@ -281,6 +298,7 @@ pub fn parse_dds_texture(bytes: &[u8]) -> Result<DdsTexture, String> {
             77 => DdsTextureFormat::Dxt5,
             80 => DdsTextureFormat::Ati1,
             83 => DdsTextureFormat::Ati2,
+            87 => DdsTextureFormat::A8R8G8B8,
             98 => DdsTextureFormat::Bc7,
             _ => return Err("this DDS format is not supported yet".into()),
         }
@@ -288,15 +306,36 @@ pub fn parse_dds_texture(bytes: &[u8]) -> Result<DdsTexture, String> {
         if depth > 1 || caps2 & 0x200 != 0 {
             return Err("cubemaps and volume textures cannot be converted yet".into());
         }
-        match fourcc {
-            0x3154_5844 => DdsTextureFormat::Dxt1,
-            0x3354_5844 => DdsTextureFormat::Dxt3,
-            0x3554_5844 => DdsTextureFormat::Dxt5,
-            0x3149_5441 => DdsTextureFormat::Ati1,
-            0x3249_5441 => DdsTextureFormat::Ati2,
-            _ => return Err("this DDS format is not supported yet".into()),
+        if fourcc == 0 {
+            let bits = u32_at(bytes, 88);
+            let red = u32_at(bytes, 92);
+            let green = u32_at(bytes, 96);
+            let blue = u32_at(bytes, 100);
+            let alpha = u32_at(bytes, 104);
+            if bits == 32
+                && red == 0x00FF_0000
+                && green == 0x0000_FF00
+                && blue == 0x0000_00FF
+                && alpha == 0xFF00_0000
+            {
+                DdsTextureFormat::A8R8G8B8
+            } else {
+                return Err("this DDS format is not supported yet".into());
+            }
+        } else {
+            match fourcc {
+                0x3154_5844 => DdsTextureFormat::Dxt1,
+                0x3354_5844 => DdsTextureFormat::Dxt3,
+                0x3554_5844 => DdsTextureFormat::Dxt5,
+                0x3149_5441 => DdsTextureFormat::Ati1,
+                0x3249_5441 => DdsTextureFormat::Ati2,
+                _ => return Err("this DDS format is not supported yet".into()),
+            }
         }
     };
+    if format == DdsTextureFormat::A8R8G8B8 && width > u32::from(u16::MAX) / 4 {
+        return Err("the DDS is too large".into());
+    }
     let max_levels = 1 + width.max(height).ilog2();
     let levels = mipmaps.max(1);
     if levels > max_levels || levels > u32::from(u8::MAX) {
@@ -352,6 +391,35 @@ pub(crate) fn sample_dxt1() -> Vec<u8> {
     bytes
 }
 
+/// A 4 × 4 uncompressed BGRA texture for the import tests.
+#[cfg(test)]
+pub(crate) fn sample_uncompressed() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"DDS ");
+    bytes.extend_from_slice(&124u32.to_le_bytes());
+    bytes.extend_from_slice(&0x0008_1007u32.to_le_bytes());
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 44]);
+    bytes.extend_from_slice(&32u32.to_le_bytes());
+    bytes.extend_from_slice(&0x41u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&32u32.to_le_bytes());
+    bytes.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+    bytes.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+    bytes.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+    bytes.extend_from_slice(&0xFF00_0000u32.to_le_bytes());
+    bytes.extend_from_slice(&0x1000u32.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    for _ in 0..16 {
+        bytes.extend_from_slice(&[0, 0, 255, 255]);
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +448,15 @@ mod tests {
     fn short_and_foreign_headers_stay_honest() {
         assert_eq!(parse_dds_header(b"DDS "), Some(DdsHeader::Incomplete));
         assert_eq!(parse_dds_header(b"RSC7"), None);
+    }
+
+    #[test]
+    fn parses_an_uncompressed_dds_for_import() {
+        let dds = parse_dds_texture(&sample_uncompressed()).unwrap();
+        assert_eq!((dds.width, dds.height, dds.levels), (4, 4, 1));
+        assert_eq!(dds.format, DdsTextureFormat::A8R8G8B8);
+        assert_eq!(dds.data.len(), 4 * 4 * 4);
+        assert_eq!(dds.stride(), 16);
     }
 
     #[test]

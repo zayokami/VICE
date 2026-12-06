@@ -1299,9 +1299,6 @@ pub fn replace_rpf7_resource(
     if body.len() as u64 != expected {
         return Err("the resource body size does not match its header".into());
     }
-    if bytes.len() > 0x00FF_FFFF {
-        return Err("the resource is too large to replace yet".into());
-    }
     let (names, mut plans) = plan_from_archive(source, archive)?;
     plans[entry_index].kind = PlanKind::Resource {
         packed_size: 0,
@@ -1538,9 +1535,6 @@ pub fn add_rpf7_resource(
         .ok_or_else(|| "the resource is too large".to_owned())?;
     if body.len() as u64 != expected {
         return Err("the resource body size does not match its header".into());
-    }
-    if bytes.len() > 0x00FF_FFFF {
-        return Err("the resource is too large to add yet".into());
     }
     let (mut names, mut plans) = plan_from_archive(source, archive)?;
     let name_offset = names.len();
@@ -3261,6 +3255,40 @@ pub(crate) mod tests {
         assert_eq!(
             extract_entry(&destination, &rewritten.entries[4]),
             b"compressed data"
+        );
+    }
+
+    #[test]
+    fn replaces_a_resource_larger_than_16_mib() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.rpf");
+        std::fs::write(&source, sample_rpf_with_resource()).unwrap();
+        let archive = parse_file(&source).unwrap();
+        let data = vec![0u8; 8192 / 4 * 4096 / 4 * 8];
+        let dds = crate::texture::DdsTexture {
+            width: 8192,
+            height: 4096,
+            levels: 1,
+            format: crate::texture::DdsTextureFormat::Dxt1,
+            data,
+        };
+        let ytd = crate::ytd::build_from_dds(&dds, "big").unwrap();
+        assert!(ytd.len() > 0x00FF_FFFF);
+        let destination = dir.path().join("out.rpf");
+        replace_rpf7_resource(&source, &destination, &archive, 3, &ytd).unwrap();
+        let rewritten = parse_file(&destination).unwrap();
+        let entry = &rewritten.entries[3];
+        assert_eq!(entry.size(), Some((ytd.len() - 16) as u32));
+        let spec = entry.extract_spec().unwrap();
+        let mut file = std::fs::File::open(&destination).unwrap();
+        file.seek(SeekFrom::Start(spec.offset)).unwrap();
+        let mut stored = vec![0u8; spec.stored_size as usize];
+        file.read_exact(&mut stored).unwrap();
+        assert_eq!(
+            prepare_extracted(&spec, &stored, rewritten.header.version).unwrap(),
+            ytd
         );
     }
 

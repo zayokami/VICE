@@ -677,6 +677,14 @@ struct VerticalCursorState {
     column: usize,
 }
 
+/// Restores the original cursor set after undoing a multi-cursor line command.
+struct UndoRestore {
+    before_hash: u64,
+    after_hash: u64,
+    selections: Vec<std::ops::Range<usize>>,
+    active: std::ops::Range<usize>,
+}
+
 impl DocumentTab {
     fn dirty(&self, cx: &App) -> bool {
         self.committed_dirty || self.buffer.read(cx).text() != &self.saved
@@ -713,6 +721,7 @@ pub struct Editor {
     tracked_selections: Vec<std::ops::Range<usize>>,
     tracked_active: Option<std::ops::Range<usize>>,
     tracked_text_hash: u64,
+    undo_restore: Option<UndoRestore>,
 }
 
 impl EventEmitter<DocumentSaved> for Editor {}
@@ -740,6 +749,7 @@ impl Editor {
             tracked_selections: Vec::new(),
             tracked_active: None,
             tracked_text_hash: 0,
+            undo_restore: None,
         }
     }
 
@@ -810,12 +820,18 @@ impl Editor {
         {
             self.tracked_selections.clone()
         } else {
-            vec![active]
+            vec![active.clone()]
         };
         let Some((new_text, new_selections)) = batch_line_edit(&text, &selections, &command) else {
             return;
         };
         let new_hash = text_hash(&new_text);
+        self.undo_restore = Some(UndoRestore {
+            before_hash: hash,
+            after_hash: new_hash,
+            selections: selections.clone(),
+            active: active.clone(),
+        });
         let selections_for_update = new_selections.clone();
         let active_after = buffer.update(cx, move |state, cx| {
             let len = state.text().len();
@@ -2206,6 +2222,10 @@ impl Editor {
                     cx.notify();
                 }
             }
+            if let Some((_, text)) = event.edits().last() {
+                let hash = text_hash(&text.to_string());
+                this.maybe_restore_undo(buffer.clone(), hash, cx);
+            }
             if let Some(search) = &mut this.search
                 && let Some(scope) = &mut search.scope
             {
@@ -2336,8 +2356,65 @@ impl Editor {
         self.tracked_text_hash = 0;
     }
 
+    /// Restores the pre-command cursor set when an edit brings the text back
+    /// to the state a line command started from.
+    fn maybe_restore_undo(
+        &mut self,
+        buffer: Entity<EditorState>,
+        hash: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(restore) = self.undo_restore.as_ref() else {
+            return;
+        };
+        let (before, after, selections, active_range) = (
+            restore.before_hash,
+            restore.after_hash,
+            restore.selections.clone(),
+            restore.active.clone(),
+        );
+        if hash != before && hash != after {
+            self.undo_restore = None;
+            return;
+        }
+        if hash != before {
+            return;
+        }
+        self.undo_restore = None;
+        if !self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.buffer == buffer)
+        {
+            return;
+        }
+        let active = buffer.update(cx, |state, cx| {
+            let others = selections
+                .iter()
+                .filter(|range| **range != active_range)
+                .cloned()
+                .collect::<Vec<_>>();
+            if let Some(first) = others.first() {
+                state.set_selected_range(first.clone(), cx);
+                for range in &others[1..] {
+                    state.add_selection(range.clone(), cx);
+                }
+                if selections.contains(&active_range) {
+                    state.add_selection(active_range.clone(), cx);
+                }
+            } else {
+                state.set_selected_range(active_range.clone(), cx);
+            }
+            state.selected_range()
+        });
+        self.tracked_selections = selections;
+        self.tracked_active = Some(active);
+        self.tracked_text_hash = hash;
+    }
+
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_tracked_selections();
+        self.undo_restore = None;
         self.select_next = None;
         self.vertical_cursor = None;
         self.selection_stack.clear();
@@ -4023,6 +4100,15 @@ print(a)
                 .to_string()),
             "foo\nbar\nfoo\nbaz\n"
         );
+        cx.read(|cx| {
+            let editor = editor.read(cx);
+            assert_eq!(
+                editor.tracked_selections,
+                vec![0..3, 8..11],
+                "undo restores the multi-cursor set"
+            );
+            assert_eq!(editor.tracked_active, Some(8..11));
+        });
     }
 
     #[test]

@@ -165,6 +165,7 @@ impl WtdDictionary {
             DdsTextureFormat::Dxt1 => WtdFormat::Dxt1,
             DdsTextureFormat::Dxt3 => WtdFormat::Dxt3,
             DdsTextureFormat::Dxt5 => WtdFormat::Dxt5,
+            DdsTextureFormat::A8R8G8B8 => WtdFormat::A8R8G8B8,
             _ => return Err("this DDS format is not supported in a WTD".into()),
         };
         let expected = mip_chain_size(format, dds.width, dds.height, dds.levels)
@@ -208,7 +209,8 @@ impl WtdDictionary {
         let code = match format {
             WtdFormat::Dxt1 => 0x3154_5844,
             WtdFormat::Dxt3 => 0x3354_5844,
-            _ => 0x3554_5844,
+            WtdFormat::Dxt5 => 0x3554_5844,
+            _ => 21,
         };
         put_u32(&mut system, info + 0x20, code);
         put_u16(
@@ -585,6 +587,7 @@ pub fn build_from_dds(dds: &crate::texture::DdsTexture, name: &str) -> Result<Ve
         DdsTextureFormat::Dxt1 => 0x3154_5844,
         DdsTextureFormat::Dxt3 => 0x3354_5844,
         DdsTextureFormat::Dxt5 => 0x3554_5844,
+        DdsTextureFormat::A8R8G8B8 => 21,
         _ => return Err("this DDS format is not supported in a WTD".into()),
     };
     if name.is_empty() || name.len() > 255 {
@@ -760,6 +763,18 @@ pub(crate) mod tests {
         );
         assert_eq!(rewritten.textures[0].format, WtdFormat::Dxt1);
         let decoded = crate::texture::decode_dds(&rewritten.to_dds(0).unwrap(), 0).unwrap();
+        assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn builds_a_wtd_from_an_uncompressed_dds() {
+        let dds =
+            crate::texture::parse_dds_texture(&crate::texture::sample_uncompressed()).unwrap();
+        let file = build_from_dds(&dds, "flat").unwrap();
+        let dictionary = parse(&file).unwrap();
+        assert_eq!(dictionary.textures.len(), 1);
+        assert_eq!(dictionary.textures[0].format, WtdFormat::A8R8G8B8);
+        let decoded = crate::texture::decode_dds(&dictionary.to_dds(0).unwrap(), 0).unwrap();
         assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
     }
 

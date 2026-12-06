@@ -802,6 +802,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn builds_a_ytd_from_an_uncompressed_dds() {
+        let dds =
+            crate::texture::parse_dds_texture(&crate::texture::sample_uncompressed()).unwrap();
+        let file = build_from_dds(&dds, "flat").unwrap();
+        let dictionary = parse(&file).unwrap();
+        assert_eq!(dictionary.textures.len(), 1);
+        assert_eq!(dictionary.textures[0].format, YtdFormat::A8R8G8B8);
+        let decoded = crate::texture::decode_dds(&dictionary.to_dds(0).unwrap(), 0).unwrap();
+        assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
     fn converts_a_texture_to_a_decodable_dds() {
         let dictionary = parse(&sample_ytd(true)).unwrap();
         let dds = dictionary.to_dds(0).unwrap();
