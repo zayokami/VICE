@@ -110,6 +110,8 @@
   "about.group.icons": "圖示",
   "about.group.crates": "Rust 函式庫",
   "about.group.grammars": "語法解析",
+  "about.acknowledgements": "致謝",
+  "about.acknowledgements_body": "感謝以下專案與個人，他們的工作讓 VICE 成為可能：",
   "about.disclaimer": "免責聲明",
   "about.disclaimer_body": "VICE 是獨立的非官方專案，與 Take-Two Interactive Software, Inc. 和 Rockstar Games, Inc. 沒有關聯，也未獲得其認可或贊助；VICE 不包含、不分發上述公司擁有的任何資產、程式碼或加密金鑰。Grand Theft Auto、Red Dead Redemption、Max Payne、RAGE、Rockstar Games 和 Take-Two Interactive 是各自所有者的商標。",
   "about.disclaimer_notices": "Rockstar Games 版權與商標聲明",

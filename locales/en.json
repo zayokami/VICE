@@ -110,6 +110,8 @@
   "about.group.icons": "Icons",
   "about.group.crates": "Rust crates",
   "about.group.grammars": "Syntax grammars",
+  "about.acknowledgements": "Acknowledgments",
+  "about.acknowledgements_body": "Thanks to the projects and people whose work made VICE possible:",
   "about.disclaimer": "Disclaimer",
   "about.disclaimer_body": "VICE is an independent, unofficial project. It is not affiliated with, endorsed by, or sponsored by Take-Two Interactive Software, Inc. or Rockstar Games, Inc., and it ships no assets, code, or encryption keys owned by them. Grand Theft Auto, Red Dead Redemption, Max Payne, RAGE, Rockstar Games, and Take-Two Interactive are trademarks of their respective owners.",
   "about.disclaimer_notices": "Rockstar Games copyright and trademark notices",

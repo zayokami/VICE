@@ -110,6 +110,8 @@
   "about.group.icons": "Иконки",
   "about.group.crates": "Библиотеки Rust",
   "about.group.grammars": "Грамматики синтаксиса",
+  "about.acknowledgements": "Благодарности",
+  "about.acknowledgements_body": "Спасибо проектам и людям, чья работа сделала VICE возможным:",
   "about.disclaimer": "Отказ от ответственности",
   "about.disclaimer_body": "VICE — независимый неофициальный проект. Он не связан с Take-Two Interactive Software, Inc. и Rockstar Games, Inc., не одобрен и не спонсируется ими и не содержит и не распространяет принадлежащие им ресурсы, код или ключи шифрования. Grand Theft Auto, Red Dead Redemption, Max Payne, RAGE, Rockstar Games и Take-Two Interactive — товарные знаки соответствующих владельцев.",
   "about.disclaimer_notices": "Уведомления об авторских правах и товарных знаках Rockstar Games",

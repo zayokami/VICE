@@ -2308,6 +2308,55 @@ impl Shell {
                             ),
                     ),
             )
+            .child(
+                div()
+                    .id("about-acknowledgements")
+                    .debug_selector(|| "about-acknowledgements".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(size::META))
+                            .text_color(ink.quiet)
+                            .child(t("about.acknowledgements")),
+                    )
+                    .child(div().child(t("about.acknowledgements_body")))
+                    .children(
+                        [
+                            ("OpenIV", "https://openiv.com/"),
+                            ("Zed", "https://zed.dev/"),
+                            ("Alexander Blade", "https://www.dev-c.com/"),
+                        ]
+                        .into_iter()
+                        .map(|(name, url)| {
+                            div()
+                                .id(name)
+                                .debug_selector(move || format!("about-thanks-{name}"))
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(12.))
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(size::META))
+                                        .text_color(ink.focus)
+                                        .underline()
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .font(meta_font())
+                                        .text_size(px(size::META))
+                                        .text_color(ink.quiet)
+                                        .child(url),
+                                )
+                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
+                        }),
+                    ),
+            )
             .child(row(
                 t("about.repository"),
                 "github.com/zayokami/VICE".into(),
