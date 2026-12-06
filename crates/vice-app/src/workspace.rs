@@ -141,7 +141,14 @@ fn entry_context_menu(
             }
         } else if count > 1 {
             let label = |key: &str| tf(key, &[("count", &count.to_string())]);
-            menu.separator()
+            let can_convert = owner.read_with(cx, |shell, _| {
+                shell
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| matches!(project.game, Game::GtaVLegacy | Game::GtaIv))
+            });
+            let menu = menu
+                .separator()
                 .item(PopupMenuItem::new(label("assets.copy_paths")).on_click(
                     window.listener_for(&owner, |shell, _, _, cx| shell.copy_selected_paths(cx)),
                 ))
@@ -156,7 +163,14 @@ fn entry_context_menu(
                     PopupMenuItem::new(label("assets.export_selected")).on_click(
                         window.listener_for(&owner, |shell, _, _, cx| shell.export_selected(cx)),
                     ),
-                )
+                );
+            if can_convert {
+                menu.item(PopupMenuItem::new(t("texture.convert_selected")).on_click(
+                    window.listener_for(&owner, |shell, _, _, cx| shell.convert_selected_dds(cx)),
+                ))
+            } else {
+                menu
+            }
         } else {
             menu
         }
@@ -3432,6 +3446,31 @@ impl Shell {
                     )
                     .child(
                         utility(
+                            "wtd-add",
+                            IconName::Plus,
+                            t("texture.add_textures"),
+                            cx,
+                            |shell, _, cx| shell.add_wtd_textures(cx),
+                        )
+                        .disabled(surface.dictionary.is_none()),
+                    )
+                    .child(
+                        utility(
+                            "wtd-batch-replace",
+                            IconName::Replace,
+                            t("texture.batch_replace"),
+                            cx,
+                            |shell, _, cx| shell.batch_replace_wtd_textures(cx),
+                        )
+                        .disabled(
+                            surface
+                                .dictionary
+                                .as_ref()
+                                .is_none_or(|dictionary| dictionary.textures.is_empty()),
+                        ),
+                    )
+                    .child(
+                        utility(
                             "wtd-replace",
                             IconName::Replace,
                             t("texture.replace_with_dds"),
@@ -3772,6 +3811,31 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .truncate(),
+                    )
+                    .child(
+                        utility(
+                            "ytd-add",
+                            IconName::Plus,
+                            t("texture.add_textures"),
+                            cx,
+                            |shell, _, cx| shell.add_ytd_textures(cx),
+                        )
+                        .disabled(surface.dictionary.is_none()),
+                    )
+                    .child(
+                        utility(
+                            "ytd-batch-replace",
+                            IconName::Replace,
+                            t("texture.batch_replace"),
+                            cx,
+                            |shell, _, cx| shell.batch_replace_ytd_textures(cx),
+                        )
+                        .disabled(
+                            surface
+                                .dictionary
+                                .as_ref()
+                                .is_none_or(|dictionary| dictionary.textures.is_empty()),
+                        ),
                     )
                     .child(
                         utility(

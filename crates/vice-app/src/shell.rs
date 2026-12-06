@@ -347,11 +347,12 @@ pub enum CompactPane {
     Inspector,
 }
 
-/// The rename or new-folder name prompt.
+/// The rename, new-folder, or dictionary-texture name prompt.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FilePromptKind {
     Rename,
     NewFolder,
+    TextureName,
 }
 
 pub(crate) struct FilePrompt {
@@ -362,7 +363,17 @@ pub(crate) struct FilePrompt {
     pub parent: PathBuf,
     pub input: Entity<InputState>,
     pub error: Option<String>,
+    texture: Option<PendingTextureAdd>,
     _events: Subscription,
+}
+
+/// A DDS waiting for the user to confirm its dictionary name.
+#[derive(Clone)]
+struct PendingTextureAdd {
+    path: PathBuf,
+    id: u64,
+    kind: DictionaryKind,
+    dds: PathBuf,
 }
 
 pub(crate) enum DeleteTarget {
@@ -575,12 +586,15 @@ fn reason_text(reason: &str) -> String {
         "the DDS mip data does not match its header" => t("texture.reason_dds_data"),
         "the DDS is too large" => t("texture.reason_dds_large"),
         "the texture name is too long" => t("texture.reason_name"),
+        "the texture name is invalid" => t("texture.name_invalid"),
+        "a texture with that name already exists" => t("texture.name_exists"),
         "the texture is too large" => t("texture.reason_too_large"),
         "this DDS format is not supported in a WTD" => t("texture.reason_wtd_format"),
         "cube and volume textures cannot be replaced yet" => t("texture.reason_shape_replace"),
         "the dictionary changed while replacing" => t("texture.reason_changed"),
         "the backup file is not a VICE dictionary backup" => t("texture.reason_backup"),
         "the dictionary is too large" => t("texture.reason_dict_too_large"),
+        "no matching textures" => t("texture.batch_no_match"),
         "local game keys are disabled" => t("rpf.key_disabled"),
         "the archive key was not found in a local game executable" => t("rpf.key_missing"),
         "this archive cannot be edited" => t("rpf.edit_unsupported"),
@@ -610,6 +624,16 @@ struct ExtractAllSummary {
 enum DictionaryKind {
     Ytd,
     Wtd,
+}
+
+/// One add job: the dictionary, the DDS files, and an optional fixed name.
+struct DictionaryAdd {
+    project: Project,
+    path: PathBuf,
+    id: u64,
+    kind: DictionaryKind,
+    chosen: Vec<PathBuf>,
+    explicit_name: Option<String>,
 }
 
 /// Where archive entry data comes from: a project file or a nested archive.
@@ -1894,6 +1918,46 @@ fn read_file_range(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Stri
     Ok(bytes)
 }
 
+/// Reads one project DDS and writes its single-texture dictionary beside it.
+fn convert_one_dds(
+    project: &Project,
+    source: &Path,
+    target: &Path,
+    extension: &str,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    let probe = project
+        .read_asset_range(source, 0, 0)
+        .map_err(|error| error.to_string())?;
+    let len = probe.len;
+    if len == 0 {
+        return Err("the file is not a DDS texture".into());
+    }
+    if len > texture::MAX_TEXTURE_BYTES {
+        return Err("the DDS is too large".into());
+    }
+    let range = project
+        .read_asset_range(source, 0, len as usize)
+        .map_err(|error| error.to_string())?;
+    if range.bytes.len() as u64 != len {
+        return Err("the DDS mip data does not match its header".into());
+    }
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let dds = texture::parse_dds_texture(&range.bytes)?;
+    let name = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "texture".into());
+    let file = if extension == "ytd" {
+        ytd::build_from_dds(&dds, &name)?
+    } else {
+        wtd::build_from_dds(&dds, &name)?
+    };
+    write_new_project_file(project, target, &file)
+}
+
 /// Writes a new file beside existing project files without replacing one.
 fn write_new_project_file(project: &Project, relative: &Path, bytes: &[u8]) -> Result<(), String> {
     let target = project.root.join(relative);
@@ -1918,6 +1982,80 @@ fn write_new_project_file(project: &Project, relative: &Path, bytes: &[u8]) -> R
         }
         Err(error) => Err(error.error.to_string()),
     }
+}
+
+/// Reads DDS files chosen for a dictionary import and derives unique names.
+fn collect_texture_additions(
+    chosen: &[PathBuf],
+    used: &mut HashSet<String>,
+    cancel: &CancelToken,
+) -> Result<Vec<(String, texture::DdsTexture)>, String> {
+    let mut additions = Vec::with_capacity(chosen.len());
+    for dds_path in chosen {
+        let dds = read_dds_texture(dds_path, cancel)?;
+        let stem = dds_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "texture".into());
+        additions.push((unique_texture_name(&stem, used), dds));
+    }
+    Ok(additions)
+}
+
+/// Reads and parses one DDS texture with the same limits as conversion.
+fn read_dds_texture(path: &Path, cancel: &CancelToken) -> Result<texture::DdsTexture, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if metadata.len() > texture::MAX_TEXTURE_BYTES {
+        return Err("the DDS is too large".into());
+    }
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    texture::parse_dds_texture(&bytes)
+}
+
+/// Builds a dictionary-safe texture name from a DDS file stem, adding a numeric
+/// suffix when the dictionary already uses that name.
+fn unique_texture_name(stem: &str, used: &mut HashSet<String>) -> String {
+    let mut base: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    base = base.trim().to_owned();
+    if base.is_empty() {
+        base = "texture".to_owned();
+    }
+    truncate_texture_name(&mut base, 255);
+    let mut name = base.clone();
+    let mut suffix = 2;
+    while used.contains(&name.to_lowercase()) {
+        let suffix_text = format!("_{suffix}");
+        let mut candidate = base.clone();
+        truncate_texture_name(&mut candidate, 255 - suffix_text.len());
+        candidate.push_str(&suffix_text);
+        name = candidate;
+        suffix += 1;
+    }
+    used.insert(name.to_lowercase());
+    name
+}
+
+fn truncate_texture_name(name: &mut String, limit: usize) {
+    if name.len() <= limit {
+        return;
+    }
+    let mut end = limit;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
 }
 
 /// Writes a rebuilt texture dictionary over its project file. The previous
@@ -2121,7 +2259,7 @@ impl Shell {
         self.scheduler.cancel_prefix("rpf-sniff:");
         self.scheduler.cancel_prefix("nested-read:");
         self.scheduler.cancel_key("conflict-scan");
-        self.scheduler.cancel_key("dictionary-replace");
+        self.scheduler.cancel_prefix("dictionary-");
         self.hashgen = None;
     }
 
@@ -5548,6 +5686,7 @@ impl Shell {
             parent,
             input: input.clone(),
             error: None,
+            texture: None,
             _events: events,
         });
         window.focus(&input.focus_handle(cx), cx);
@@ -5566,8 +5705,12 @@ impl Shell {
         let Some(prompt) = self.file_prompt.as_ref() else {
             return;
         };
-        let name = prompt.input.read(cx).value().to_string();
         let kind = prompt.kind;
+        if kind == FilePromptKind::TextureName {
+            self.submit_texture_name(window, cx);
+            return;
+        }
+        let name = prompt.input.read(cx).value().to_string();
         let target = prompt.target.clone();
         let old_target = target.clone();
         let parent = prompt.parent.clone();
@@ -5578,6 +5721,7 @@ impl Shell {
             (FilePromptKind::Rename, Some(target)) => project.rename_entry(&target, &name),
             (FilePromptKind::Rename, None) => return,
             (FilePromptKind::NewFolder, _) => project.create_folder(&parent, &name),
+            (FilePromptKind::TextureName, _) => return,
         };
         match result {
             Ok(relative) => {
@@ -6236,36 +6380,7 @@ impl Shell {
             Priority::Normal,
             Some("texture-convert".into()),
             move |cancel| {
-                let probe = project
-                    .read_asset_range(&source, 0, 0)
-                    .map_err(|error| error.to_string())?;
-                let len = probe.len;
-                if len == 0 {
-                    return Err("the file is not a DDS texture".into());
-                }
-                if len > texture::MAX_TEXTURE_BYTES {
-                    return Err("the DDS is too large".into());
-                }
-                let range = project
-                    .read_asset_range(&source, 0, len as usize)
-                    .map_err(|error| error.to_string())?;
-                if range.bytes.len() as u64 != len {
-                    return Err("the DDS mip data does not match its header".into());
-                }
-                if cancel.is_cancelled() {
-                    return Err("cancelled".into());
-                }
-                let dds = texture::parse_dds_texture(&range.bytes)?;
-                let name = source
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "texture".into());
-                let file = if extension == "ytd" {
-                    ytd::build_from_dds(&dds, &name)?
-                } else {
-                    wtd::build_from_dds(&dds, &name)?
-                };
-                write_new_project_file(&project, &target, &file)?;
+                convert_one_dds(&project, &source, &target, extension, &cancel)?;
                 Ok(target)
             },
         );
@@ -6282,6 +6397,106 @@ impl Shell {
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     shell.feedback = Feedback::Text(tf("texture.convert_done", &[("name", &name)]));
+                    shell.refresh(cx);
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf(
+                        "texture.convert_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Converts every selected DDS into its own dictionary beside it.
+    pub fn convert_selected_dds(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let Some(extension) = texture_import_extension(project.game) else {
+            self.feedback = Feedback::error(t("texture.convert_unsupported"));
+            cx.notify();
+            return;
+        };
+        let sources: Vec<PathBuf> = self
+            .browser
+            .selected_paths()
+            .iter()
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("dds"))
+            })
+            .cloned()
+            .collect();
+        if sources.is_empty() {
+            self.feedback = Feedback::error(t("texture.convert_dds_only"));
+            cx.notify();
+            return;
+        }
+        let job = self.scheduler.submit(
+            Priority::Normal,
+            Some("texture-convert-batch".into()),
+            move |cancel| {
+                let mut converted = 0usize;
+                let mut skipped = 0usize;
+                let mut first_reason: Option<String> = None;
+                for source in sources {
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    let target = source.with_extension(extension);
+                    if project.root.join(&target).symlink_metadata().is_ok() {
+                        skipped += 1;
+                        first_reason
+                            .get_or_insert_with(|| "a file with this name already exists".into());
+                        continue;
+                    }
+                    let result = convert_one_dds(&project, &source, &target, extension, &cancel);
+                    match result {
+                        Ok(()) => converted += 1,
+                        Err(reason) if reason == "cancelled" => return Err(reason),
+                        Err(reason) => {
+                            skipped += 1;
+                            first_reason.get_or_insert(reason);
+                        }
+                    }
+                }
+                if converted == 0 {
+                    return Err(first_reason.unwrap_or_else(|| "the conversion failed".into()));
+                }
+                Ok((converted, skipped, first_reason))
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result,
+                Err(error) if error.panicked => Err("the conversion failed".to_owned()),
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update(cx, |shell, cx| match result {
+                Ok((converted, skipped, reason)) => {
+                    shell.feedback = Feedback::Text(if let Some(reason) = reason {
+                        tf(
+                            "texture.batch_convert_skipped",
+                            &[
+                                ("count", &converted.to_string()),
+                                ("skipped", &skipped.to_string()),
+                                ("reason", &reason_text(&reason)),
+                            ],
+                        )
+                    } else {
+                        tf(
+                            if converted == 1 {
+                                "texture.batch_convert_one"
+                            } else {
+                                "texture.batch_convert_many"
+                            },
+                            &[("count", &converted.to_string())],
+                        )
+                    });
                     shell.refresh(cx);
                 }
                 Err(reason) => {
@@ -6665,6 +6880,540 @@ impl Shell {
         self.replace_dictionary_texture(DictionaryKind::Wtd, cx);
     }
 
+    pub fn add_ytd_textures(&mut self, cx: &mut Context<Self>) {
+        self.add_dictionary_textures(DictionaryKind::Ytd, cx);
+    }
+
+    pub fn add_wtd_textures(&mut self, cx: &mut Context<Self>) {
+        self.add_dictionary_textures(DictionaryKind::Wtd, cx);
+    }
+
+    fn add_dictionary_textures(&mut self, kind: DictionaryKind, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let prepared = match kind {
+            DictionaryKind::Ytd => self.ytd.as_ref().and_then(|surface| {
+                surface
+                    .dictionary
+                    .as_ref()
+                    .map(|_| (surface.path.clone(), surface.id))
+            }),
+            DictionaryKind::Wtd => self.wtd.as_ref().and_then(|surface| {
+                surface
+                    .dictionary
+                    .as_ref()
+                    .map(|_| (surface.path.clone(), surface.id))
+            }),
+        };
+        let Some((path, id)) = prepared else {
+            return;
+        };
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t("texture.choose_textures").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match dialog.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.feedback = Feedback::error(tf(
+                            "error.open_picker",
+                            &[("reason", &error.to_string())],
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            if chosen.len() == 1 {
+                let dds = chosen.into_iter().next().expect("one chosen DDS");
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    shell.open_texture_name_prompt(path, id, kind, dds, window, cx);
+                });
+                return;
+            }
+            let _ = this.update(cx, |shell, cx| {
+                shell.start_dictionary_add(
+                    DictionaryAdd {
+                        project,
+                        path,
+                        id,
+                        kind,
+                        chosen,
+                        explicit_name: None,
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for the name of a single DDS before adding it to the dictionary.
+    fn open_texture_name_prompt(
+        &mut self,
+        path: PathBuf,
+        id: u64,
+        kind: DictionaryKind,
+        dds: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stem = dds
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "texture".into());
+        let mut used: HashSet<String> = match kind {
+            DictionaryKind::Ytd if self.ytd.as_ref().is_some_and(|surface| surface.id == id) => {
+                self.ytd
+                    .as_ref()
+                    .and_then(|surface| surface.dictionary.as_ref())
+                    .map(|dictionary| {
+                        dictionary
+                            .textures
+                            .iter()
+                            .map(|texture| texture.name.to_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            DictionaryKind::Wtd if self.wtd.as_ref().is_some_and(|surface| surface.id == id) => {
+                self.wtd
+                    .as_ref()
+                    .and_then(|surface| surface.dictionary.as_ref())
+                    .map(|dictionary| {
+                        dictionary
+                            .textures
+                            .iter()
+                            .map(|texture| texture.name.to_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            _ => HashSet::new(),
+        };
+        let initial = unique_texture_name(&stem, &mut used);
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("texture.name_placeholder")));
+        input.update(cx, |state, cx| state.set_value(&initial, window, cx));
+        let events = cx.subscribe_in(&input, window, |shell, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => shell.submit_file_prompt(window, cx),
+            InputEvent::Change => {
+                if let Some(prompt) = &mut shell.file_prompt {
+                    prompt.error = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        self.file_prompt = Some(FilePrompt {
+            kind: FilePromptKind::TextureName,
+            target: Some(path.clone()),
+            parent: PathBuf::new(),
+            input: input.clone(),
+            error: None,
+            texture: Some(PendingTextureAdd {
+                path,
+                id,
+                kind,
+                dds,
+            }),
+            _events: events,
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        input.update(cx, |state, cx| state.select_all(window, cx));
+        cx.notify();
+    }
+
+    /// Validates the typed texture name and starts the add job.
+    fn submit_texture_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.file_prompt.as_ref() else {
+            return;
+        };
+        let Some(pending) = prompt.texture.clone() else {
+            return;
+        };
+        let name = prompt.input.read(cx).value().trim().to_owned();
+        if name.is_empty()
+            || name.len() > 255
+            || name
+                .chars()
+                .any(|ch| ch == '\0' || ch == '/' || ch == '\\' || ch.is_control())
+        {
+            if let Some(prompt) = &mut self.file_prompt {
+                prompt.error = Some(t("texture.name_invalid"));
+            }
+            cx.notify();
+            return;
+        }
+        let duplicate = match pending.kind {
+            DictionaryKind::Ytd => self
+                .ytd
+                .as_ref()
+                .filter(|surface| surface.id == pending.id)
+                .and_then(|surface| surface.dictionary.as_ref())
+                .is_some_and(|dictionary| {
+                    dictionary
+                        .textures
+                        .iter()
+                        .any(|texture| texture.name.eq_ignore_ascii_case(&name))
+                }),
+            DictionaryKind::Wtd => self
+                .wtd
+                .as_ref()
+                .filter(|surface| surface.id == pending.id)
+                .and_then(|surface| surface.dictionary.as_ref())
+                .is_some_and(|dictionary| {
+                    dictionary
+                        .textures
+                        .iter()
+                        .any(|texture| texture.name.eq_ignore_ascii_case(&name))
+                }),
+        };
+        if duplicate {
+            if let Some(prompt) = &mut self.file_prompt {
+                prompt.error = Some(t("texture.name_exists"));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.file_prompt = None;
+        window.focus(&self.list_focus, cx);
+        self.start_dictionary_add(
+            DictionaryAdd {
+                project,
+                path: pending.path,
+                id: pending.id,
+                kind: pending.kind,
+                chosen: vec![pending.dds],
+                explicit_name: Some(name),
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Reads the dictionary, adds the chosen DDS files, and writes it back.
+    fn start_dictionary_add(&mut self, add: DictionaryAdd, cx: &mut Context<Self>) {
+        let DictionaryAdd {
+            project,
+            path,
+            id,
+            kind,
+            chosen,
+            explicit_name,
+        } = add;
+        let scheduler = self.scheduler.clone();
+        cx.spawn(async move |this, cx| {
+            let job_path = path.clone();
+            let job_project = project.clone();
+            let job = scheduler.submit(
+                Priority::Normal,
+                Some("dictionary-add".into()),
+                move |cancel| {
+                    let probe = job_project
+                        .read_asset_range(&job_path, 0, 0)
+                        .map_err(|error| error.to_string())?;
+                    let limit = match kind {
+                        DictionaryKind::Ytd => ytd::MAX_YTD_BYTES,
+                        DictionaryKind::Wtd => wtd::MAX_WTD_BYTES,
+                    };
+                    if probe.len > limit {
+                        return Err("the dictionary is too large".into());
+                    }
+                    let range = job_project
+                        .read_asset_range(&job_path, 0, probe.len as usize)
+                        .map_err(|error| error.to_string())?;
+                    if range.bytes.len() as u64 != probe.len {
+                        return Err("the dictionary changed while replacing".into());
+                    }
+                    let (rebuilt, added) = match kind {
+                        DictionaryKind::Ytd => {
+                            let dictionary =
+                                ytd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                            let additions = match &explicit_name {
+                                Some(name) => {
+                                    vec![(name.clone(), read_dds_texture(&chosen[0], &cancel)?)]
+                                }
+                                None => {
+                                    let mut used: HashSet<String> = dictionary
+                                        .textures
+                                        .iter()
+                                        .map(|texture| texture.name.to_lowercase())
+                                        .collect();
+                                    collect_texture_additions(&chosen, &mut used, &cancel)?
+                                }
+                            };
+                            let count = additions.len();
+                            let rebuilt = dictionary.add_textures_from_dds(&additions)?;
+                            ytd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                            (rebuilt, count)
+                        }
+                        DictionaryKind::Wtd => {
+                            let dictionary =
+                                wtd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                            let additions = match &explicit_name {
+                                Some(name) => {
+                                    vec![(name.clone(), read_dds_texture(&chosen[0], &cancel)?)]
+                                }
+                                None => {
+                                    let mut used: HashSet<String> = dictionary
+                                        .textures
+                                        .iter()
+                                        .map(|texture| texture.name.to_lowercase())
+                                        .collect();
+                                    collect_texture_additions(&chosen, &mut used, &cancel)?
+                                }
+                            };
+                            let count = additions.len();
+                            let rebuilt = dictionary.add_textures_from_dds(&additions)?;
+                            wtd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                            (rebuilt, count)
+                        }
+                    };
+                    write_dictionary_file(
+                        &job_project,
+                        &job_path,
+                        &rebuilt,
+                        matches!(kind, DictionaryKind::Wtd),
+                    )?;
+                    Ok(added)
+                },
+            );
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(count) => {
+                    let key = if count == 1 {
+                        "texture.add_done_one"
+                    } else {
+                        "texture.add_done_many"
+                    };
+                    shell.feedback = Feedback::Text(tf(key, &[("count", &count.to_string())]));
+                    match kind {
+                        DictionaryKind::Ytd => {
+                            if shell.ytd.as_ref().is_some_and(|surface| surface.id == id) {
+                                shell.start_ytd(project, path, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                        DictionaryKind::Wtd => {
+                            if shell.wtd.as_ref().is_some_and(|surface| surface.id == id) {
+                                shell.start_wtd(project, path, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf(
+                        "texture.add_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn batch_replace_ytd_textures(&mut self, cx: &mut Context<Self>) {
+        self.batch_replace_dictionary_textures(DictionaryKind::Ytd, cx);
+    }
+
+    pub fn batch_replace_wtd_textures(&mut self, cx: &mut Context<Self>) {
+        self.batch_replace_dictionary_textures(DictionaryKind::Wtd, cx);
+    }
+
+    /// Replaces every dictionary texture whose name matches a chosen DDS file stem.
+    fn batch_replace_dictionary_textures(&mut self, kind: DictionaryKind, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let prepared = match kind {
+            DictionaryKind::Ytd => self.ytd.as_ref().and_then(|surface| {
+                let dictionary = surface.dictionary.as_ref()?;
+                (!dictionary.textures.is_empty()).then(|| (surface.path.clone(), surface.id))
+            }),
+            DictionaryKind::Wtd => self.wtd.as_ref().and_then(|surface| {
+                let dictionary = surface.dictionary.as_ref()?;
+                (!dictionary.textures.is_empty()).then(|| (surface.path.clone(), surface.id))
+            }),
+        };
+        let Some((path, id)) = prepared else {
+            return;
+        };
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t("texture.choose_batch_textures").into()),
+        });
+        let scheduler = self.scheduler.clone();
+        cx.spawn(async move |this, cx| {
+            let chosen = match dialog.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.feedback = Feedback::error(tf(
+                            "error.open_picker",
+                            &[("reason", &error.to_string())],
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let job_path = path.clone();
+            let job_project = project.clone();
+            let job = scheduler.submit(
+                Priority::Normal,
+                Some("dictionary-batch-replace".into()),
+                move |cancel| {
+                    let probe = job_project
+                        .read_asset_range(&job_path, 0, 0)
+                        .map_err(|error| error.to_string())?;
+                    let limit = match kind {
+                        DictionaryKind::Ytd => ytd::MAX_YTD_BYTES,
+                        DictionaryKind::Wtd => wtd::MAX_WTD_BYTES,
+                    };
+                    if probe.len > limit {
+                        return Err("the dictionary is too large".into());
+                    }
+                    let range = job_project
+                        .read_asset_range(&job_path, 0, probe.len as usize)
+                        .map_err(|error| error.to_string())?;
+                    if range.bytes.len() as u64 != probe.len {
+                        return Err("the dictionary changed while replacing".into());
+                    }
+                    let mut current = range.bytes.clone();
+                    let mut replaced = 0usize;
+                    let mut skipped = 0usize;
+                    for dds_path in &chosen {
+                        if cancel.is_cancelled() {
+                            return Err("cancelled".into());
+                        }
+                        let stem = dds_path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "texture".into());
+                        let next = match kind {
+                            DictionaryKind::Ytd => {
+                                let dictionary =
+                                    ytd::parse(&current).map_err(|error| error.to_string())?;
+                                let Some(index) = dictionary
+                                    .textures
+                                    .iter()
+                                    .position(|texture| texture.name.eq_ignore_ascii_case(&stem))
+                                else {
+                                    skipped += 1;
+                                    continue;
+                                };
+                                let dds = read_dds_texture(dds_path, &cancel)?;
+                                let next = dictionary.replace_with_dds(index, &dds)?;
+                                ytd::parse(&next).map_err(|error| error.to_string())?;
+                                next
+                            }
+                            DictionaryKind::Wtd => {
+                                let dictionary =
+                                    wtd::parse(&current).map_err(|error| error.to_string())?;
+                                let Some(index) = dictionary
+                                    .textures
+                                    .iter()
+                                    .position(|texture| texture.name.eq_ignore_ascii_case(&stem))
+                                else {
+                                    skipped += 1;
+                                    continue;
+                                };
+                                let dds = read_dds_texture(dds_path, &cancel)?;
+                                let next = dictionary.replace_with_dds(index, &dds)?;
+                                wtd::parse(&next).map_err(|error| error.to_string())?;
+                                next
+                            }
+                        };
+                        current = next;
+                        replaced += 1;
+                    }
+                    if replaced == 0 {
+                        return Err("no matching textures".into());
+                    }
+                    write_dictionary_file(
+                        &job_project,
+                        &job_path,
+                        &current,
+                        matches!(kind, DictionaryKind::Wtd),
+                    )?;
+                    Ok((replaced, skipped))
+                },
+            );
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok((replaced, skipped)) => {
+                    shell.feedback = Feedback::Text(if skipped > 0 {
+                        tf(
+                            "texture.batch_replaced_skipped",
+                            &[
+                                ("count", &replaced.to_string()),
+                                ("skipped", &skipped.to_string()),
+                            ],
+                        )
+                    } else {
+                        tf(
+                            if replaced == 1 {
+                                "texture.batch_replaced_one"
+                            } else {
+                                "texture.batch_replaced_many"
+                            },
+                            &[("count", &replaced.to_string())],
+                        )
+                    });
+                    match kind {
+                        DictionaryKind::Ytd => {
+                            if shell.ytd.as_ref().is_some_and(|surface| surface.id == id) {
+                                shell.start_ytd(project, path, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                        DictionaryKind::Wtd => {
+                            if shell.wtd.as_ref().is_some_and(|surface| surface.id == id) {
+                                shell.start_wtd(project, path, window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf(
+                        "texture.batch_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn replace_dictionary_texture(&mut self, kind: DictionaryKind, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
             return;
@@ -6841,7 +7590,7 @@ impl Shell {
 
     pub fn close_ytd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scheduler.cancel_prefix("ytd-");
-        self.scheduler.cancel_key("dictionary-replace");
+        self.scheduler.cancel_prefix("dictionary-");
         self.ytd = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -7515,7 +8264,7 @@ impl Shell {
         self.scheduler.cancel_prefix("rpf-sniff:");
         self.scheduler.cancel_prefix("nested-read:");
         self.scheduler.cancel_key("conflict-scan");
-        self.scheduler.cancel_key("dictionary-replace");
+        self.scheduler.cancel_prefix("dictionary-");
         self.archive_filter = None;
         self.archive_texture_large = false;
         self.rpf = None;
@@ -8537,7 +9286,7 @@ impl Shell {
 
     pub fn close_wtd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scheduler.cancel_prefix("wtd-");
-        self.scheduler.cancel_key("dictionary-replace");
+        self.scheduler.cancel_prefix("dictionary-");
         self.wtd = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
@@ -8950,6 +9699,26 @@ mod export_tests {
             read_dds_export(&project, Path::new("wall.dds")).ok(),
             Some(bytes)
         );
+    }
+}
+
+#[cfg(test)]
+mod texture_name_tests {
+    use super::unique_texture_name;
+    use std::collections::HashSet;
+
+    #[test]
+    fn texture_names_are_sanitized_and_unique() {
+        let mut used: HashSet<String> = ["wall".to_owned()].into_iter().collect();
+        assert_eq!(unique_texture_name("wall", &mut used), "wall_2");
+        assert_eq!(unique_texture_name("WALL", &mut used), "WALL_3");
+        assert_eq!(unique_texture_name("  ", &mut used), "texture");
+        assert_eq!(unique_texture_name("a/b\\c", &mut used), "a_b_c");
+        let long = "x".repeat(300);
+        assert_eq!(unique_texture_name(&long, &mut used).len(), 255);
+        let wide = "é".repeat(200);
+        let name = unique_texture_name(&wide, &mut used);
+        assert_eq!(name, "é".repeat(127));
     }
 }
 

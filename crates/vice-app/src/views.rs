@@ -2823,6 +2823,7 @@ impl Shell {
         let (title, confirm) = match prompt.kind {
             FilePromptKind::Rename => (t("fileops.rename_title"), t("fileops.rename_button")),
             FilePromptKind::NewFolder => (t("fileops.new_folder_title"), t("fileops.create")),
+            FilePromptKind::TextureName => (t("texture.name_title"), t("texture.add_confirm")),
         };
         Some(
             div()

@@ -1384,6 +1384,258 @@ fn replaces_one_texture_in_a_wtd_dictionary(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn adds_dds_textures_to_a_ytd_dictionary(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/textures.ytd"),
+        crate::ytd::tests::sample_ytd_two_textures(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/textures.ytd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_ytd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let first = temp.path().join("wall.dds");
+    let second = temp.path().join("new_sign.dds");
+    fs::write(&first, crate::texture::sample_dxt1()).unwrap();
+    fs::write(&second, crate::texture::sample_dxt1()).unwrap();
+    view.update(|window, cx| window.click("ytd-add", cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![first.clone(), second.clone()]));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/textures.ytd");
+    assert!(path.with_file_name("textures.ytd.vice.bak").is_file());
+    let dictionary = crate::ytd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 4);
+    assert_eq!(dictionary.textures[0].name, "wall");
+    assert_eq!(dictionary.textures[1].name, "floor");
+    assert_eq!(dictionary.textures[2].name, "wall_2");
+    assert_eq!(dictionary.textures[3].name, "new_sign");
+    let decoded = crate::ytd::decode_texture(&dictionary, 3).unwrap();
+    assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+}
+
+#[gpui_kit::test]
+fn adds_dds_textures_to_a_wtd_dictionary(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/wall.wtd"),
+        crate::wtd::tests::sample_wtd(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.wtd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_wtd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let first = temp.path().join("wall.dds");
+    let second = temp.path().join("brick.dds");
+    fs::write(&first, crate::texture::sample_dxt1()).unwrap();
+    fs::write(&second, crate::texture::sample_dxt1()).unwrap();
+    view.update(|window, cx| window.click("wtd-add", cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![first.clone(), second.clone()]));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/wall.wtd");
+    assert!(path.with_file_name("wall.wtd.vice.bak").is_file());
+    let dictionary = crate::wtd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 3);
+    assert_eq!(dictionary.textures[0].name, "wall");
+    assert_eq!(dictionary.textures[1].name, "wall_2");
+    assert_eq!(dictionary.textures[2].name, "brick");
+    let decoded = crate::wtd::decode_texture(&dictionary, 2).unwrap();
+    assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+}
+
+#[gpui_kit::test]
+fn batch_replaces_dictionary_textures_by_name(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/textures.ytd"),
+        crate::ytd::tests::sample_ytd_two_textures(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/textures.ytd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_ytd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let wall = temp.path().join("wall.dds");
+    let floor = temp.path().join("FLOOR.dds");
+    let ghost = temp.path().join("ghost.dds");
+    for path in [&wall, &floor, &ghost] {
+        fs::write(path, crate::texture::sample_dxt1()).unwrap();
+    }
+    view.update(|window, cx| window.click("ytd-batch-replace", cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![wall.clone(), floor.clone(), ghost.clone()]));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/textures.ytd");
+    assert!(path.with_file_name("textures.ytd.vice.bak").is_file());
+    let dictionary = crate::ytd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 2);
+    assert_eq!(dictionary.textures[0].name, "wall");
+    assert_eq!(dictionary.textures[1].name, "floor");
+    for index in 0..2 {
+        let decoded = crate::ytd::decode_texture(&dictionary, index).unwrap();
+        assert_eq!(&decoded.pixels[..4], &[0, 0, 255, 255]);
+    }
+}
+
+#[gpui_kit::test]
+fn converts_selected_dds_assets_into_dictionaries(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets_for_game(cx, temp.path(), 0, Game::GtaVLegacy);
+    fs::write(
+        temp.path().join("demo/assets/one.dds"),
+        crate::texture::sample_dxt1(),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("demo/assets/two.dds"),
+        crate::texture::sample_dxt1(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let control = ClickOptions::new().with_modifiers(Modifiers {
+        control: true,
+        ..Default::default()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(ElementId::Path(Path::new("assets/one.dds").into()), cx);
+        window.click_with_options(
+            ElementId::Path(Path::new("assets/two.dds").into()),
+            control,
+            cx,
+        );
+    })
+    .unwrap();
+    shell.update(cx, |shell, cx| shell.convert_selected_dds(cx));
+    cx.run_until_parked();
+
+    for name in ["one", "two"] {
+        let path = temp.path().join(format!("demo/assets/{name}.ytd"));
+        let dictionary = crate::ytd::parse(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(dictionary.textures.len(), 1);
+        assert_eq!(dictionary.textures[0].name, name);
+    }
+}
+
+#[gpui_kit::test]
+fn names_a_new_dictionary_texture_before_adding(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/textures.ytd"),
+        crate::ytd::tests::sample_ytd(false),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/textures.ytd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_ytd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let dds = temp.path().join("plain.dds");
+    fs::write(&dds, crate::texture::sample_dxt1()).unwrap();
+    view.update(|window, cx| window.click("ytd-add", cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![dds.clone()]));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/textures.ytd");
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.input("wall", cx);
+        window.press("enter", cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| {
+        shell
+            .read(cx)
+            .file_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.error.is_some())
+    }));
+    assert_eq!(
+        crate::ytd::parse(&fs::read(&path).unwrap())
+            .unwrap()
+            .textures
+            .len(),
+        1
+    );
+
+    view.update(|window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("custom_wall", cx);
+        window.press("enter", cx);
+    });
+    cx.run_until_parked();
+    assert!(path.with_file_name("textures.ytd.vice.bak").is_file());
+    let dictionary = crate::ytd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 2);
+    assert_eq!(dictionary.textures[1].name, "custom_wall");
+    assert!(cx.read(|cx| shell.read(cx).file_prompt.is_none()));
+}
+
+#[gpui_kit::test]
 fn selecting_an_rpf_opens_its_archive(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);
