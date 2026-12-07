@@ -849,6 +849,11 @@ fn archive_key_from_local_game(
     cancel: &CancelToken,
 ) -> Result<[u8; game_keys::KEY_BYTES], RpfLoadError> {
     let (executables, layout, probe_start) = match header.version {
+        rpf::IMG3_MAGIC => (
+            &["gtaiv.exe", "eflc.exe"][..],
+            game_keys::KeyLayout::Img3,
+            0,
+        ),
         rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => (
             &["gtaiv.exe", "eflc.exe"][..],
             game_keys::KeyLayout::Rpf2,
@@ -910,6 +915,78 @@ impl Drop for KeyCache {
 
 /// Reads and, when needed, decrypts one archive. The same path feeds both the
 /// archive surface and the cross-archive search index.
+/// Reads and, when needed, decrypts a GTA IV IMG3 image. The first sixteen
+/// header bytes and the row table are AES-encrypted in retail images.
+fn read_img3(
+    project: &Project,
+    path: &Path,
+    last_game: Option<&Path>,
+    allow_keys: bool,
+    cache: &mut KeyCache,
+    cancel: &CancelToken,
+) -> Result<rpf::RpfArchive, RpfLoadError> {
+    let head = project
+        .read_asset_range(path, 0, 64)
+        .map_err(RpfLoadError::Read)?;
+    let header = rpf::img3_header(&head.bytes).ok_or(RpfLoadError::Parse(RpfError::Malformed(
+        "not an IMG3 archive",
+    )))?;
+    if header.encryption == 0 {
+        let table_len =
+            usize::try_from(header.size).map_err(|_| RpfLoadError::Parse(RpfError::Incomplete))?;
+        if table_len as u64 > rpf::MAX_TOC_BYTES {
+            return Err(RpfLoadError::TooLarge);
+        }
+        let end = rpf::IMG3_HEADER_BYTES + table_len;
+        let toc = project
+            .read_asset_range(path, 0, end)
+            .map_err(RpfLoadError::Read)?;
+        return rpf::parse_img3(&toc.bytes).map_err(RpfLoadError::Parse);
+    }
+    if !allow_keys {
+        return Err(RpfLoadError::NoKey);
+    }
+    if cache.missing.contains(&rpf::IMG3_MAGIC) {
+        return Err(RpfLoadError::NoKey);
+    }
+    let key = if let Some((_, key)) = cache
+        .keys
+        .iter()
+        .find(|(version, _)| *version == rpf::IMG3_MAGIC)
+    {
+        *key
+    } else {
+        let key = archive_key_from_local_game(project, last_game, &header, &head.bytes, cancel)?;
+        cache.keys.push((rpf::IMG3_MAGIC, key));
+        key
+    };
+    if cancel.is_cancelled() {
+        return Err(RpfLoadError::NoKey);
+    }
+    let mut header_words = head.bytes[..16].to_vec();
+    game_keys::decrypt_archive(&mut header_words, &key, game_keys::KeyLayout::Img3);
+    let table_len = usize::try_from(u32::from_le_bytes(header_words[12..16].try_into().unwrap()))
+        .map_err(|_| RpfLoadError::Parse(RpfError::Incomplete))?;
+    let end = rpf::IMG3_HEADER_BYTES + table_len;
+    if end as u64 > rpf::MAX_TOC_BYTES {
+        return Err(RpfLoadError::TooLarge);
+    }
+    let mut toc = project
+        .read_asset_range(path, 0, end)
+        .map_err(RpfLoadError::Read)?
+        .bytes;
+    if toc.len() < end {
+        return Err(RpfLoadError::Parse(RpfError::Incomplete));
+    }
+    toc[..16].copy_from_slice(&header_words);
+    game_keys::decrypt_archive(
+        &mut toc[rpf::IMG3_HEADER_BYTES..end],
+        &key,
+        game_keys::KeyLayout::Img3,
+    );
+    rpf::parse_img3(&toc).map_err(RpfLoadError::Parse)
+}
+
 fn read_archive(
     project: &Project,
     path: &Path,
@@ -921,6 +998,13 @@ fn read_archive(
     let head = project
         .read_asset_range(path, 0, 64)
         .map_err(RpfLoadError::Read)?;
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
+        && rpf::img3_header(&head.bytes).is_some()
+    {
+        return read_img3(project, path, last_game, allow_keys, cache, cancel);
+    }
     let header =
         rpf::parse_header(&head.bytes).ok_or(RpfLoadError::Parse(if head.bytes.len() < 16 {
             RpfError::Incomplete
@@ -6365,6 +6449,9 @@ impl Shell {
         let is_wdd = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("wdd"));
+        let is_img = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("img"));
         let read = self
             .scheduler
             .submit(Priority::High, Some("headers".into()), move |_cancel| {
@@ -6425,7 +6512,8 @@ impl Shell {
                     Ok((range, model, dictionary)) => Ok(FileHeaders {
                         resource: parse_resource_header(&range.bytes, range.len),
                         dds: texture::parse_dds_header(&range.bytes),
-                        rpf: rpf::parse_header(&range.bytes),
+                        rpf: rpf::parse_header(&range.bytes)
+                            .or_else(|| is_img.then(|| rpf::img3_header(&range.bytes)).flatten()),
                         wtd: wtd::parse_header(&range.bytes),
                         model,
                         dictionary,
@@ -10376,6 +10464,11 @@ mod real_archive_tests {
             ),
             ("game/act.rpf", Game::Rdr, "Red Dead Redemption"),
             ("DLCClassicPack.rpf", Game::MaxPayne3, "Max Payne 3"),
+            (
+                "pc/data/cdimages/scripttxds.img",
+                Game::GtaIv,
+                "Grand Theft Auto IV",
+            ),
         ] {
             let source = root.join(game_folder).join(relative);
             if !source.is_file() {
@@ -10403,8 +10496,9 @@ mod real_archive_tests {
                 .entries
                 .iter()
                 .skip(1)
-                .find(|entry| matches!(entry.kind, rpf::RpfEntryKind::Binary { .. }))
+                .find(|entry| !entry.is_dir())
                 .expect("a file entry");
+            let resource = matches!(entry.kind, rpf::RpfEntryKind::Resource { .. });
             let spec = entry.extract_spec().expect("a file extract spec");
             let spec = resolve_extract_spec(&project, Path::new(relative), None, spec)
                 .unwrap_or_else(|error| panic!("{relative}: {}", extract_reason(error)));
@@ -10418,14 +10512,99 @@ mod real_archive_tests {
             .unwrap_or_else(|error| panic!("{relative}: {error}"));
             let bytes = rpf::prepare_extracted(&spec, &raw, archive.header.version)
                 .unwrap_or_else(|reason| panic!("{relative}: {reason}"));
-            assert_eq!(bytes.len(), spec.output_size as usize);
+            if resource {
+                assert!(!bytes.is_empty());
+            } else {
+                assert_eq!(bytes.len(), spec.output_size as usize);
+            }
+            if entry.name.to_ascii_lowercase().ends_with(".wtd") {
+                match crate::wtd::parse(&bytes) {
+                    Ok(dictionary) => {
+                        eprintln!("  {} textures={}", entry.name, dictionary.textures.len())
+                    }
+                    Err(error) => eprintln!("  {} parse failed: {error}", entry.name),
+                }
+            }
             eprintln!(
-                "{relative}: version={:#X} entries={} extracted={} bytes",
+                "{relative}: version={:#X} entries={} first={} resource={} extracted={} bytes",
                 archive.header.version,
                 archive.entries.len(),
+                entry.name,
+                resource,
                 bytes.len()
             );
         }
+    }
+
+    #[test]
+    fn reads_real_img3_drawables() {
+        let Some(root) = std::env::var_os("VICE_REAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let relative = "pc/data/maps/east/bronx_w2.img";
+        let source = root.join("Grand Theft Auto IV").join(relative);
+        if !source.is_file() {
+            eprintln!("missing {source:?}");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("p"), Game::GtaIv).unwrap();
+        let copied = project.root.join(relative);
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        std::fs::copy(&source, &copied).unwrap();
+        let mut cache = KeyCache::default();
+        let archive = read_archive(
+            &project,
+            Path::new(relative),
+            Some(&root.join("Grand Theft Auto IV")),
+            true,
+            &mut cache,
+            &CancelToken::never(),
+        )
+        .unwrap_or_else(|error| panic!("{relative}: {}", rpf_error_text(error)));
+        let mut drawables = 0usize;
+        let mut dictionaries = 0usize;
+        for entry in archive.entries.iter().skip(1) {
+            let lower = entry.name.to_ascii_lowercase();
+            let wants_drawable = lower.ends_with(".wdr") || lower.ends_with(".wdd");
+            if !wants_drawable {
+                continue;
+            }
+            let spec = entry.extract_spec().expect("a drawable spec");
+            let spec = resolve_extract_spec(&project, Path::new(relative), None, spec)
+                .unwrap_or_else(|error| panic!("{}: {}", entry.name, extract_reason(error)));
+            let raw = read_archive_range(
+                &project,
+                Path::new(relative),
+                None,
+                spec.offset,
+                spec.stored_size as usize,
+            )
+            .unwrap();
+            let bytes = rpf::prepare_extracted(&spec, &raw, archive.header.version).unwrap();
+            if lower.ends_with(".wdd") {
+                let dictionary = crate::wdr::parse_dictionary(&bytes)
+                    .unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+                eprintln!("  {}: {} drawables", entry.name, dictionary.entries.len());
+                dictionaries += 1;
+            } else {
+                if drawables >= 2 {
+                    continue;
+                }
+                let drawable = crate::wdr::parse(&bytes)
+                    .unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+                eprintln!(
+                    "  {}: {} models, {} shaders, {} textures",
+                    entry.name,
+                    drawable.models,
+                    drawable.shaders.len(),
+                    drawable.textures.len()
+                );
+                drawables += 1;
+            }
+        }
+        assert!(drawables + dictionaries > 0, "no WDR/WDD entries");
     }
 
     #[test]

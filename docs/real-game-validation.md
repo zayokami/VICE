@@ -58,10 +58,25 @@ check does not require game files.
 - RPF4 is read-only in VICE. Larger archives, compressed binaries, and RSC5
   resource bodies are not validated yet.
 
+### GTA IV IMG3
+
+- `pc/data/cdimages/scripttxds.img` has 43 entries; the first, `bowling.wtd`,
+  extracts as a standalone RSC5 resource and parses as a WTD with 14 textures.
+- `pc/data/maps/east/bronx_w2.img` produced real WDR and WDD metadata:
+  drawables such as `blockbarrier.wdr` (1 model, 2 shaders, 2 textures) and
+  dictionaries such as `slod_wii2_grp.wdd` (80 drawables).
+- IMG3 stores the first 16 header bytes and the 16-byte row table encrypted
+  with the same GTA IV key; bytes 16–17 (`u16` row width = 16) stay clear for
+  detection, and file data uses 2048-byte sectors. VICE decrypts the header and
+  table, builds a synthetic root, and exposes the flat file list through the
+  archive surface.
+- IMG3 is read-only; writing is not implemented.
+
 ## Still unvalidated
 
-- GTA IV model/texture resources are inside IMG3 archives, which VICE does not
-  read yet, so WDR/WDD/WTD real-file validation remains pending.
+- IMG3 writing is not implemented.
+- WDR geometry data, model preview, and IMG3 files beyond the sampled WTD/WDR/WDD
+  resources are not exercised yet.
 - Red Dead Redemption resources need RDR-specific parsing.
 - Legacy RPF writers were verified only by decrypt -> rewrite -> re-encrypt ->
   reparse -> extract on these archives, not by launching the games.

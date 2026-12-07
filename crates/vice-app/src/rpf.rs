@@ -19,6 +19,13 @@ pub const RPF6_MAGIC: u32 = 0x3646_5052;
 pub const RPF7_MAGIC: u32 = 0x5250_4637;
 pub const RPF8_MAGIC: u32 = 0x5250_4638;
 pub const RPF9_MAGIC: u32 = 0x5250_4639;
+/// "IMG3", the GTA IV image archive magic.
+pub const IMG3_MAGIC: u32 = 0xA94E_2A52;
+pub const IMG3_HEADER_BYTES: usize = 20;
+const IMG3_ROW_BYTES: usize = 16;
+const IMG3_RESOURCE: u16 = 0x2000;
+const IMG3_OLD_RESOURCE: u16 = 0x4000;
+const IMG3_PADDING: u16 = 0x7FF;
 /// RPF6 keeps its debug names after the file data, so a browser reads that
 /// table separately from the TOC prefix.
 pub const MAX_RPF6_NAMES: u64 = 8 * 1024 * 1024;
@@ -151,6 +158,7 @@ pub fn version_label(version: u32) -> Option<&'static str> {
         RPF7_MAGIC => Some("RPF7"),
         RPF8_MAGIC => Some("RPF8"),
         RPF9_MAGIC => Some("RPF9"),
+        IMG3_MAGIC => Some("IMG3"),
         _ => None,
     }
 }
@@ -166,6 +174,7 @@ pub fn version_game(version: u32) -> Option<&'static str> {
         RPF7_MAGIC => Some("GTA V"),
         RPF8_MAGIC => Some("Red Dead Redemption 2"),
         RPF9_MAGIC => Some("GTA VI"),
+        IMG3_MAGIC => Some("GTA IV"),
         _ => None,
     }
 }
@@ -200,7 +209,7 @@ pub fn encryption_name(encryption: u32) -> String {
 pub fn is_readable(header: &RpfHeader) -> bool {
     match header.version {
         RPF7_MAGIC => matches!(header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN),
-        RPF2_MAGIC | RPF3_MAGIC | RPF4_MAGIC | RPF6_MAGIC => header.encryption == 0,
+        RPF2_MAGIC | RPF3_MAGIC | RPF4_MAGIC | RPF6_MAGIC | IMG3_MAGIC => header.encryption == 0,
         _ => false,
     }
 }
@@ -217,7 +226,7 @@ pub fn is_writable(header: &RpfHeader) -> bool {
 pub fn is_decryptable(header: &RpfHeader) -> bool {
     match header.version {
         RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC => header.encryption != 0,
-        RPF4_MAGIC => header.encryption != 0,
+        RPF4_MAGIC | IMG3_MAGIC => header.encryption != 0,
         RPF7_MAGIC => header.encryption == ENCRYPTION_AES,
         _ => false,
     }
@@ -740,6 +749,127 @@ fn parse_rpf4(toc: &[u8], header: RpfHeader, decrypted: bool) -> Result<RpfArchi
     }
     link_tree(&mut entries)?;
     Ok(RpfArchive { header, entries })
+}
+
+/// Detects a GTA IV IMG3 header. The first sixteen bytes are encrypted in
+/// retail images; bytes 16–17 stay clear and hold the 16-byte row width.
+pub fn img3_header(head: &[u8]) -> Option<RpfHeader> {
+    if head.len() < IMG3_HEADER_BYTES {
+        return None;
+    }
+    if u32_at(head, 0) == IMG3_MAGIC {
+        return Some(RpfHeader {
+            version: IMG3_MAGIC,
+            entries: u32_at(head, 8),
+            size: u32_at(head, 12),
+            encryption: 0,
+            debug_offset: 0,
+        });
+    }
+    (u16_at(head, 16) == IMG3_ROW_BYTES as u16).then_some(RpfHeader {
+        version: IMG3_MAGIC,
+        entries: 0,
+        size: 0,
+        encryption: 0xFFFF_FFFF,
+        debug_offset: 0,
+    })
+}
+
+/// Parses a decrypted GTA IV IMG3 table. `toc` starts at file offset 0; data
+/// offsets in the rows stay absolute sector offsets. IMG3 has no directories,
+/// so VICE adds a synthetic root and keeps the files flat.
+pub fn parse_img3(toc: &[u8]) -> Result<RpfArchive, RpfError> {
+    if toc.len() < IMG3_HEADER_BYTES {
+        return Err(RpfError::Incomplete);
+    }
+    if u32_at(toc, 0) != IMG3_MAGIC {
+        return Err(RpfError::Malformed("not an IMG3 archive"));
+    }
+    let count = u32_at(toc, 8) as usize;
+    let table_len = u32_at(toc, 12) as usize;
+    let row_bytes = u16_at(toc, 16) as usize;
+    if row_bytes < IMG3_ROW_BYTES {
+        return Err(RpfError::Malformed("an IMG3 row is too small"));
+    }
+    if count == 0 || count > MAX_ENTRIES as usize {
+        return Err(RpfError::Malformed("the IMG3 table is too large"));
+    }
+    let rows_len = count
+        .checked_mul(row_bytes)
+        .ok_or(RpfError::Malformed("the IMG3 table is too large"))?;
+    let names_start = IMG3_HEADER_BYTES
+        .checked_add(rows_len)
+        .ok_or(RpfError::Incomplete)?;
+    let names_end = IMG3_HEADER_BYTES
+        .checked_add(table_len)
+        .ok_or(RpfError::Incomplete)?;
+    if names_end < names_start || names_end > MAX_NAMES as usize + IMG3_HEADER_BYTES {
+        return Err(RpfError::Malformed("the IMG3 table is too large"));
+    }
+    let rows = toc
+        .get(IMG3_HEADER_BYTES..names_start)
+        .ok_or(RpfError::Incomplete)?;
+    let names = toc
+        .get(names_start..names_end)
+        .ok_or(RpfError::Incomplete)?;
+    let mut entries = Vec::with_capacity(count + 1);
+    entries.push(RpfEntry {
+        name: String::new(),
+        parent: None,
+        kind: RpfEntryKind::Directory { first: 1, count },
+    });
+    let mut name_cursor = 0usize;
+    for index in 0..count {
+        let raw = &rows[index * row_bytes..index * row_bytes + IMG3_ROW_BYTES];
+        let size_or_system = u32_at(raw, 0);
+        let graphics_or_generic = u32_at(raw, 4);
+        let sector = u32_at(raw, 8);
+        let sector_count = u16_at(raw, 12);
+        let flags = u16_at(raw, 14);
+        let offset = u64::from(sector) << 11;
+        let stored =
+            (u32::from(sector_count) << 11).saturating_sub(u32::from(flags & IMG3_PADDING));
+        let resource = flags & IMG3_RESOURCE != 0 && flags & IMG3_OLD_RESOURCE == 0;
+        let kind = if resource {
+            RpfEntryKind::Resource {
+                packed_size: stored,
+                size: stored,
+                offset,
+                system_flags: size_or_system,
+                graphics_flags: graphics_or_generic,
+            }
+        } else {
+            RpfEntryKind::Binary {
+                packed_size: 0,
+                unpacked_size: if stored > 0 { stored } else { size_or_system },
+                offset,
+                encrypted: false,
+            }
+        };
+        let tail = &names[name_cursor..];
+        let length = tail
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(RpfError::Malformed("an IMG3 name is not terminated"))?;
+        let name = String::from_utf8_lossy(&tail[..length]).into_owned();
+        name_cursor += length + 1;
+        entries.push(RpfEntry {
+            name,
+            parent: None,
+            kind,
+        });
+    }
+    link_tree(&mut entries)?;
+    Ok(RpfArchive {
+        header: RpfHeader {
+            version: IMG3_MAGIC,
+            entries: count as u32,
+            size: table_len as u32,
+            encryption: 0,
+            debug_offset: 0,
+        },
+        entries,
+    })
 }
 
 fn parse_rpf6(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
@@ -2694,6 +2824,40 @@ pub(crate) mod tests {
             panic!("expected a binary entry");
         };
         assert_eq!((unpacked_size, offset), (5, 0x1000));
+        assert!(is_readable(&archive.header));
+        assert!(!is_writable(&archive.header));
+    }
+
+    pub(crate) fn sample_img3() -> Vec<u8> {
+        let names = b"hello.txt\0";
+        let mut file = vec![0u8; IMG3_HEADER_BYTES + IMG3_ROW_BYTES];
+        put_u32(&mut file, 0, IMG3_MAGIC);
+        put_u32(&mut file, 4, 3);
+        put_u32(&mut file, 8, 1);
+        put_u32(&mut file, 12, (IMG3_ROW_BYTES + names.len()) as u32);
+        put_u16(&mut file, 16, IMG3_ROW_BYTES as u16);
+        put_u32(&mut file, 20, 5);
+        put_u32(&mut file, 24, 1);
+        put_u32(&mut file, 28, 1);
+        put_u16(&mut file, 32, 1);
+        put_u16(&mut file, 34, 2048 - 5);
+        file.extend_from_slice(names);
+        file.resize(0x800, 0);
+        file.extend_from_slice(b"hello");
+        file
+    }
+
+    #[test]
+    fn parses_an_unencrypted_img3_archive() {
+        let file = sample_img3();
+        let archive = parse_img3(&file).unwrap();
+        assert_eq!(archive.entries.len(), 2);
+        assert_eq!(archive.entries[1].name, "hello.txt");
+        let spec = archive.entries[1].extract_spec().unwrap();
+        assert_eq!(
+            (spec.offset, spec.stored_size, spec.output_size),
+            (0x800, 5, 5)
+        );
         assert!(is_readable(&archive.header));
         assert!(!is_writable(&archive.header));
     }

@@ -14,6 +14,8 @@ pub(crate) enum KeyLayout {
     Rpf2,
     /// Max Payne 3 RPF4: AES-256-ECB over the TOC at 0x800, sixteen rounds.
     Rpf4,
+    /// GTA IV IMG3: AES-256-ECB over the first header words and table, sixteen rounds.
+    Img3,
     /// Red Dead Redemption RPF6: AES-256-ECB over entries and names, sixteen rounds.
     Rpf6,
     /// GTA V RPF7: AES-256-ECB over entries and names separately, one round.
@@ -24,7 +26,7 @@ impl KeyLayout {
     fn rounds(self) -> usize {
         match self {
             Self::Rpf7Aes => 1,
-            Self::Rpf2 | Self::Rpf4 | Self::Rpf6 => 16,
+            Self::Rpf2 | Self::Rpf4 | Self::Img3 | Self::Rpf6 => 16,
         }
     }
 }
@@ -102,6 +104,11 @@ fn plausible_root(layout: KeyLayout, plain: &[u8; 32], entries: u32) -> bool {
             let first = offset_flags & 0x7FFF_FFFF;
             first > 0 && first <= entries && count <= entries - first
         }
+        KeyLayout::Img3 => {
+            let magic = u32::from_le_bytes(plain[0..4].try_into().unwrap());
+            let version = u32::from_le_bytes(plain[4..8].try_into().unwrap());
+            magic == 0xA94E_2A52 && version == 3
+        }
         KeyLayout::Rpf6 => {
             let name = u32::from_be_bytes(plain[0..4].try_into().unwrap());
             let offset_flags = u32::from_be_bytes(plain[8..12].try_into().unwrap());
@@ -158,6 +165,10 @@ mod tests {
                 head[8..12].copy_from_slice(&0x8000_0001u32.to_le_bytes());
                 head[12..16].copy_from_slice(&2u32.to_le_bytes());
             }
+            KeyLayout::Img3 => {
+                head[0..4].copy_from_slice(&0xA94E_2A52u32.to_le_bytes());
+                head[4..8].copy_from_slice(&3u32.to_le_bytes());
+            }
             KeyLayout::Rpf6 => {
                 head[8..12].copy_from_slice(&0x8000_0001u32.to_be_bytes());
                 head[12..16].copy_from_slice(&2u32.to_be_bytes());
@@ -185,6 +196,7 @@ mod tests {
         for layout in [
             KeyLayout::Rpf2,
             KeyLayout::Rpf4,
+            KeyLayout::Img3,
             KeyLayout::Rpf6,
             KeyLayout::Rpf7Aes,
         ] {
@@ -209,6 +221,7 @@ mod tests {
         for layout in [
             KeyLayout::Rpf2,
             KeyLayout::Rpf4,
+            KeyLayout::Img3,
             KeyLayout::Rpf6,
             KeyLayout::Rpf7Aes,
         ] {

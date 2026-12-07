@@ -1224,6 +1224,39 @@ fn selecting_a_wdd_shows_its_drawable_dictionary(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn opens_a_gta_iv_img3_archive(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets_for_game(cx, temp.path(), 0, Game::GtaIv);
+    fs::write(
+        temp.path().join("demo/assets/script.img"),
+        crate::rpf::tests::sample_img3(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/script.img").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-section").is_some());
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the IMG3 surface");
+        let archive = surface.archive.as_ref().expect("the parsed IMG3");
+        assert_eq!(archive.header.version, crate::rpf::IMG3_MAGIC);
+        assert_eq!(archive.entries.len(), 2);
+        assert_eq!(archive.entries[1].name, "hello.txt");
+        assert_eq!(surface.visible, vec![1]);
+    });
+}
+
+#[gpui_kit::test]
 fn selecting_a_dds_texture_shows_its_header_and_previews_it(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

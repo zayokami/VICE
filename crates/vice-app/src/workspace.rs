@@ -5142,7 +5142,12 @@ impl Shell {
                 .into_any_element()
         } else if matches!(
             header.version,
-            rpf::RPF7_MAGIC | rpf::RPF2_MAGIC | rpf::RPF3_MAGIC | rpf::RPF6_MAGIC
+            rpf::RPF7_MAGIC
+                | rpf::RPF2_MAGIC
+                | rpf::RPF3_MAGIC
+                | rpf::RPF4_MAGIC
+                | rpf::RPF6_MAGIC
+                | rpf::IMG3_MAGIC
         ) {
             div()
                 .text_color(ink.warning)
