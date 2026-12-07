@@ -523,6 +523,7 @@
   "rpf.write_busy": "该归档已有写入任务在运行。",
   "rpf.reason_incomplete": "条目数据不完整。",
   "rpf.reason_too_large": "文件过大。",
+  "rpf.reason_img3_rewrite_large": "此镜像太大，无法在内存中重写。",
   "rpf.reason_changed_replace": "替换时归档已发生变化。",
   "rpf.reason_changed_delete": "删除时归档已发生变化。",
   "rpf.reason_unverified": "重写后的归档未通过校验。",

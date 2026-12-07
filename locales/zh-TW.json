@@ -523,6 +523,7 @@
   "rpf.write_busy": "該封存檔已有寫入工作在執行。",
   "rpf.reason_incomplete": "項目資料不完整。",
   "rpf.reason_too_large": "檔案過大。",
+  "rpf.reason_img3_rewrite_large": "此鏡像太大，無法在記憶體中重寫。",
   "rpf.reason_changed_replace": "取代時封存檔已發生變化。",
   "rpf.reason_changed_delete": "刪除時封存檔已發生變化。",
   "rpf.reason_unverified": "重寫後的封存檔未通過驗證。",

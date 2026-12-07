@@ -1320,6 +1320,53 @@ fn opens_a_gta_iv_img3_archive(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn edits_rpf4_archive_entries(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets_for_game(cx, temp.path(), 0, Game::MaxPayne3);
+    fs::write(
+        temp.path().join("demo/assets/pack.rpf"),
+        crate::rpf::tests::sample_rpf4(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 0usize), cx));
+
+    let replacement = temp.path().join("replacement.bin");
+    fs::write(&replacement, b"rpf4 replacement").unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement.clone()]));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/pack.rpf");
+    assert!(path.with_file_name("pack.rpf.vice.bak").is_file());
+    let archive = crate::rpf::parse_any_file(&path).unwrap();
+    assert_eq!(archive.entries[1].size(), Some(16));
+
+    let added = temp.path().join("added.bin");
+    fs::write(&added, b"added").unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![added.clone()]));
+    cx.run_until_parked();
+    let archive = crate::rpf::parse_any_file(&path).unwrap();
+    assert_eq!(archive.entries.len(), 3);
+    assert_eq!(archive.entries[2].name, "added.bin");
+}
+
+#[gpui_kit::test]
 fn selecting_a_dds_texture_shows_its_header_and_previews_it(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

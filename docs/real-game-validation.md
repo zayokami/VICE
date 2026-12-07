@@ -43,6 +43,9 @@ check does not require game files.
 - Compressed binary entries are **Zstandard frames** (`28 B5 2F FD`), not
   Deflate. `prepare_extracted` now detects the frame and decodes it with
   `ruzstd`; `list.txt` extracts to 6,542 bytes.
+- `game/textures.rpf` stores textures as ordinary `.dds` entries compressed with
+  Zstandard. `button_dpad.dds` extracts and decodes as a 128×128 image, so RDR
+  texture browsing already works through the normal DDS preview path.
 - Resources in this PC port start with a 12-byte `RSC\x05` header followed by a
   Zstandard stream. VICE still extracts them as stored bytes; their
   RDR-specific body/header handling is not implemented.
@@ -55,8 +58,9 @@ check does not require game files.
 - The key oracle gained an RPF4 layout (sixteen AES-256 ECB rounds, little-endian
   root). It finds the key in `MaxPayne3.exe`; the archive parses and extracts a
   161-byte binary entry.
-- RPF4 is read-only in VICE. Larger archives, compressed binaries, and RSC5
-  resource bodies are not validated yet.
+- Replacing a binary entry in a copy of `DLCClassicPack.rpf`, re-encrypting, and
+  reparsing verified the new little-endian writer. Larger archives, compressed
+  binaries, and RSC5 resource bodies are not validated yet.
 
 ### GTA IV IMG3
 
@@ -75,6 +79,10 @@ check does not require game files.
   Replacing a WTD resource, adding a binary file, and deleting it were verified
   structurally on an encrypted copy of `scripttxds.img`. The rewritten images
   parse and preserve their data, but were not launched in the game.
+- The real `bowling.wtd` resource was edited end-to-end: texture 0 was replaced
+  from a DDS, a `vice_test` texture was added, the WTD was written back into the
+  image, and the re-extracted dictionary still parsed with the new texture.
+- IMG3 rewrites are assembled in memory and refuse images over 1 GiB.
 
 ## Still unvalidated
 

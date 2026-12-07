@@ -627,6 +627,7 @@ pub(crate) fn reason_text(reason: &str) -> String {
         "this drawable uses an unsupported compression codec" => t("props.model_unsupported_codec"),
         "the drawable is too large" => t("props.model_too_large"),
         "the drawable could not be decompressed" => t("props.model_deflate"),
+        "the IMG3 is too large to rewrite" => t("rpf.reason_img3_rewrite_large"),
         "local game keys are disabled" => t("rpf.key_disabled"),
         "the archive key was not found in a local game executable" => t("rpf.key_missing"),
         "this archive cannot be edited" => t("rpf.edit_unsupported"),
@@ -1745,6 +1746,12 @@ fn decrypt_archive_ranges(
                 .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
             game_keys::decrypt_archive(body, key, game_keys::KeyLayout::Rpf2);
         }
+        rpf::RPF4_MAGIC => {
+            let body = toc
+                .get_mut(0x800..)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::decrypt_archive(body, key, game_keys::KeyLayout::Rpf4);
+        }
         rpf::RPF6_MAGIC => {
             let body = toc
                 .get_mut(16..)
@@ -1788,6 +1795,12 @@ fn encrypt_archive_ranges(
                 .get_mut(0x800..)
                 .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
             game_keys::encrypt_archive(body, key, game_keys::KeyLayout::Rpf2);
+        }
+        rpf::RPF4_MAGIC => {
+            let body = toc
+                .get_mut(0x800..)
+                .ok_or_else(|| "the table of contents is incomplete".to_owned())?;
+            game_keys::encrypt_archive(body, key, game_keys::KeyLayout::Rpf4);
         }
         rpf::RPF6_MAGIC => {
             let body = toc
@@ -1890,7 +1903,9 @@ fn prepare_write_source(
         None
     };
     match header.version {
-        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => toc[16..20].copy_from_slice(&0u32.to_le_bytes()),
+        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC | rpf::RPF4_MAGIC => {
+            toc[16..20].copy_from_slice(&0u32.to_le_bytes())
+        }
         rpf::RPF6_MAGIC => toc[12..16].copy_from_slice(&0u32.to_be_bytes()),
         _ => toc[12..16].copy_from_slice(&0u32.to_le_bytes()),
     }
@@ -2041,7 +2056,9 @@ fn encrypt_written_archive(
         .map_err(|error| error.to_string())?;
     encrypt_archive_ranges(header.version, &header, &mut toc, key)?;
     match header.version {
-        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC => toc[16..20].copy_from_slice(&encryption.to_le_bytes()),
+        rpf::RPF2_MAGIC | rpf::RPF3_MAGIC | rpf::RPF4_MAGIC => {
+            toc[16..20].copy_from_slice(&encryption.to_le_bytes())
+        }
         rpf::RPF6_MAGIC => toc[12..16].copy_from_slice(&encryption.to_be_bytes()),
         _ => toc[12..16].copy_from_slice(&encryption.to_le_bytes()),
     }
@@ -10748,6 +10765,22 @@ mod real_archive_tests {
         let spec = entry.extract_spec().unwrap();
         let bytes =
             read_file_range(&source.source, spec.offset, spec.stored_size as usize).unwrap();
+        let dictionary = crate::wtd::parse(&bytes).expect("the real WTD");
+        assert!(dictionary.textures.len() > 1);
+        let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+        let replaced_wtd = dictionary.replace_with_dds(0, &dds).unwrap();
+        let dictionary = crate::wtd::parse(&replaced_wtd).unwrap();
+        let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+        let bytes = dictionary
+            .add_textures_from_dds(&[("vice_test".into(), dds)])
+            .unwrap();
+        let dictionary = crate::wtd::parse(&bytes).unwrap();
+        assert!(
+            dictionary
+                .textures
+                .iter()
+                .any(|texture| texture.name == "vice_test")
+        );
 
         let replaced = temp.path().join("replaced.img");
         rpf::edit_img3(
@@ -10767,6 +10800,13 @@ mod real_archive_tests {
         let spec = verified.entries[resource_index].extract_spec().unwrap();
         let stored = read_file_range(&replaced, spec.offset, spec.stored_size as usize).unwrap();
         assert_eq!(stored, bytes);
+        let dictionary = crate::wtd::parse(&stored).unwrap();
+        assert!(
+            dictionary
+                .textures
+                .iter()
+                .any(|texture| texture.name == "vice_test")
+        );
 
         let added = temp.path().join("added.img");
         rpf::edit_img3(
@@ -10801,6 +10841,106 @@ mod real_archive_tests {
             "{relative}: resource replace, add, and delete verified ({} entries)",
             final_image.entries.len()
         );
+    }
+
+    #[test]
+    fn reads_real_rdr_textures() {
+        let Some(root) = std::env::var_os("VICE_REAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let relative = "game/textures.rpf";
+        let source_path = root.join("Red Dead Redemption").join(relative);
+        if !source_path.is_file() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("p"), Game::Rdr).unwrap();
+        let copied = project.root.join(relative);
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        std::fs::copy(&source_path, &copied).unwrap();
+        let mut cache = KeyCache::default();
+        let archive = read_archive(
+            &project,
+            Path::new(relative),
+            Some(&root.join("Red Dead Redemption")),
+            true,
+            &mut cache,
+            &CancelToken::never(),
+        )
+        .unwrap_or_else(|error| panic!("{relative}: {}", rpf_error_text(error)));
+        let entry = archive
+            .entries
+            .iter()
+            .skip(1)
+            .find(|entry| entry.name.to_ascii_lowercase().ends_with(".dds"))
+            .expect("an RDR DDS entry");
+        let spec = entry.extract_spec().unwrap();
+        let raw = read_file_range(&copied, spec.offset, spec.stored_size as usize).unwrap();
+        let bytes = rpf::prepare_extracted(&spec, &raw, archive.header.version).unwrap();
+        assert_eq!(bytes.len(), spec.output_size as usize);
+        assert!(matches!(
+            crate::texture::parse_dds_header(&bytes),
+            Some(crate::texture::DdsHeader::Info(_))
+        ));
+        let image = crate::texture::decode_dds(&bytes, 0).unwrap();
+        assert!(image.width > 0 && image.height > 0);
+        eprintln!(
+            "{relative}: {} decoded at {}x{}",
+            entry.name, image.width, image.height
+        );
+    }
+
+    #[test]
+    fn writes_real_rpf4() {
+        let Some(root) = std::env::var_os("VICE_REAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let relative = "DLCClassicPack.rpf";
+        let source_path = root.join("Max Payne 3").join(relative);
+        if !source_path.is_file() {
+            eprintln!("missing {source_path:?}");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("p"), Game::MaxPayne3).unwrap();
+        let copied = project.root.join(relative);
+        std::fs::copy(&source_path, &copied).unwrap();
+        let source = prepare_write_source(
+            &project,
+            &copied,
+            Some(&root.join("Max Payne 3")),
+            true,
+            &CancelToken::never(),
+        )
+        .unwrap_or_else(|reason| panic!("{relative}: {reason}"));
+        let target = source
+            .archive
+            .entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, entry)| matches!(entry.kind, rpf::RpfEntryKind::Binary { .. }))
+            .map(|(index, _)| index)
+            .expect("a binary entry");
+        let key = *source.key.as_ref().expect("the Max Payne 3 key");
+        let rebuilt = temp.path().join("rebuilt.rpf");
+        rpf::replace_legacy_entry(
+            &source.source,
+            &rebuilt,
+            &source.archive,
+            target,
+            rpf::LegacyNew::Binary(b"rpf4 rewrite".to_vec()),
+        )
+        .unwrap();
+        encrypt_written_archive(&rebuilt, &key, source.encryption).unwrap();
+        let verified = parse_written_archive(&rebuilt, Some(&key)).unwrap();
+        assert_eq!(verified.header.version, rpf::RPF4_MAGIC);
+        let spec = verified.entries[target].extract_spec().unwrap();
+        let stored = read_file_range(&rebuilt, spec.offset, spec.stored_size as usize).unwrap();
+        assert_eq!(stored, b"rpf4 rewrite");
+        eprintln!("{relative}: RPF4 replacement verified");
     }
 
     #[test]

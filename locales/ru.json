@@ -523,6 +523,7 @@
   "rpf.write_busy": "Для этого архива уже выполняется запись.",
   "rpf.reason_incomplete": "Данные записи неполны.",
   "rpf.reason_too_large": "Файл слишком велик.",
+  "rpf.reason_img3_rewrite_large": "Этот образ слишком велик для перезаписи в памяти.",
   "rpf.reason_changed_replace": "Архив изменился во время замены.",
   "rpf.reason_changed_delete": "Архив изменился во время удаления.",
   "rpf.reason_unverified": "Перезаписанный архив не прошёл проверку.",

@@ -12,7 +12,7 @@ sample, so VICE only identifies it; it does not parse or write RPF8.
 | RPF0 | `RPF0` | Table Tennis | Not read |
 | RPF2 | `RPF2` | GTA IV | Read and write |
 | RPF3 | `RPF3` | GTA IV audio, Midnight Club: Los Angeles | Read and write |
-| RPF4 | `RPF4` | Max Payne 3 | Read-only (validated) |
+| RPF4 | `RPF4` | Max Payne 3 | Read and write |
 | RPF6 | `RPF6` | Red Dead Redemption | Read and write |
 | RPF7 | `7FPR` | GTA V | Read and write |
 | RPF8 | `8FPR` | Red Dead Redemption 2 | Identified, not read |
@@ -78,7 +78,8 @@ Remaining open points:
 - Binary stored-size masks (`0x00FFFFFF` versus a wider mask) still need a
   compressed sample; the validated entry was uncompressed.
 - RSC5 resource bodies in RPF4 have not been validated.
-- VICE does not write RPF4; the writer is a later stage.
+- Replace/add/delete rebuild the little-endian rows and names heap; a real
+  encrypted DLC archive was rewritten and verified structurally.
 - Only a small DLC archive was tested, not `pc.rpf`/`common.rpf`.
 
 ## RPF8 (Red Dead Redemption 2)
@@ -148,8 +149,8 @@ outside the current scope; VICE only identifies the magic.
 
 ## Next steps
 
-1. Validate RPF4 on `pc.rpf`/`common.rpf`, compressed binaries, and resource
-   bodies; then consider RPF4 writing with real round-trip tests.
+1. Validate RPF4 on `pc.rpf`/`common.rpf`, compressed binaries, larger
+   resource replacements, and an in-game launch.
 2. Defer RPF8 parsing unless an RDR2 name database and Oodle decoding are
    available; hash-only listing is possible but limited.
 3. Do not add RPF8 writing; its signatures and per-entry encryption make

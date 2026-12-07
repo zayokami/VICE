@@ -22,6 +22,8 @@ pub const RPF9_MAGIC: u32 = 0x5250_4639;
 /// "IMG3", the GTA IV image archive magic.
 pub const IMG3_MAGIC: u32 = 0xA94E_2A52;
 pub const IMG3_HEADER_BYTES: usize = 20;
+/// Rewrites are assembled in memory, so very large images are refused.
+const MAX_IMG3_REWRITE_BYTES: u64 = 1024 * 1024 * 1024;
 const IMG3_ROW_BYTES: usize = 16;
 const IMG3_RESOURCE: u16 = 0x2000;
 const IMG3_OLD_RESOURCE: u16 = 0x4000;
@@ -218,7 +220,7 @@ pub fn is_readable(header: &RpfHeader) -> bool {
 pub fn is_writable(header: &RpfHeader) -> bool {
     matches!(
         header.version,
-        RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC | RPF7_MAGIC | IMG3_MAGIC
+        RPF2_MAGIC | RPF3_MAGIC | RPF4_MAGIC | RPF6_MAGIC | RPF7_MAGIC | IMG3_MAGIC
     ) && (is_readable(header) || is_decryptable(header))
 }
 
@@ -933,6 +935,7 @@ pub fn edit_img3(
     }
 
     let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let mut total = 0u64;
     for (index, entry) in archive.entries.iter().enumerate().skip(1) {
         if delete == Some(index) {
             continue;
@@ -941,6 +944,10 @@ pub fn edit_img3(
             && *target == index
         {
             let (bytes, resource, system, mut graphics) = resource_flags(bytes, *resource)?;
+            total = total.saturating_add(bytes.len() as u64);
+            if total > MAX_IMG3_REWRITE_BYTES {
+                return Err("the IMG3 is too large to rewrite".into());
+            }
             if resource && let RpfEntryKind::Resource { graphics_flags, .. } = entry.kind {
                 graphics = graphics_flags;
             }
@@ -949,6 +956,10 @@ pub fn edit_img3(
             let spec = entry
                 .extract_spec()
                 .ok_or_else(|| "an entry has no extractable data".to_owned())?;
+            total = total.saturating_add(u64::from(spec.stored_size));
+            if total > MAX_IMG3_REWRITE_BYTES {
+                return Err("the IMG3 is too large to rewrite".into());
+            }
             if spec.stored_size as u64 > MAX_EXTRACT_BYTES {
                 return Err("an entry is too large".into());
             }
@@ -996,6 +1007,10 @@ pub fn edit_img3(
             return Err("a file with this name already exists".into());
         }
         let (bytes, resource, system, graphics) = resource_flags(&bytes, resource)?;
+        total = total.saturating_add(bytes.len() as u64);
+        if total > MAX_IMG3_REWRITE_BYTES {
+            return Err("the IMG3 is too large to rewrite".into());
+        }
         files.push(Img3File {
             name,
             bytes,
@@ -2201,7 +2216,7 @@ fn plan_from_legacy(source: &Path, archive: &RpfArchive) -> Result<Vec<LegacyPla
                         unpacked,
                     },
                     PlanData::Original {
-                        offset: entry_offset(version, offset_field),
+                        offset: legacy_entry_offset(version, offset_field, false),
                         stored: u64::from(stored),
                     },
                 )
@@ -2219,7 +2234,7 @@ fn plan_from_legacy(source: &Path, archive: &RpfArchive) -> Result<Vec<LegacyPla
                         flags,
                     },
                     PlanData::Original {
-                        offset: entry_offset(version, offset_field),
+                        offset: legacy_entry_offset(version, offset_field, true),
                         stored: u64::from(stored),
                     },
                 )
@@ -2234,11 +2249,14 @@ fn plan_from_legacy(source: &Path, archive: &RpfArchive) -> Result<Vec<LegacyPla
     Ok(plans)
 }
 
-fn entry_offset(version: u32, offset_field: u32) -> u64 {
-    if version == RPF6_MAGIC {
-        u64::from(offset_field & 0x7FFF_FFFF) << 3
-    } else {
-        u64::from(offset_field & 0x7FFF_FF00)
+fn legacy_entry_offset(version: u32, offset_field: u32, resource: bool) -> u64 {
+    match version {
+        RPF6_MAGIC => u64::from(offset_field & 0x7FFF_FFFF) << 3,
+        RPF4_MAGIC => {
+            let mask = if resource { 0x7FFF_FF00 } else { 0x7FFF_FFFF };
+            u64::from(offset_field & mask) << 3
+        }
+        _ => u64::from(offset_field & 0x7FFF_FF00),
     }
 }
 
@@ -2320,7 +2338,7 @@ fn write_legacy_plan(
 ) -> Result<(), String> {
     use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 
-    if !matches!(version, RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC) {
+    if !matches!(version, RPF2_MAGIC | RPF3_MAGIC | RPF4_MAGIC | RPF6_MAGIC) {
         return Err("this archive version cannot be written".into());
     }
     if plans.is_empty() || !matches!(plans[0].kind, LegacyKind::Directory { .. }) {
@@ -2334,7 +2352,7 @@ fn write_legacy_plan(
         .ok_or_else(|| "the entry table is too large".to_owned())?;
     let mut name_table = vec![0u8];
     let mut name_offsets = vec![0usize; plans.len()];
-    if version == RPF2_MAGIC {
+    if version == RPF2_MAGIC || version == RPF4_MAGIC {
         let mut seen = HashMap::<String, usize>::new();
         for (index, plan) in plans.iter().enumerate() {
             if plan.name.is_empty() {
@@ -2352,7 +2370,7 @@ fn write_legacy_plan(
         }
     }
     let toc_size = entries_len
-        .checked_add(if version == RPF2_MAGIC {
+        .checked_add(if version == RPF2_MAGIC || version == RPF4_MAGIC {
             name_table.len()
         } else {
             0
@@ -2421,6 +2439,44 @@ fn write_legacy_plan(
                     raw[8..12].copy_from_slice(&offset_units.to_be_bytes());
                     raw[12..16]
                         .copy_from_slice(&(0x8000_0000 | (flags & 0x3FFF_FFFF)).to_be_bytes());
+                }
+            }
+            continue;
+        }
+        if version == RPF4_MAGIC {
+            let name_value = name_offsets[index] as u32;
+            raw[0..4].copy_from_slice(&name_value.to_le_bytes());
+            let offset_units = u32::try_from(offsets[index] >> 3)
+                .map_err(|_| "the archive is too large".to_owned())?;
+            match plan.kind {
+                LegacyKind::Directory { first, count } => {
+                    raw[8..12].copy_from_slice(&(0x8000_0000 | first).to_le_bytes());
+                    raw[12..16].copy_from_slice(&count.to_le_bytes());
+                }
+                LegacyKind::Binary {
+                    compressed,
+                    stored,
+                    unpacked,
+                } => {
+                    raw[4..8].copy_from_slice(&unpacked.to_le_bytes());
+                    raw[8..12].copy_from_slice(&offset_units.to_le_bytes());
+                    let flags = if compressed {
+                        0x4000_0000 | (stored & 0x3FFF_FFFF)
+                    } else {
+                        0
+                    };
+                    raw[12..16].copy_from_slice(&flags.to_le_bytes());
+                }
+                LegacyKind::Resource {
+                    stored,
+                    resource_type,
+                    flags,
+                } => {
+                    raw[4..8].copy_from_slice(&stored.to_le_bytes());
+                    raw[8..12]
+                        .copy_from_slice(&(offset_units | (resource_type & 0xFF)).to_le_bytes());
+                    raw[12..16]
+                        .copy_from_slice(&(0x8000_0000 | (flags & 0x3FFF_FFFF)).to_le_bytes());
                 }
             }
             continue;
@@ -2532,7 +2588,7 @@ fn write_legacy_plan(
             .map_err(|error| error.to_string())?;
     }
     out.write_all(&records).map_err(|error| error.to_string())?;
-    if version == RPF2_MAGIC {
+    if version == RPF2_MAGIC || version == RPF4_MAGIC {
         out.write_all(&name_table)
             .map_err(|error| error.to_string())?;
     }
@@ -3021,8 +3077,7 @@ pub(crate) mod tests {
         data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
 
-    #[test]
-    fn parses_an_unencrypted_rpf4_archive() {
+    pub(crate) fn sample_rpf4() -> Vec<u8> {
         let names = b"\x00hello.txt\0";
         let mut toc = vec![0u8; 0x800 + 2 * 16 + names.len()];
         put_u32(&mut toc, 0, RPF4_MAGIC);
@@ -3039,7 +3094,12 @@ pub(crate) mod tests {
         let mut file = toc;
         file.resize(0x1000, 0);
         file.extend_from_slice(b"hello");
+        file
+    }
 
+    #[test]
+    fn parses_an_unencrypted_rpf4_archive() {
+        let file = sample_rpf4();
         let archive = parse(&file).unwrap();
         assert_eq!(archive.entries.len(), 2);
         assert_eq!(archive.entries[1].name, "hello.txt");
@@ -3053,7 +3113,7 @@ pub(crate) mod tests {
         };
         assert_eq!((unpacked_size, offset), (5, 0x1000));
         assert!(is_readable(&archive.header));
-        assert!(!is_writable(&archive.header));
+        assert!(is_writable(&archive.header));
     }
 
     pub(crate) fn sample_img3() -> Vec<u8> {
@@ -3143,6 +3203,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn edits_rpf4_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.rpf");
+        std::fs::write(&source, sample_rpf4()).unwrap();
+        let archive = parse_any_file(&source).unwrap();
+
+        let added = dir.path().join("added.rpf");
+        add_legacy_entry(
+            &source,
+            &added,
+            &archive,
+            0,
+            "second.bin",
+            LegacyNew::Binary(b"second".to_vec()),
+        )
+        .unwrap();
+        let with_second = parse_any_file(&added).unwrap();
+        assert_eq!(with_second.entries.len(), 3);
+        assert_eq!(with_second.entries[2].name, "second.bin");
+        assert_eq!(with_second.entries[2].size(), Some(6));
+
+        let replaced = dir.path().join("replaced.rpf");
+        replace_legacy_entry(
+            &added,
+            &replaced,
+            &with_second,
+            1,
+            LegacyNew::Binary(b"replacement".to_vec()),
+        )
+        .unwrap();
+        let with_replacement = parse_any_file(&replaced).unwrap();
+        assert_eq!(with_replacement.entries[1].size(), Some(11));
+
+        let deleted = dir.path().join("deleted.rpf");
+        delete_legacy_entry(&replaced, &deleted, &with_replacement, 2).unwrap();
+        let final_archive = parse_any_file(&deleted).unwrap();
+        assert_eq!(final_archive.entries.len(), 2);
+        assert_eq!(final_archive.entries[1].name, "hello.txt");
+    }
+
+    #[test]
     fn identifies_rpf4_rpf8_and_rpf9_headers() {
         let mut rpf4 = vec![0u8; 20];
         put_u32(&mut rpf4, 0, RPF4_MAGIC);
@@ -3151,7 +3252,7 @@ pub(crate) mod tests {
         let header = parse_header(&rpf4).expect("RPF4 header");
         assert_eq!((header.size, header.entries), (0x1234, 7));
         assert!(is_readable(&header));
-        assert!(!is_writable(&header));
+        assert!(is_writable(&header));
         assert_eq!(version_label(RPF4_MAGIC), Some("RPF4"));
         assert_eq!(version_game(RPF4_MAGIC), Some("Max Payne 3"));
 
