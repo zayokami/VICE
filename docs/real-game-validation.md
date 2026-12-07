@@ -71,11 +71,15 @@ check does not require game files.
   table, builds a synthetic root, and exposes the flat file list through the
   archive surface.
 - IMG3 entries are included in project search and the conflict inspector.
-- IMG3 is read-only; writing is not implemented.
+- IMG3 writing rebuilds the flat rows, names, sector data, and encrypted table.
+  Replacing a WTD resource, adding a binary file, and deleting it were verified
+  structurally on an encrypted copy of `scripttxds.img`. The rewritten images
+  parse and preserve their data, but were not launched in the game.
 
 ## Still unvalidated
 
-- IMG3 writing is not implemented.
+- IMG3 rewrites were not launched in the game; only structural reparse and
+  extraction were checked.
 - WDR geometry data, model preview, and IMG3 files beyond the sampled WTD/WDR/WDD
   resources are not exercised yet.
 - Red Dead Redemption resources need RDR-specific parsing.

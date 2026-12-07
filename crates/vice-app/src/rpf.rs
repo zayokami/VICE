@@ -218,7 +218,7 @@ pub fn is_readable(header: &RpfHeader) -> bool {
 pub fn is_writable(header: &RpfHeader) -> bool {
     matches!(
         header.version,
-        RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC | RPF7_MAGIC
+        RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC | RPF7_MAGIC | IMG3_MAGIC
     ) && (is_readable(header) || is_decryptable(header))
 }
 
@@ -872,6 +872,226 @@ pub fn parse_img3(toc: &[u8]) -> Result<RpfArchive, RpfError> {
     })
 }
 
+/// One edit to a GTA IV IMG3 image.
+pub enum Img3Edit {
+    Add {
+        name: String,
+        bytes: Vec<u8>,
+        resource: bool,
+    },
+    Replace {
+        index: usize,
+        bytes: Vec<u8>,
+        resource: bool,
+    },
+    Delete {
+        index: usize,
+    },
+}
+
+struct Img3File {
+    name: String,
+    bytes: Vec<u8>,
+    resource: bool,
+    system: u32,
+    graphics: u32,
+}
+
+/// Rewrites an IMG3 as a flat table and packed 2048-byte sectors. The
+/// destination is written unencrypted; callers encrypt it when needed.
+pub fn edit_img3(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    edit: Img3Edit,
+) -> Result<(), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+    let mut files: Vec<Img3File> = Vec::with_capacity(archive.entries.len());
+    let (replace, add, delete) = match edit {
+        Img3Edit::Add {
+            name,
+            bytes,
+            resource,
+        } => (None, Some((name, bytes, resource)), None),
+        Img3Edit::Replace {
+            index,
+            bytes,
+            resource,
+        } => (Some((index, bytes, resource)), None, None),
+        Img3Edit::Delete { index } => (None, None, Some(index)),
+    };
+    if let Some(index) = delete
+        && (index == 0 || index >= archive.entries.len())
+    {
+        return Err("the entry index is out of range".into());
+    }
+    if let Some((index, _, _)) = &replace
+        && (*index == 0 || *index >= archive.entries.len())
+    {
+        return Err("the entry index is out of range".into());
+    }
+
+    let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    for (index, entry) in archive.entries.iter().enumerate().skip(1) {
+        if delete == Some(index) {
+            continue;
+        }
+        let (bytes, resource, system, graphics) = if let Some((target, bytes, resource)) = &replace
+            && *target == index
+        {
+            let (bytes, resource, system, mut graphics) = resource_flags(bytes, *resource)?;
+            if resource && let RpfEntryKind::Resource { graphics_flags, .. } = entry.kind {
+                graphics = graphics_flags;
+            }
+            (bytes, resource, system, graphics)
+        } else {
+            let spec = entry
+                .extract_spec()
+                .ok_or_else(|| "an entry has no extractable data".to_owned())?;
+            if spec.stored_size as u64 > MAX_EXTRACT_BYTES {
+                return Err("an entry is too large".into());
+            }
+            let mut bytes = vec![0u8; spec.stored_size as usize];
+            source_file
+                .seek(SeekFrom::Start(spec.offset))
+                .map_err(|error| error.to_string())?;
+            source_file
+                .read_exact(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            if let RpfEntryKind::Resource {
+                system_flags,
+                graphics_flags,
+                ..
+            } = entry.kind
+            {
+                (bytes, true, system_flags, graphics_flags)
+            } else {
+                (bytes, false, 0, 0)
+            }
+        };
+        files.push(Img3File {
+            name: entry.name.clone(),
+            bytes,
+            resource,
+            system,
+            graphics,
+        });
+    }
+    if let Some((name, bytes, resource)) = add {
+        if name.is_empty()
+            || name.len() > 255
+            || name
+                .chars()
+                .any(|ch| ch == '\0' || ch == '/' || ch == '\\' || ch.is_control())
+        {
+            return Err("the texture name is invalid".into());
+        }
+        if archive
+            .entries
+            .iter()
+            .skip(1)
+            .any(|entry| entry.name.eq_ignore_ascii_case(&name))
+        {
+            return Err("a file with this name already exists".into());
+        }
+        let (bytes, resource, system, graphics) = resource_flags(&bytes, resource)?;
+        files.push(Img3File {
+            name,
+            bytes,
+            resource,
+            system,
+            graphics,
+        });
+    }
+    if files.is_empty() {
+        return Err("an IMG3 must keep at least one entry".into());
+    }
+    if files.len() > u32::MAX as usize {
+        return Err("the IMG3 table is too large".into());
+    }
+
+    let mut names = Vec::new();
+    for file in &files {
+        names.extend_from_slice(file.name.as_bytes());
+        names.push(0);
+    }
+    let rows_len = files
+        .len()
+        .checked_mul(IMG3_ROW_BYTES)
+        .ok_or_else(|| "the IMG3 table is too large".to_owned())?;
+    let table_len = rows_len
+        .checked_add(names.len())
+        .ok_or_else(|| "the IMG3 table is too large".to_owned())?;
+    if table_len > u32::MAX as usize || table_len as u64 > MAX_TOC_BYTES {
+        return Err("the IMG3 table is too large".into());
+    }
+    let data_start = align_2048((IMG3_HEADER_BYTES + table_len) as u64);
+    if !data_start.is_multiple_of(2048) {
+        return Err("the IMG3 data offset is not sector-aligned".into());
+    }
+    let first_sector = data_start / 2048;
+
+    let mut rows = vec![0u8; rows_len];
+    let mut data = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let sectors = file.bytes.len().div_ceil(2048);
+        if sectors > u16::MAX as usize {
+            return Err("a file is too large for IMG3".into());
+        }
+        let padding = sectors * 2048 - file.bytes.len();
+        let sector = first_sector + (data.len() / 2048) as u64;
+        let row = &mut rows[index * IMG3_ROW_BYTES..(index + 1) * IMG3_ROW_BYTES];
+        put_u32(
+            row,
+            0,
+            if file.resource {
+                file.system
+            } else {
+                file.bytes.len() as u32
+            },
+        );
+        put_u32(row, 4, if file.resource { file.graphics } else { 1 });
+        put_u32(
+            row,
+            8,
+            u32::try_from(sector).map_err(|_| "the IMG3 is too large")?,
+        );
+        put_u16(row, 12, sectors as u16);
+        let flags = (padding as u16) | if file.resource { IMG3_RESOURCE } else { 0 };
+        put_u16(row, 14, flags);
+        data.extend_from_slice(&file.bytes);
+        data.resize(data.len() + padding, 0);
+    }
+    let mut output = Vec::with_capacity(data_start as usize + data.len());
+    output.resize(IMG3_HEADER_BYTES, 0);
+    put_u32(&mut output, 0, IMG3_MAGIC);
+    put_u32(&mut output, 4, 3);
+    put_u32(&mut output, 8, files.len() as u32);
+    put_u32(&mut output, 12, table_len as u32);
+    put_u16(&mut output, 16, IMG3_ROW_BYTES as u16);
+    output.extend_from_slice(&rows);
+    output.extend_from_slice(&names);
+    output.resize(data_start as usize, 0);
+    output.extend_from_slice(&data);
+
+    let mut file = std::fs::File::create(destination).map_err(|error| error.to_string())?;
+    file.write_all(&output).map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())
+}
+
+fn resource_flags(bytes: &[u8], resource: bool) -> Result<(Vec<u8>, bool, u32, u32), String> {
+    if !resource {
+        return Ok((bytes.to_vec(), false, 0, 0));
+    }
+    let parts = rsc5_parts(bytes)?;
+    Ok((bytes.to_vec(), true, parts.flags, 0))
+}
+
+fn align_2048(value: u64) -> u64 {
+    value.div_ceil(2048) * 2048
+}
+
 fn parse_rpf6(toc: &[u8], header: RpfHeader) -> Result<RpfArchive, RpfError> {
     let count = header.entries as usize;
     let debug = if header.debug_offset != 0 {
@@ -1058,6 +1278,14 @@ fn u16_at(data: &[u8], offset: usize) -> u16 {
 
 fn u32_at(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+}
+
+fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+    data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 fn u64_at(data: &[u8], offset: usize) -> u64 {
@@ -2859,7 +3087,59 @@ pub(crate) mod tests {
             (0x800, 5, 5)
         );
         assert!(is_readable(&archive.header));
-        assert!(!is_writable(&archive.header));
+        assert!(is_writable(&archive.header));
+    }
+
+    #[test]
+    fn edits_img3_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.img");
+        std::fs::write(&source, sample_img3()).unwrap();
+        let archive = parse_img3(&std::fs::read(&source).unwrap()).unwrap();
+
+        let added = dir.path().join("added.img");
+        edit_img3(
+            &source,
+            &added,
+            &archive,
+            Img3Edit::Add {
+                name: "second.bin".into(),
+                bytes: b"second".to_vec(),
+                resource: false,
+            },
+        )
+        .unwrap();
+        let with_second = parse_img3(&std::fs::read(&added).unwrap()).unwrap();
+        assert_eq!(with_second.entries.len(), 3);
+        assert_eq!(with_second.entries[2].name, "second.bin");
+        assert_eq!(with_second.entries[2].size(), Some(6));
+
+        let replaced = dir.path().join("replaced.img");
+        edit_img3(
+            &added,
+            &replaced,
+            &with_second,
+            Img3Edit::Replace {
+                index: 1,
+                bytes: b"replacement".to_vec(),
+                resource: false,
+            },
+        )
+        .unwrap();
+        let with_replacement = parse_img3(&std::fs::read(&replaced).unwrap()).unwrap();
+        assert_eq!(with_replacement.entries[1].size(), Some(11));
+
+        let deleted = dir.path().join("deleted.img");
+        edit_img3(
+            &replaced,
+            &deleted,
+            &with_replacement,
+            Img3Edit::Delete { index: 2 },
+        )
+        .unwrap();
+        let final_image = parse_img3(&std::fs::read(&deleted).unwrap()).unwrap();
+        assert_eq!(final_image.entries.len(), 2);
+        assert_eq!(final_image.entries[1].name, "hello.txt");
     }
 
     #[test]

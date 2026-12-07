@@ -1690,6 +1690,9 @@ fn backup_is_archive(path: &Path) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut head = [0u8; 20];
     let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    if rpf::img3_header(&head[..read]).is_some() {
+        return Ok(());
+    }
     let header = rpf::parse_header(&head[..read]).ok_or_else(|| "not an RPF archive".to_owned())?;
     if rpf::is_writable(&header) {
         Ok(())
@@ -1831,6 +1834,13 @@ fn prepare_write_source(
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut head = [0u8; 20];
     let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
+        && rpf::img3_header(&head[..read]).is_some()
+    {
+        return prepare_img3_write(project, path, last_game, allow_keys, cancel);
+    }
     let header = rpf::parse_header(&head[..read]).ok_or_else(|| "not an RPF archive".to_owned())?;
     if rpf::is_readable(&header) {
         let archive = rpf::parse_any_file(path)?;
@@ -1916,6 +1926,63 @@ fn prepare_write_source(
 
 /// Re-encrypts a rewritten archive's table of contents and restores its
 /// encryption marker.
+fn prepare_img3_write(
+    project: &Project,
+    path: &Path,
+    last_game: Option<&Path>,
+    allow_keys: bool,
+    cancel: &CancelToken,
+) -> Result<WriteSource, String> {
+    let head = read_file_range(path, 0, 64)?;
+    let header = rpf::img3_header(&head).ok_or_else(|| "not an IMG3 archive".to_owned())?;
+    if header.encryption == 0 {
+        let end = rpf::IMG3_HEADER_BYTES + usize::try_from(header.size).unwrap_or(usize::MAX);
+        if end as u64 > rpf::MAX_TOC_BYTES {
+            return Err("the IMG3 table is too large".into());
+        }
+        let toc = read_file_range(path, 0, end)?;
+        let archive = rpf::parse_img3(&toc).map_err(|error| error.to_string())?;
+        return Ok(WriteSource {
+            archive,
+            source: path.to_path_buf(),
+            key: None,
+            encryption: 0,
+            _working: None,
+        });
+    }
+    if !allow_keys {
+        return Err("local game keys are disabled".into());
+    }
+    let key = archive_key_from_local_game(project, last_game, &header, &head, cancel)
+        .map_err(|_| "the archive key was not found in a local game executable".to_owned())?;
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let mut header_words = head[..16].to_vec();
+    game_keys::decrypt_archive(&mut header_words, &key, game_keys::KeyLayout::Img3);
+    let table_len = usize::try_from(u32::from_le_bytes(header_words[12..16].try_into().unwrap()))
+        .map_err(|_| "the IMG3 table is too large".to_owned())?;
+    let end = rpf::IMG3_HEADER_BYTES + table_len;
+    if end as u64 > rpf::MAX_TOC_BYTES {
+        return Err("the IMG3 table is too large".into());
+    }
+    let mut toc = read_file_range(path, 0, end)?;
+    toc[..16].copy_from_slice(&header_words);
+    game_keys::decrypt_archive(
+        &mut toc[rpf::IMG3_HEADER_BYTES..end],
+        &key,
+        game_keys::KeyLayout::Img3,
+    );
+    let archive = rpf::parse_img3(&toc).map_err(|error| error.to_string())?;
+    Ok(WriteSource {
+        archive,
+        source: path.to_path_buf(),
+        key: Some(key),
+        encryption: 0xFFFF_FFFF,
+        _working: None,
+    })
+}
+
 fn encrypt_written_archive(
     path: &Path,
     key: &[u8; game_keys::KEY_BYTES],
@@ -1930,6 +1997,37 @@ fn encrypt_written_archive(
         .map_err(|error| error.to_string())?;
     let mut head = [0u8; 20];
     let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
+        && let Some(header) = rpf::img3_header(&head[..read])
+    {
+        if header.encryption != 0 {
+            return Err("the IMG3 is already encrypted".into());
+        }
+        let end = rpf::IMG3_HEADER_BYTES + usize::try_from(header.size).unwrap_or(usize::MAX);
+        if end as u64 > rpf::MAX_TOC_BYTES {
+            return Err("the IMG3 table is too large".into());
+        }
+        let mut toc = vec![0u8; end];
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
+        file.read_exact(&mut toc)
+            .map_err(|error| error.to_string())?;
+        let mut header_words = toc[..16].to_vec();
+        game_keys::encrypt_archive(&mut header_words, key, game_keys::KeyLayout::Img3);
+        toc[..16].copy_from_slice(&header_words);
+        game_keys::encrypt_archive(
+            &mut toc[rpf::IMG3_HEADER_BYTES..end],
+            key,
+            game_keys::KeyLayout::Img3,
+        );
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
+        file.write_all(&toc).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        return Ok(());
+    }
     let header = rpf::parse_header(&head[..read]).ok_or_else(|| "not an RPF archive".to_owned())?;
     let need = rpf::toc_length(&header)
         .filter(|need| *need <= rpf::MAX_TOC_BYTES)
@@ -1965,12 +2063,48 @@ fn encrypt_written_archive(
     file.sync_all().map_err(|error| error.to_string())
 }
 
+fn parse_written_img3(
+    path: &Path,
+    key: Option<&[u8; game_keys::KEY_BYTES]>,
+) -> Result<rpf::RpfArchive, String> {
+    let head = read_file_range(path, 0, 64)?;
+    let header = rpf::img3_header(&head).ok_or_else(|| "not an IMG3 archive".to_owned())?;
+    if header.encryption == 0 {
+        let end = rpf::IMG3_HEADER_BYTES
+            + usize::try_from(header.size).map_err(|_| "the IMG3 table is too large")?;
+        let toc = read_file_range(path, 0, end)?;
+        return rpf::parse_img3(&toc).map_err(|error| error.to_string());
+    }
+    let key = key.ok_or_else(|| "the IMG3 key is missing".to_owned())?;
+    let mut header_words = head[..16].to_vec();
+    game_keys::decrypt_archive(&mut header_words, key, game_keys::KeyLayout::Img3);
+    let table_len = usize::try_from(u32::from_le_bytes(header_words[12..16].try_into().unwrap()))
+        .map_err(|_| "the IMG3 table is too large")?;
+    let end = rpf::IMG3_HEADER_BYTES + table_len;
+    let mut toc = read_file_range(path, 0, end)?;
+    toc[..16].copy_from_slice(&header_words);
+    game_keys::decrypt_archive(
+        &mut toc[rpf::IMG3_HEADER_BYTES..end],
+        key,
+        game_keys::KeyLayout::Img3,
+    );
+    rpf::parse_img3(&toc).map_err(|error| error.to_string())
+}
+
 /// Parses a rewritten archive, decrypting its table of contents when the
 /// source was encrypted.
 fn parse_written_archive(
     path: &Path,
     key: Option<&[u8; game_keys::KEY_BYTES]>,
 ) -> Result<rpf::RpfArchive, String> {
+    let head = read_file_range(path, 0, 64)?;
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
+        && rpf::img3_header(&head).is_some()
+    {
+        return parse_written_img3(path, key);
+    }
     let Some(key) = key else {
         return rpf::parse_any_file(path);
     };
@@ -2085,11 +2219,24 @@ fn replace_archive_on_disk(request: ReplaceRequest<'_>) -> Result<(), String> {
             bytes
         };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let suffix = archive_temp_suffix(path);
     let temp = tempfile::Builder::new()
         .prefix(".vice-rpf-")
+        .suffix(&suffix)
         .tempfile_in(parent)
         .map_err(|error| error.to_string())?;
-    if archive.header.version == rpf::RPF7_MAGIC {
+    if archive.header.version == rpf::IMG3_MAGIC {
+        rpf::edit_img3(
+            &source.source,
+            temp.path(),
+            archive,
+            rpf::Img3Edit::Replace {
+                index: entry_index,
+                bytes: bytes.clone(),
+                resource: matches!(entry.kind, rpf::RpfEntryKind::Resource { .. }),
+            },
+        )?;
+    } else if archive.header.version == rpf::RPF7_MAGIC {
         match entry.kind {
             rpf::RpfEntryKind::Binary {
                 encrypted: false, ..
@@ -2369,6 +2516,13 @@ fn texture_import_extension(game: Game) -> Option<&'static str> {
 
 /// Verifies a rewritten archive and swaps it into place after keeping the
 /// previous archive as `<archive>.vice.bak`.
+fn archive_temp_suffix(path: &Path) -> String {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default()
+}
+
 #[cfg(windows)]
 fn commit_archive(
     temp: tempfile::NamedTempFile,
@@ -6250,9 +6404,17 @@ impl Shell {
                 let parent = disk_path.parent().unwrap_or_else(|| Path::new("."));
                 let temp = tempfile::Builder::new()
                     .prefix(".vice-rpf-")
+                    .suffix(&archive_temp_suffix(&disk_path))
                     .tempfile_in(parent)
                     .map_err(|error| error.to_string())?;
-                if parsed.header.version == rpf::RPF7_MAGIC {
+                if parsed.header.version == rpf::IMG3_MAGIC {
+                    rpf::edit_img3(
+                        &source.source,
+                        temp.path(),
+                        parsed,
+                        rpf::Img3Edit::Delete { index: entry },
+                    )?;
+                } else if parsed.header.version == rpf::RPF7_MAGIC {
                     rpf::delete_rpf7_entry(&source.source, temp.path(), parsed, entry)?;
                 } else {
                     rpf::delete_legacy_entry(&source.source, temp.path(), parsed, entry)?;
@@ -9532,9 +9694,22 @@ impl Shell {
                                 job_path_for_job.parent().unwrap_or_else(|| Path::new("."));
                             let temp = tempfile::Builder::new()
                                 .prefix(".vice-rpf-")
+                                .suffix(&archive_temp_suffix(&job_path_for_job))
                                 .tempfile_in(folder)
                                 .map_err(|error| error.to_string())?;
-                            let new_index = if parsed.header.version == rpf::RPF7_MAGIC {
+                            let new_index = if parsed.header.version == rpf::IMG3_MAGIC {
+                                rpf::edit_img3(
+                                    &source.source,
+                                    temp.path(),
+                                    parsed,
+                                    rpf::Img3Edit::Add {
+                                        name: job_name.clone(),
+                                        bytes,
+                                        resource,
+                                    },
+                                )?;
+                                parsed.entries.len()
+                            } else if parsed.header.version == rpf::RPF7_MAGIC {
                                 if resource {
                                     rpf::add_rpf7_resource(
                                         &source.source,
@@ -10444,7 +10619,7 @@ mod real_archive_tests {
     use super::{
         CancelToken, KeyCache, PathBuf, Project, encrypt_written_archive, extract_reason,
         parse_written_archive, prepare_write_source, read_archive, read_archive_range,
-        resolve_extract_spec, rpf, rpf_error_text,
+        read_file_range, resolve_extract_spec, rpf, rpf_error_text,
     };
     use std::path::Path;
     use vice_core::Game;
@@ -10533,6 +10708,99 @@ mod real_archive_tests {
                 bytes.len()
             );
         }
+    }
+
+    #[test]
+    fn writes_real_img3() {
+        let Some(root) = std::env::var_os("VICE_REAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let relative = "pc/data/cdimages/scripttxds.img";
+        let source_path = root.join("Grand Theft Auto IV").join(relative);
+        if !source_path.is_file() {
+            eprintln!("missing {source_path:?}");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("p"), Game::GtaIv).unwrap();
+        let copied = project.root.join(relative);
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        std::fs::copy(&source_path, &copied).unwrap();
+        let source = prepare_write_source(
+            &project,
+            &copied,
+            Some(&root.join("Grand Theft Auto IV")),
+            true,
+            &CancelToken::never(),
+        )
+        .unwrap_or_else(|reason| panic!("{relative}: {reason}"));
+        let resource_index = source
+            .archive
+            .entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, entry)| entry.name.ends_with(".wtd"))
+            .map(|(index, _)| index)
+            .expect("a WTD resource");
+        let entry = &source.archive.entries[resource_index];
+        let spec = entry.extract_spec().unwrap();
+        let bytes =
+            read_file_range(&source.source, spec.offset, spec.stored_size as usize).unwrap();
+
+        let replaced = temp.path().join("replaced.img");
+        rpf::edit_img3(
+            &source.source,
+            &replaced,
+            &source.archive,
+            rpf::Img3Edit::Replace {
+                index: resource_index,
+                bytes: bytes.clone(),
+                resource: true,
+            },
+        )
+        .unwrap();
+        let key = *source.key.as_ref().expect("the GTA IV key");
+        encrypt_written_archive(&replaced, &key, source.encryption).unwrap();
+        let verified = parse_written_archive(&replaced, Some(&key)).unwrap();
+        let spec = verified.entries[resource_index].extract_spec().unwrap();
+        let stored = read_file_range(&replaced, spec.offset, spec.stored_size as usize).unwrap();
+        assert_eq!(stored, bytes);
+
+        let added = temp.path().join("added.img");
+        rpf::edit_img3(
+            &replaced,
+            &added,
+            &verified,
+            rpf::Img3Edit::Add {
+                name: "vice_test.bin".into(),
+                bytes: b"img3 write".to_vec(),
+                resource: false,
+            },
+        )
+        .unwrap();
+        encrypt_written_archive(&added, &key, source.encryption).unwrap();
+        let with_added = parse_written_archive(&added, Some(&key)).unwrap();
+        assert_eq!(with_added.entries.len(), verified.entries.len() + 1);
+        let added_index = with_added.entries.len() - 1;
+        assert_eq!(with_added.entries[added_index].name, "vice_test.bin");
+
+        let deleted = temp.path().join("deleted.img");
+        rpf::edit_img3(
+            &added,
+            &deleted,
+            &with_added,
+            rpf::Img3Edit::Delete { index: added_index },
+        )
+        .unwrap();
+        encrypt_written_archive(&deleted, &key, source.encryption).unwrap();
+        let final_image = parse_written_archive(&deleted, Some(&key)).unwrap();
+        assert_eq!(final_image.entries.len(), verified.entries.len());
+        eprintln!(
+            "{relative}: resource replace, add, and delete verified ({} entries)",
+            final_image.entries.len()
+        );
     }
 
     #[test]

@@ -1017,6 +1017,69 @@ fn selecting_a_resource_shows_its_header_in_properties(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn replaces_and_adds_img3_entries_with_a_backup(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets_for_game(cx, temp.path(), 0, Game::GtaIv);
+    fs::write(
+        temp.path().join("demo/assets/script.img"),
+        crate::rpf::tests::sample_img3(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/script.img").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 0usize), cx));
+
+    let replacement = b"img replacement".to_vec();
+    let replacement_file = temp.path().join("replacement.bin");
+    fs::write(&replacement_file, &replacement).unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement_file.clone()]));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/script.img");
+    assert!(path.with_file_name("script.img.vice.bak").is_file());
+    let archive = crate::rpf::parse_img3(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(archive.entries[1].name, "hello.txt");
+    assert_eq!(archive.entries[1].size(), Some(replacement.len() as u32));
+
+    let added_file = temp.path().join("second.bin");
+    fs::write(&added_file, b"second").unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![added_file.clone()]));
+    cx.run_until_parked();
+    let archive = crate::rpf::parse_img3(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(archive.entries.len(), 3);
+    assert_eq!(archive.entries[2].name, "second.bin");
+
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("rpf-row", 1usize), cx);
+    });
+    shell.update(cx, |shell, cx| shell.open_archive_delete_prompt(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.confirm_delete(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let archive = crate::rpf::parse_img3(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(archive.entries.len(), 2);
+    assert_eq!(archive.entries[1].name, "hello.txt");
+}
+
+#[gpui_kit::test]
 fn selecting_an_rsc5_resource_shows_its_header_in_properties(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);
