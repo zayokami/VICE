@@ -49,9 +49,9 @@ check does not require game files.
 - RSC-style resources such as `hawk.wat` in `act.rpf` use a 12-byte RSC5 header
   (`type 0x1FB7D21E`, flags `0xC0000818`) followed by a Zstandard frame. The
   decompressed body starts with the ActionTree VFT `0x049FFF38`; its root node
-  is an ActionNodeBank (`0x04C9E138`) with a name hash. VICE reads those fields
-  and validates six real `.wat` files; other resource types still expose only
-  the container and decompressed size.
+  is an ActionNodeBank (`0x04C9E138`) with a name hash and child/condition/track
+  counts. VICE reads those fields and validates six real `.wat` files; other
+  resource types still expose only the container and decompressed size.
 - Resources in this PC port start with a 12-byte `RSC\x05` header followed by a
   Zstandard stream. VICE still extracts them as stored bytes; their
   RDR-specific body/header handling is not implemented.

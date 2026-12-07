@@ -8439,6 +8439,7 @@ impl Shell {
             focus: focus.clone(),
             scroll: UniformListScrollHandle::new(),
             preview: None,
+            model: None,
             texture_candidates: HashMap::new(),
             source_bytes: None,
             levels: Vec::new(),
@@ -8945,7 +8946,129 @@ impl Shell {
 
     /// Checks the selected entry's leading bytes so a renamed texture still
     /// offers Preview Texture. Results are cached per entry.
+    /// Reads drawable or dictionary metadata for the selected archive entry.
+    fn probe_archive_model(&mut self, cx: &mut Context<Self>) {
+        let Some(surface) = self.rpf.as_mut() else {
+            return;
+        };
+        let Some(archive) = surface.archive.as_ref() else {
+            return;
+        };
+        let Some(entry_index) = surface.lead_entry() else {
+            return;
+        };
+        let Some(entry) = archive.entries.get(entry_index) else {
+            return;
+        };
+        let lower = entry.name.to_ascii_lowercase();
+        let drawable = lower.ends_with(".wdr");
+        let dictionary = lower.ends_with(".wdd");
+        let id = surface.id;
+        if !drawable && !dictionary {
+            self.scheduler.cancel_prefix(&format!("rpf-model:{id}"));
+            if surface.model.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(spec) = entry.extract_spec() else {
+            surface.model = Some(rpf::ArchiveModelPreview {
+                entry: entry_index,
+                loading: false,
+                error: Some(t("rpf.model_unsupported")),
+                model: None,
+            });
+            cx.notify();
+            return;
+        };
+        if spec.encrypted
+            || u64::from(spec.stored_size) > rpf::MAX_EXTRACT_BYTES
+            || u64::from(spec.output_size) > rpf::MAX_EXTRACT_BYTES
+        {
+            surface.model = Some(rpf::ArchiveModelPreview {
+                entry: entry_index,
+                loading: false,
+                error: Some(t("rpf.model_too_large")),
+                model: None,
+            });
+            cx.notify();
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let source = surface.path.clone();
+        let source_bytes = surface.source_bytes.clone();
+        let version = archive.header.version;
+        surface.model = Some(rpf::ArchiveModelPreview {
+            entry: entry_index,
+            loading: true,
+            error: None,
+            model: None,
+        });
+        cx.notify();
+        self.scheduler.cancel_prefix(&format!("rpf-model:{id}"));
+        let job = self.scheduler.submit(
+            Priority::Normal,
+            Some(format!("rpf-model:{id}:{entry_index}")),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                let spec = resolve_extract_spec(&project, &source, source_bytes.as_ref(), spec)
+                    .map_err(extract_reason)?;
+                let raw = read_archive_range(
+                    &project,
+                    &source,
+                    source_bytes.as_ref(),
+                    spec.offset,
+                    spec.stored_size as usize,
+                )
+                .map_err(|error| error.to_string())?;
+                if raw.len() < spec.stored_size as usize {
+                    return Err("the entry data is incomplete".to_owned());
+                }
+                let bytes = rpf::prepare_extracted(&spec, &raw, version)?;
+                if drawable {
+                    crate::wdr::parse(&bytes)
+                        .map(rpf::ArchiveModelInfo::Drawable)
+                        .map_err(|error| error.to_string())
+                } else {
+                    crate::wdr::parse_dictionary(&bytes)
+                        .map(rpf::ArchiveModelInfo::Dictionary)
+                        .map_err(|error| error.to_string())
+                }
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let Some(surface) = shell.rpf.as_mut().filter(|surface| surface.id == id) else {
+                    return;
+                };
+                let Some(model) = surface
+                    .model
+                    .as_mut()
+                    .filter(|model| model.entry == entry_index)
+                else {
+                    return;
+                };
+                model.loading = false;
+                match result {
+                    Ok(info) => model.model = Some(info),
+                    Err(reason) => model.error = Some(reason),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn probe_archive_texture(&mut self, cx: &mut Context<Self>) {
+        self.probe_archive_model(cx);
         self.archive_texture_large = false;
         let Some(surface) = self.rpf.as_mut() else {
             return;
@@ -10948,6 +11071,9 @@ mod real_archive_tests {
                 .unwrap_or_else(|| panic!("{}: no ActionTree", entry.name));
             assert!(matches!(tree.root_type, 3 | 4));
             assert!(tree.root_name.is_some());
+            if entry.name == "hawk.wat" {
+                assert_eq!(tree.root_name, Some(0x5362_2F77));
+            }
             parsed += 1;
             if parsed >= 6 {
                 break;

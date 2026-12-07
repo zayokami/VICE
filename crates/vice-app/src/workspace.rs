@@ -2773,6 +2773,76 @@ impl Shell {
                         .text_color(ink.quiet),
                 );
             }
+            if let Some(model) = surface
+                .model
+                .as_ref()
+                .filter(|model| model.entry == entry_index)
+            {
+                let content = if model.loading {
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .child(t("rpf.model_loading"))
+                        .into_any_element()
+                } else if let Some(error) = &model.error {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .text_size(px(size::META))
+                        .text_color(ink.error)
+                        .child(icon(IconName::CircleAlert, size::ICON_SMALL, ink.error))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .child(tf("rpf.model_failed", &[("reason", &reason_text(error))])),
+                        )
+                        .into_any_element()
+                } else if let Some(rpf::ArchiveModelInfo::Drawable(drawable)) = &model.model {
+                    meta(tf(
+                        "rpf.model_drawable",
+                        &[
+                            ("models", &drawable.models.to_string()),
+                            ("shaders", &drawable.shaders.len().to_string()),
+                            ("textures", &drawable.textures.len().to_string()),
+                            ("vertices", &drawable.vertices.to_string()),
+                        ],
+                    ))
+                    .text_color(ink.quiet)
+                    .into_any_element()
+                } else if let Some(rpf::ArchiveModelInfo::Dictionary(dictionary)) = &model.model {
+                    let models = dictionary
+                        .entries
+                        .iter()
+                        .map(|entry| entry.drawable.models)
+                        .sum::<usize>();
+                    let geometries = dictionary
+                        .entries
+                        .iter()
+                        .map(|entry| entry.drawable.geometries)
+                        .sum::<usize>();
+                    meta(tf(
+                        "rpf.model_dictionary",
+                        &[
+                            ("drawables", &dictionary.entries.len().to_string()),
+                            ("models", &models.to_string()),
+                            ("geometries", &geometries.to_string()),
+                        ],
+                    ))
+                    .text_color(ink.quiet)
+                    .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+                panel = panel.child(
+                    div()
+                        .id("rpf-model")
+                        .debug_selector(|| "rpf-model".into())
+                        .w_full()
+                        .child(content),
+                );
+            }
             if !entry.is_dir() {
                 let encrypted = matches!(
                     entry.kind,
@@ -4744,7 +4814,19 @@ impl Shell {
                                                 t("props.resource_rdr_name"),
                                                 format!("0x{hash:08X}"),
                                             )
-                                        }));
+                                        }))
+                                        .child(field(
+                                            "resource-rdr-counts",
+                                            t("props.resource_rdr_counts"),
+                                            tf(
+                                                "props.resource_rdr_counts_value",
+                                                &[
+                                                    ("children", &tree.children.to_string()),
+                                                    ("conditions", &tree.conditions.to_string()),
+                                                    ("tracks", &tree.tracks.to_string()),
+                                                ],
+                                            ),
+                                        ));
                                 } else {
                                     details = details.child(
                                         div()

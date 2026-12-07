@@ -27,6 +27,9 @@ pub struct RdrBody {
 pub struct ActionTree {
     pub root_type: u8,
     pub root_name: Option<u32>,
+    pub children: usize,
+    pub conditions: usize,
+    pub tracks: usize,
 }
 
 /// Decompresses an RDR resource body. `bytes` includes the 12-byte header.
@@ -95,14 +98,22 @@ fn parse_action_tree(body: &[u8]) -> Option<ActionTree> {
         return None;
     }
     let root_type = *body.get(root + 27)?;
-    let root_name = if matches!(root_type, 3 | 4) {
-        u32_at(body, root + 28)
+    let children = usize::from(u16_at(body, root + 12)?);
+    let (root_name, conditions, tracks) = if matches!(root_type, 3 | 4) {
+        (
+            u32_at(body, root + 32),
+            usize::from(u16_at(body, root + 44)?),
+            usize::from(u16_at(body, root + 52)?),
+        )
     } else {
-        None
+        (None, 0, 0)
     };
     Some(ActionTree {
         root_type,
         root_name,
+        children,
+        conditions,
+        tracks,
     })
 }
 
@@ -113,6 +124,12 @@ fn system_pointer(body: &[u8], offset: usize) -> Option<usize> {
     }
     let offset = (word & 0x0FFF_FFFF) as usize;
     (offset < body.len()).then_some(offset)
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
+    bytes
+        .get(offset..offset + 2)
+        .map(|bytes| u16::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -136,12 +153,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn sample_action_tree_body() -> Vec<u8> {
-        let mut body = vec![0u8; 0x40];
+        let mut body = vec![0u8; 0x60];
         body[0..4].copy_from_slice(&ACTION_TREE_VFT.to_le_bytes());
         body[8..12].copy_from_slice(&(0x5000_0020u32).to_le_bytes());
         body[0x20..0x24].copy_from_slice(&ACTION_NODE_VFT.to_le_bytes());
+        body[0x20 + 12..0x20 + 14].copy_from_slice(&2u16.to_le_bytes());
         body[0x20 + 27] = 3;
-        body[0x20 + 28..0x20 + 32].copy_from_slice(&0x5362_2F77u32.to_le_bytes());
+        body[0x20 + 32..0x20 + 36].copy_from_slice(&0x5362_2F77u32.to_le_bytes());
+        body[0x20 + 44..0x20 + 46].copy_from_slice(&3u16.to_le_bytes());
+        body[0x20 + 52..0x20 + 54].copy_from_slice(&4u16.to_le_bytes());
         body
     }
 
@@ -160,6 +180,9 @@ pub(crate) mod tests {
             Some(ActionTree {
                 root_type: 3,
                 root_name: Some(0x5362_2F77),
+                children: 2,
+                conditions: 3,
+                tracks: 4,
             })
         );
     }

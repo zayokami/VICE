@@ -2944,6 +2944,8 @@ pub struct RpfSurface {
     pub scroll: UniformListScrollHandle,
     /// Decoded texture for the selected entry, without extracting it.
     pub preview: Option<ArchivePreview>,
+    /// Drawable or dictionary summary for the selected entry.
+    pub model: Option<ArchiveModelPreview>,
     /// Content-sniff results for entries whose names do not say "texture".
     pub texture_candidates: HashMap<usize, bool>,
     /// Bytes of the archive currently shown when it is nested. `None` for the
@@ -2966,6 +2968,19 @@ pub struct ArchivePreview {
     pub image: Option<Arc<RenderImage>>,
     pub error: Option<String>,
     pub loading: bool,
+}
+
+/// Model metadata read from an archive entry without extracting it.
+pub struct ArchiveModelPreview {
+    pub entry: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub model: Option<ArchiveModelInfo>,
+}
+
+pub enum ArchiveModelInfo {
+    Drawable(crate::wdr::WdrMetadata),
+    Dictionary(crate::wdr::WddMetadata),
 }
 
 #[derive(Clone)]

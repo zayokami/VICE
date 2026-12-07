@@ -1152,6 +1152,16 @@ fn selecting_an_rdr_resource_shows_its_header(cx: &mut TestAppContext) {
     assert_eq!(root, Some("Bank (3)".into()));
     let name = view.update(|window, _| window.find("resource-rdr-name").label().map(str::to_owned));
     assert_eq!(name, Some("0x53622F77".into()));
+    let counts = view.update(|window, _| {
+        window
+            .find("resource-rdr-counts")
+            .label()
+            .map(str::to_owned)
+    });
+    assert_eq!(
+        counts,
+        Some("2 child nodes · 3 conditions · 4 tracks".into())
+    );
 }
 
 #[gpui_kit::test]
@@ -1397,6 +1407,55 @@ fn edits_rpf4_archive_entries(cx: &mut TestAppContext) {
     let archive = crate::rpf::parse_any_file(&path).unwrap();
     assert_eq!(archive.entries.len(), 3);
     assert_eq!(archive.entries[2].name, "added.bin");
+}
+
+#[gpui_kit::test]
+fn archive_shows_drawable_metadata_for_wdr_entries(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets_for_game(cx, temp.path(), 0, Game::GtaIv);
+    let source = temp.path().join("demo/assets/base.rpf");
+    fs::write(&source, crate::rpf::tests::sample_rpf2_with_data()).unwrap();
+    let archive = crate::rpf::parse_any_file(&source).unwrap();
+    let rebuilt = temp.path().join("demo/assets/rebuilt.rpf");
+    crate::rpf::add_legacy_entry(
+        &source,
+        &rebuilt,
+        &archive,
+        0,
+        "model.wdr",
+        crate::rpf::LegacyNew::Resource(crate::wdr::tests::sample_wdr()),
+    )
+    .unwrap();
+    fs::rename(&rebuilt, temp.path().join("demo/assets/pack.rpf")).unwrap();
+    fs::remove_file(&source).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/pack.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 1usize), cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the archive");
+        let model = surface.model.as_ref().expect("the model probe");
+        assert!(model.error.is_none(), "{:?}", model.error);
+        let Some(crate::rpf::ArchiveModelInfo::Drawable(drawable)) = &model.model else {
+            panic!("expected drawable metadata");
+        };
+        assert_eq!(drawable.models, 1);
+        assert_eq!(drawable.shaders.len(), 1);
+        assert_eq!(drawable.textures, vec!["wall".to_owned()]);
+    });
+    assert!(view.debug_bounds("rpf-model").is_some());
 }
 
 #[gpui_kit::test]
