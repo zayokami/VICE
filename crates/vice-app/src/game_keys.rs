@@ -12,6 +12,8 @@ pub(crate) const KEY_BYTES: usize = 32;
 pub(crate) enum KeyLayout {
     /// GTA IV RPF2/RPF3: AES-256-ECB over the TOC at 0x800, sixteen rounds.
     Rpf2,
+    /// Max Payne 3 RPF4: AES-256-ECB over the TOC at 0x800, sixteen rounds.
+    Rpf4,
     /// Red Dead Redemption RPF6: AES-256-ECB over entries and names, sixteen rounds.
     Rpf6,
     /// GTA V RPF7: AES-256-ECB over entries and names separately, one round.
@@ -22,7 +24,7 @@ impl KeyLayout {
     fn rounds(self) -> usize {
         match self {
             Self::Rpf7Aes => 1,
-            Self::Rpf2 | Self::Rpf6 => 16,
+            Self::Rpf2 | Self::Rpf4 | Self::Rpf6 => 16,
         }
     }
 }
@@ -83,7 +85,18 @@ fn plausible_root(layout: KeyLayout, plain: &[u8; 32], entries: u32) -> bool {
             let name = u32::from_le_bytes(plain[0..4].try_into().unwrap());
             let offset_flags = u32::from_le_bytes(plain[8..12].try_into().unwrap());
             let count = u32::from_le_bytes(plain[12..16].try_into().unwrap()) & 0x0FFF_FFFF;
-            if name != 0 || offset_flags & 0x8000_0000 == 0 {
+            // RPF3 audio roots use the 0xBAADF00D sentinel instead of an offset.
+            if (name != 0 && name != 0xBAAD_F00D) || offset_flags & 0x8000_0000 == 0 {
+                return false;
+            }
+            let first = offset_flags & 0x7FFF_FFFF;
+            first > 0 && first <= entries && count <= entries - first
+        }
+        KeyLayout::Rpf4 => {
+            let name = u32::from_le_bytes(plain[0..4].try_into().unwrap());
+            let offset_flags = u32::from_le_bytes(plain[8..12].try_into().unwrap());
+            let count = u32::from_le_bytes(plain[12..16].try_into().unwrap()) & 0x3FFF_FFFF;
+            if (name != 0 && name != 0xBAAD_F00D) || offset_flags & 0x8000_0000 == 0 {
                 return false;
             }
             let first = offset_flags & 0x7FFF_FFFF;
@@ -141,6 +154,10 @@ mod tests {
                 head[8..12].copy_from_slice(&0x8000_0001u32.to_le_bytes());
                 head[12..16].copy_from_slice(&2u32.to_le_bytes());
             }
+            KeyLayout::Rpf4 => {
+                head[8..12].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+                head[12..16].copy_from_slice(&2u32.to_le_bytes());
+            }
             KeyLayout::Rpf6 => {
                 head[8..12].copy_from_slice(&0x8000_0001u32.to_be_bytes());
                 head[12..16].copy_from_slice(&2u32.to_be_bytes());
@@ -155,8 +172,22 @@ mod tests {
     }
 
     #[test]
+    fn accepts_the_rpf3_audio_root_sentinel() {
+        let mut head = root_head(KeyLayout::Rpf2);
+        head[0..4].copy_from_slice(&0xBAAD_F00Du32.to_le_bytes());
+        assert!(plausible_root(KeyLayout::Rpf2, &head, 4));
+        head[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert!(!plausible_root(KeyLayout::Rpf2, &head, 4));
+    }
+
+    #[test]
     fn finds_a_key_for_each_archive_layout() {
-        for layout in [KeyLayout::Rpf2, KeyLayout::Rpf6, KeyLayout::Rpf7Aes] {
+        for layout in [
+            KeyLayout::Rpf2,
+            KeyLayout::Rpf4,
+            KeyLayout::Rpf6,
+            KeyLayout::Rpf7Aes,
+        ] {
             let key = test_key();
             let plain = root_head(layout);
             let mut encrypted = plain;
@@ -175,7 +206,12 @@ mod tests {
     #[test]
     fn an_executable_without_the_key_yields_nothing() {
         let exe = vec![0xA5u8; 512];
-        for layout in [KeyLayout::Rpf2, KeyLayout::Rpf6, KeyLayout::Rpf7Aes] {
+        for layout in [
+            KeyLayout::Rpf2,
+            KeyLayout::Rpf4,
+            KeyLayout::Rpf6,
+            KeyLayout::Rpf7Aes,
+        ] {
             let mut encrypted = root_head(layout);
             encrypt_aes(&mut encrypted, &test_key(), layout.rounds());
             assert_eq!(find_key(&exe, &encrypted, 3, layout, || false), None);

@@ -1104,6 +1104,126 @@ fn selecting_a_wdr_shows_its_drawable_metadata(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn renames_a_wtd_texture(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/wall.wtd"),
+        crate::wtd::tests::sample_wtd(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.wtd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_wtd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("wtd-rename", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.input("brick", cx);
+        window.press("enter", cx);
+    });
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/wall.wtd");
+    assert!(path.with_file_name("wall.wtd.vice.bak").is_file());
+    let dictionary = crate::wtd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 1);
+    assert_eq!(dictionary.textures[0].name, "brick");
+}
+
+#[gpui_kit::test]
+fn deletes_a_wtd_texture_after_confirmation(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let base = crate::wtd::parse(&crate::wtd::tests::sample_wtd()).unwrap();
+    let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+    let two = base
+        .add_textures_from_dds(&[("brick".into(), dds)])
+        .unwrap();
+    fs::write(temp.path().join("demo/assets/wall.wtd"), two).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.wtd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_wtd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("wtd-delete", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("delete-prompt").is_some());
+    view.update(|window, cx| window.click("delete-confirm", cx));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/wall.wtd");
+    assert!(path.with_file_name("wall.wtd.vice.bak").is_file());
+    let dictionary = crate::wtd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 1);
+    assert_eq!(dictionary.textures[0].name, "brick");
+}
+
+#[gpui_kit::test]
+fn selecting_a_wdd_shows_its_drawable_dictionary(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    fs::write(
+        temp.path().join("demo/assets/models.wdd"),
+        crate::wdr::tests::sample_wdd(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/models.wdd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("dictionary-section").is_some());
+    let entries =
+        view.update(|window, _| window.find("dictionary-entries").label().map(str::to_owned));
+    assert_eq!(entries, Some("1".into()));
+    cx.read(|cx| {
+        let Some(state) = &shell.read(cx).headers else {
+            panic!("the file headers were not read");
+        };
+        let Some(Ok(headers)) = &state.result else {
+            panic!("the file headers could not be read");
+        };
+        let Some(Ok(dictionary)) = &headers.dictionary else {
+            panic!("expected parsed drawable dictionary metadata");
+        };
+        assert_eq!(dictionary.entries.len(), 1);
+        assert_eq!(dictionary.entries[0].hash, crate::rpf::joaat("first"));
+        assert_eq!(dictionary.entries[0].drawable.shaders[0].name, "gta_normal");
+    });
+}
+
+#[gpui_kit::test]
 fn selecting_a_dds_texture_shows_its_header_and_previews_it(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

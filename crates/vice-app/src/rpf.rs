@@ -178,6 +178,7 @@ pub fn toc_length(header: &RpfHeader) -> Option<u64> {
             .checked_add(u64::from(header.entries).checked_mul(16)?)?
             .checked_add(u64::from(header.size)),
         RPF2_MAGIC | RPF3_MAGIC => 0x800u64.checked_add(u64::from(header.size)),
+        RPF4_MAGIC => 0x800u64.checked_add(u64::from(header.size)),
         RPF6_MAGIC => {
             let toc = u64::from(header.entries).checked_mul(20)?;
             16u64.checked_add(toc.checked_add(15)? & !15)
@@ -190,7 +191,7 @@ pub fn encryption_name(encryption: u32) -> String {
     match encryption {
         ENCRYPTION_NONE => "None".into(),
         ENCRYPTION_OPEN => "OPEN".into(),
-        ENCRYPTION_AES | 0xFFFF_FFFD | 0xFFFF_FFFF => "AES".into(),
+        ENCRYPTION_AES | 0xFFFF_FFFD | 0xFFFF_FFFC | 0xFFFF_FFFF => "AES".into(),
         ENCRYPTION_NG => "NG".into(),
         _ => format!("0x{encryption:08X}"),
     }
@@ -199,7 +200,7 @@ pub fn encryption_name(encryption: u32) -> String {
 pub fn is_readable(header: &RpfHeader) -> bool {
     match header.version {
         RPF7_MAGIC => matches!(header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN),
-        RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC => header.encryption == 0,
+        RPF2_MAGIC | RPF3_MAGIC | RPF4_MAGIC | RPF6_MAGIC => header.encryption == 0,
         _ => false,
     }
 }
@@ -216,6 +217,7 @@ pub fn is_writable(header: &RpfHeader) -> bool {
 pub fn is_decryptable(header: &RpfHeader) -> bool {
     match header.version {
         RPF2_MAGIC | RPF3_MAGIC | RPF6_MAGIC => header.encryption != 0,
+        RPF4_MAGIC => header.encryption != 0,
         RPF7_MAGIC => header.encryption == ENCRYPTION_AES,
         _ => false,
     }
@@ -411,7 +413,11 @@ pub fn prepare_extracted(
         out.extend_from_slice(&body);
         Ok(out)
     } else if spec.compressed {
-        inflate_exact(raw, spec.output_size as usize)
+        if raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            inflate_zstd(raw, spec.output_size as usize)
+        } else {
+            inflate_exact(raw, spec.output_size as usize)
+        }
     } else {
         Ok(raw.to_vec())
     }
@@ -452,6 +458,29 @@ fn inflate_exact(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// RDR1's PC release stores compressed entries as Zstandard frames.
+fn inflate_zstd(raw: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    use ruzstd::decoding::StreamingDecoder;
+
+    if expected == 0 {
+        return Ok(Vec::new());
+    }
+    if expected as u64 > MAX_EXTRACT_BYTES {
+        return Err("the entry is too large".into());
+    }
+    let mut out = Vec::with_capacity(expected.min(1024 * 1024));
+    let decoder =
+        StreamingDecoder::new(raw).map_err(|error| format!("the zstd data is invalid: {error}"))?;
+    decoder
+        .take(expected as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|error| error.to_string())?;
+    if out.len() != expected {
+        return Err("the decompressed data has an unexpected size".into());
+    }
+    Ok(out)
+}
+
 /// Parses the header, entries, and names blob. `toc` may contain trailing
 /// bytes; only the declared table of contents is read. For RPF6 this requires
 /// the debug name table to follow the entries in the same slice.
@@ -460,6 +489,7 @@ pub fn parse(toc: &[u8]) -> Result<RpfArchive, RpfError> {
     match header.version {
         RPF7_MAGIC => parse_rpf7(toc, header, false),
         RPF2_MAGIC | RPF3_MAGIC => parse_rpf2(toc, header, false),
+        RPF4_MAGIC => parse_rpf4(toc, header, false),
         RPF6_MAGIC => parse_rpf6(toc, header),
         _ => Err(RpfError::Unsupported(header.version)),
     }
@@ -484,6 +514,7 @@ pub fn parse_decrypted(toc: &[u8], debug: Option<&[u8]>) -> Result<RpfArchive, R
     match header.version {
         RPF7_MAGIC => parse_rpf7(toc, header, true),
         RPF2_MAGIC | RPF3_MAGIC => parse_rpf2(toc, header, true),
+        RPF4_MAGIC => parse_rpf4(toc, header, true),
         RPF6_MAGIC => parse_rpf6_with(toc, header, debug, true),
         _ => Err(RpfError::Unsupported(header.version)),
     }
@@ -623,6 +654,81 @@ fn parse_rpf2(toc: &[u8], header: RpfHeader, decrypted: bool) -> Result<RpfArchi
         };
         let name = if header.version == RPF3_MAGIC {
             format!("{name_offset:08X}")
+        } else {
+            name_at(names, name_offset as usize)?
+        };
+        entries.push(RpfEntry {
+            name,
+            parent: None,
+            kind,
+        });
+    }
+    link_tree(&mut entries)?;
+    Ok(RpfArchive { header, entries })
+}
+
+fn parse_rpf4(toc: &[u8], header: RpfHeader, decrypted: bool) -> Result<RpfArchive, RpfError> {
+    if !decrypted && header.encryption != 0 {
+        return Err(RpfError::Encrypted(header.encryption));
+    }
+    if header.entries == 0 || header.entries > MAX_ENTRIES || header.size > MAX_NAMES {
+        return Err(RpfError::Malformed("the table of contents is too large"));
+    }
+    let toc_start = 0x800usize;
+    let entries_size = header.entries as usize * 16;
+    let names_size = (header.size as usize)
+        .checked_sub(entries_size)
+        .ok_or(RpfError::Malformed("the table of contents is too small"))?;
+    let names_start = toc_start
+        .checked_add(entries_size)
+        .ok_or(RpfError::Incomplete)?;
+    let names_end = names_start
+        .checked_add(names_size)
+        .ok_or(RpfError::Incomplete)?;
+    let entries_data = toc
+        .get(toc_start..names_start)
+        .ok_or(RpfError::Incomplete)?;
+    let names = toc
+        .get(names_start..names_end)
+        .ok_or(RpfError::Incomplete)?;
+    let mut entries = Vec::with_capacity(header.entries as usize);
+    for index in 0..header.entries as usize {
+        let raw = &entries_data[index * 16..index * 16 + 16];
+        let name_offset = u32_at(raw, 0);
+        let size = u32_at(raw, 4);
+        let offset_flags = u32_at(raw, 8);
+        let flags = u32_at(raw, 12);
+        let is_dir = offset_flags & 0x8000_0000 != 0;
+        let is_resource = flags & 0x8000_0000 != 0;
+        let kind = if is_dir {
+            RpfEntryKind::Directory {
+                first: (offset_flags & 0x7FFF_FFFF) as usize,
+                count: (flags & 0x3FFF_FFFF) as usize,
+            }
+        } else if is_resource {
+            let system_size = (u64::from(flags & 0x7FF) << (((flags >> 11) & 0xF) + 8))
+                .min(u32::MAX as u64) as u32;
+            let graphics_size = (u64::from((flags >> 15) & 0x7FF) << (((flags >> 26) & 0xF) + 8))
+                .min(u32::MAX as u64) as u32;
+            RpfEntryKind::Resource {
+                packed_size: size,
+                size: system_size.saturating_add(graphics_size),
+                offset: u64::from(offset_flags & 0x7FFF_FF00) << 3,
+                system_flags: system_size,
+                graphics_flags: graphics_size,
+            }
+        } else {
+            let compressed = flags & 0x4000_0000 != 0;
+            RpfEntryKind::Binary {
+                packed_size: if compressed { flags & 0x3FFF_FFFF } else { 0 },
+                unpacked_size: size,
+                offset: u64::from(offset_flags & 0x7FFF_FFFF) << 3,
+                encrypted: false,
+            }
+        };
+        // The root name offset is a sentinel in classic tables.
+        let name = if index == 0 {
+            String::new()
         } else {
             name_at(names, name_offset as usize)?
         };
@@ -2558,14 +2664,50 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn identifies_rpf4_rpf8_and_rpf9_without_claiming_to_read_them() {
+    fn parses_an_unencrypted_rpf4_archive() {
+        let names = b"\x00hello.txt\0";
+        let mut toc = vec![0u8; 0x800 + 2 * 16 + names.len()];
+        put_u32(&mut toc, 0, RPF4_MAGIC);
+        put_u32(&mut toc, 4, (2 * 16 + names.len()) as u32);
+        put_u32(&mut toc, 8, 2);
+        // Root directory: first entry 1, count 1.
+        put_u32(&mut toc, 0x800 + 8, 0x8000_0001);
+        put_u32(&mut toc, 0x800 + 12, 1);
+        // hello.txt at byte offset 0x1000, stored in 8-byte units.
+        put_u32(&mut toc, 0x800 + 16, 1);
+        put_u32(&mut toc, 0x800 + 20, 5);
+        put_u32(&mut toc, 0x800 + 24, (0x1000u32 >> 3) & 0x7FFF_FFFF);
+        toc[0x800 + 32..0x800 + 32 + names.len()].copy_from_slice(names);
+        let mut file = toc;
+        file.resize(0x1000, 0);
+        file.extend_from_slice(b"hello");
+
+        let archive = parse(&file).unwrap();
+        assert_eq!(archive.entries.len(), 2);
+        assert_eq!(archive.entries[1].name, "hello.txt");
+        let RpfEntryKind::Binary {
+            unpacked_size,
+            offset,
+            ..
+        } = archive.entries[1].kind
+        else {
+            panic!("expected a binary entry");
+        };
+        assert_eq!((unpacked_size, offset), (5, 0x1000));
+        assert!(is_readable(&archive.header));
+        assert!(!is_writable(&archive.header));
+    }
+
+    #[test]
+    fn identifies_rpf4_rpf8_and_rpf9_headers() {
         let mut rpf4 = vec![0u8; 20];
         put_u32(&mut rpf4, 0, RPF4_MAGIC);
         put_u32(&mut rpf4, 4, 0x1234);
         put_u32(&mut rpf4, 8, 7);
         let header = parse_header(&rpf4).expect("RPF4 header");
         assert_eq!((header.size, header.entries), (0x1234, 7));
-        assert!(!is_readable(&header));
+        assert!(is_readable(&header));
+        assert!(!is_writable(&header));
         assert_eq!(version_label(RPF4_MAGIC), Some("RPF4"));
         assert_eq!(version_game(RPF4_MAGIC), Some("Max Payne 3"));
 
@@ -3248,6 +3390,26 @@ pub(crate) mod tests {
         assert_eq!(u32_at(&file, 8), system_flags);
         assert_eq!(u32_at(&file, 12), graphics_flags);
         assert_eq!(&file[16..], &body);
+    }
+
+    #[test]
+    fn decompresses_a_zstd_compressed_entry() {
+        // A single-segment zstd frame containing one uncompressed block.
+        let data = b"hello world";
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, data.len() as u8, 0x59, 0, 0];
+        frame.extend_from_slice(data);
+        let spec = RpfExtractSpec {
+            offset: 0,
+            stored_size: frame.len() as u32,
+            extended_size: false,
+            output_size: data.len() as u32,
+            compressed: true,
+            encrypted: false,
+            resource: false,
+            system_flags: 0,
+            graphics_flags: 0,
+        };
+        assert_eq!(prepare_extracted(&spec, &frame, RPF6_MAGIC).unwrap(), data);
     }
 
     #[test]

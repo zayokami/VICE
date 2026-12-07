@@ -3517,6 +3517,32 @@ impl Shell {
                     )
                     .child(
                         utility(
+                            "wtd-rename",
+                            IconName::Replace,
+                            t("texture.rename"),
+                            cx,
+                            |shell, window, cx| shell.rename_wtd_texture(window, cx),
+                        )
+                        .disabled(surface.selected.is_none()),
+                    )
+                    .child(
+                        utility(
+                            "wtd-delete",
+                            IconName::Delete,
+                            t("texture.delete"),
+                            cx,
+                            |shell, _, cx| shell.delete_wtd_texture(cx),
+                        )
+                        .disabled(
+                            surface.selected.is_none()
+                                || surface
+                                    .dictionary
+                                    .as_ref()
+                                    .is_none_or(|dictionary| dictionary.textures.len() <= 1),
+                        ),
+                    )
+                    .child(
+                        utility(
                             "wtd-batch-replace",
                             IconName::Replace,
                             t("texture.batch_replace"),
@@ -4903,6 +4929,154 @@ impl Shell {
         )
     }
 
+    /// GTA IV `.wdd` drawable dictionary metadata.
+    fn dictionary_section(&self, ink: Ink) -> Option<Div> {
+        let state = self.headers.as_ref()?;
+        let headers = state.result.as_ref()?.as_ref().ok()?;
+        let dictionary = headers.dictionary.as_ref()?;
+        let body = match dictionary {
+            Ok(dictionary) => {
+                let models = dictionary
+                    .entries
+                    .iter()
+                    .map(|entry| entry.drawable.models)
+                    .sum::<usize>();
+                let shaders = dictionary
+                    .entries
+                    .iter()
+                    .map(|entry| entry.drawable.shaders.len())
+                    .sum::<usize>();
+                let geometries = dictionary
+                    .entries
+                    .iter()
+                    .map(|entry| entry.drawable.geometries)
+                    .sum::<usize>();
+                let vertices = dictionary
+                    .entries
+                    .iter()
+                    .map(|entry| entry.drawable.vertices)
+                    .sum::<u64>();
+                let mut textures: Vec<String> = Vec::new();
+                for entry in &dictionary.entries {
+                    for texture in &entry.drawable.textures {
+                        if !textures
+                            .iter()
+                            .any(|known| known.eq_ignore_ascii_case(texture))
+                        {
+                            textures.push(texture.clone());
+                        }
+                    }
+                }
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(property_field(
+                        "dictionary-format",
+                        t("props.dictionary_format"),
+                        "GTA IV WDD".into(),
+                        ink,
+                    ))
+                    .child(property_field(
+                        "dictionary-entries",
+                        t("props.dictionary_entries"),
+                        dictionary.entries.len().to_string(),
+                        ink,
+                    ))
+                    .child(property_field(
+                        "dictionary-models",
+                        t("props.dictionary_models"),
+                        models.to_string(),
+                        ink,
+                    ))
+                    .child(property_field(
+                        "dictionary-shaders",
+                        t("props.dictionary_shaders"),
+                        shaders.to_string(),
+                        ink,
+                    ))
+                    .child(property_field(
+                        "dictionary-geometries",
+                        t("props.dictionary_geometries"),
+                        geometries.to_string(),
+                        ink,
+                    ))
+                    .child(property_field(
+                        "dictionary-vertices",
+                        t("props.dictionary_vertices"),
+                        vertices.to_string(),
+                        ink,
+                    ));
+                if !textures.is_empty() {
+                    let mut names = textures
+                        .iter()
+                        .take(16)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if textures.len() > 16 {
+                        names.push(' ');
+                        names.push_str(&tf(
+                            "props.model_more",
+                            &[("count", &(textures.len() - 16).to_string())],
+                        ));
+                    }
+                    body = body.child(wrapped_field(
+                        "dictionary-textures",
+                        t("props.dictionary_textures"),
+                        names,
+                        ink,
+                    ));
+                }
+                let mut list = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .debug_selector(|| "dictionary-drawables".into())
+                    .child(
+                        div()
+                            .text_size(px(size::META))
+                            .line_height(px(size::META_LINE))
+                            .text_color(ink.quiet)
+                            .child(t("props.dictionary_drawables")),
+                    )
+                    .children(dictionary.entries.iter().take(16).map(|entry| {
+                        meta(tf(
+                            "props.dictionary_entry",
+                            &[
+                                ("hash", &format!("0x{:08X}", entry.hash)),
+                                ("models", &entry.drawable.models.to_string()),
+                                ("geometries", &entry.drawable.geometries.to_string()),
+                            ],
+                        ))
+                    }));
+                if dictionary.entries.len() > 16 {
+                    list = list.child(meta(tf(
+                        "props.model_more",
+                        &[("count", &(dictionary.entries.len() - 16).to_string())],
+                    )));
+                }
+                body = body.child(list);
+                body.into_any_element()
+            }
+            Err(reason) => div()
+                .text_color(ink.warning)
+                .whitespace_normal()
+                .child(tf(
+                    "props.dictionary_failed",
+                    &[("reason", &reason_text(reason))],
+                ))
+                .into_any_element(),
+        };
+        Some(
+            section(ink)
+                .debug_selector(|| "dictionary-section".into())
+                .child(section_label(t("props.dictionary"), ink))
+                .child(body),
+        )
+    }
+
     /// The selected RPF archive can open read-only when its TOC is not encrypted.
     fn archive_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
         let state = self.headers.as_ref()?;
@@ -5541,6 +5715,7 @@ impl Shell {
                         .children(self.ytd_section(ink, cx))
                         .children(self.wtd_section(ink, cx))
                         .children(self.model_section(ink))
+                        .children(self.dictionary_section(ink))
                         .children(self.archive_section(ink, cx))
                         .children(self.resource_section(ink))
                         .children(self.texture_section(ink, cx))

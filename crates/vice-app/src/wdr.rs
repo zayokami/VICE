@@ -48,35 +48,43 @@ pub struct WdrShader {
     pub effect: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum WdrError {
-    NotDrawable,
-    Incomplete,
-    Lzx,
-    UnsupportedCodec,
-    TooLarge,
-    Deflate,
-    Malformed(&'static str),
+/// One drawable inside a WDD, named by its hash.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WddEntry {
+    pub hash: u32,
+    pub drawable: WdrMetadata,
 }
 
-impl fmt::Display for WdrError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotDrawable => f.write_str("the file is not a drawable"),
-            Self::Incomplete => f.write_str("the drawable is incomplete"),
-            Self::Lzx => f.write_str("this drawable uses LZX compression"),
-            Self::UnsupportedCodec => {
-                f.write_str("this drawable uses an unsupported compression codec")
-            }
-            Self::TooLarge => f.write_str("the drawable is too large"),
-            Self::Deflate => f.write_str("the drawable could not be decompressed"),
-            Self::Malformed(reason) => f.write_str(reason),
-        }
+/// Metadata read from a `.wdd` drawable dictionary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WddMetadata {
+    pub entries: Vec<WddEntry>,
+}
+
+/// A drawable dictionary entry names its drawable by hash; without an external
+/// GTA IV name table VICE shows the hash.
+pub fn parse_dictionary(bytes: &[u8]) -> Result<WddMetadata, WdrError> {
+    let (system, graphics) = resource_sections(bytes)?;
+    Reader {
+        system: &system,
+        graphics: &graphics,
     }
+    .read_dictionary()
 }
 
 /// Reads a WDR from a standalone `.wdr` file.
 pub fn parse(bytes: &[u8]) -> Result<WdrMetadata, WdrError> {
+    let (system, graphics) = resource_sections(bytes)?;
+    Reader {
+        system: &system,
+        graphics: &graphics,
+    }
+    .read_drawable(0)
+}
+
+/// Validates the RSC5 container and returns the inflated system and graphics
+/// sections. Both drawables and drawable dictionaries use the drawable type.
+fn resource_sections(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), WdrError> {
     if bytes.len() < 14 {
         return Err(WdrError::Incomplete);
     }
@@ -109,13 +117,42 @@ pub fn parse(bytes: &[u8]) -> Result<WdrMetadata, WdrError> {
         .get(..system_size as usize)
         .ok_or(WdrError::Malformed(
             "the decompressed data is shorter than the system section",
-        ))?;
+        ))?
+        .to_vec();
     let graphics = decompressed
         .get(system_size as usize..system_size as usize + graphics_size as usize)
         .ok_or(WdrError::Malformed(
             "the decompressed data is shorter than the graphics section",
-        ))?;
-    Reader { system, graphics }.read_drawable()
+        ))?
+        .to_vec();
+    Ok((system, graphics))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WdrError {
+    NotDrawable,
+    Incomplete,
+    Lzx,
+    UnsupportedCodec,
+    TooLarge,
+    Deflate,
+    Malformed(&'static str),
+}
+
+impl fmt::Display for WdrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotDrawable => f.write_str("the file is not a drawable"),
+            Self::Incomplete => f.write_str("the drawable is incomplete"),
+            Self::Lzx => f.write_str("this drawable uses LZX compression"),
+            Self::UnsupportedCodec => {
+                f.write_str("this drawable uses an unsupported compression codec")
+            }
+            Self::TooLarge => f.write_str("the drawable is too large"),
+            Self::Deflate => f.write_str("the drawable could not be decompressed"),
+            Self::Malformed(reason) => f.write_str(reason),
+        }
+    }
 }
 
 fn inflate(bytes: &[u8], expected: usize) -> Result<Vec<u8>, WdrError> {
@@ -236,11 +273,11 @@ impl Reader<'_> {
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
-    fn read_drawable(&self) -> Result<WdrMetadata, WdrError> {
+    fn read_drawable(&self, at: usize) -> Result<WdrMetadata, WdrError> {
         let mut metadata = WdrMetadata {
-            sphere: self.vec4(16)?,
-            bounds_min: self.vec4(32)?,
-            bounds_max: self.vec4(48)?,
+            sphere: self.vec4(at + 16)?,
+            bounds_min: self.vec4(at + 32)?,
+            bounds_max: self.vec4(at + 48)?,
             lods: 0,
             models: 0,
             shaders: Vec::new(),
@@ -250,11 +287,11 @@ impl Reader<'_> {
             indices: 0,
             faces: 0,
         };
-        if let Some(group) = self.system_pointer(8)? {
+        if let Some(group) = self.system_pointer(at + 8)? {
             self.read_shader_group(group, &mut metadata)?;
         }
         for slot in 0..4 {
-            let Some(lod) = self.system_pointer(64 + slot * 4)? else {
+            let Some(lod) = self.system_pointer(at + 64 + slot * 4)? else {
                 continue;
             };
             metadata.lods += 1;
@@ -263,6 +300,27 @@ impl Reader<'_> {
             }
         }
         Ok(metadata)
+    }
+
+    fn read_dictionary(&self) -> Result<WddMetadata, WdrError> {
+        let hash_count = usize::from(self.u16(20)?);
+        if hash_count > MAX_ITEMS {
+            return Err(WdrError::Malformed("the dictionary has too many entries"));
+        }
+        let hashes = self.system_pointer(16)?;
+        let drawables = self.pointer_list(24)?;
+        let mut entries = Vec::with_capacity(drawables.len());
+        for (index, drawable) in drawables.into_iter().enumerate() {
+            let hash = match hashes {
+                Some(list) if index < hash_count => self.u32(list + index * 4)?,
+                _ => 0,
+            };
+            entries.push(WddEntry {
+                hash,
+                drawable: self.read_drawable(drawable)?,
+            });
+        }
+        Ok(WddMetadata { entries })
     }
 
     fn read_shader_group(&self, at: usize, metadata: &mut WdrMetadata) -> Result<(), WdrError> {
@@ -351,80 +409,79 @@ pub(crate) mod tests {
         (SYSTEM_POINTER << 28) | offset
     }
 
-    /// A hand-built drawable with one LOD, one model, one shader, one texture,
-    /// and one triangle-list geometry. It validates the parser against the
-    /// documented GTA IV layout; it is not a game asset.
-    pub(crate) fn sample_wdr() -> Vec<u8> {
-        let mut system = vec![0u8; 0x800];
-        let mut graphics = vec![0u8; 0x200];
+    /// Writes one complete drawable at `base` in the system section.
+    fn write_drawable(system: &mut [u8], base: usize) {
+        let at = |offset: usize| base + offset;
+        let pointer = |offset: usize| sys(at(offset) as u32);
 
         // Drawable header.
-        put_u32(&mut system, 8, sys(0x100));
+        put_u32(system, at(8), pointer(0x100));
         for (index, value) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
-            put_f32(&mut system, 16 + index * 4, value);
+            put_f32(system, at(16 + index * 4), value);
         }
         for (index, value) in [-1.0, -2.0, -3.0, 0.0].into_iter().enumerate() {
-            put_f32(&mut system, 32 + index * 4, value);
+            put_f32(system, at(32 + index * 4), value);
         }
         for (index, value) in [1.0, 2.0, 3.0, 0.0].into_iter().enumerate() {
-            put_f32(&mut system, 48 + index * 4, value);
+            put_f32(system, at(48 + index * 4), value);
         }
-        put_u32(&mut system, 64, sys(0x300));
+        put_u32(system, at(64), pointer(0x300));
         for (index, value) in [9999.0; 4].into_iter().enumerate() {
-            put_f32(&mut system, 80 + index * 4, value);
+            put_f32(system, at(80 + index * 4), value);
         }
 
         // Shader group and its one shader.
-        put_u32(&mut system, 0x100 + 8, sys(0x180));
-        put_u16(&mut system, 0x100 + 12, 1);
-        put_u32(&mut system, 0x180, sys(0x200));
-        put_u32(&mut system, 0x200 + 20, sys(0x240));
-        put_u32(&mut system, 0x200 + 28, 1);
-        put_u32(&mut system, 0x200 + 36, sys(0x250));
-        put_u32(&mut system, 0x200 + 52, sys(0x260));
-        put_u32(&mut system, 0x200 + 68, sys(0x280));
-        put_u32(&mut system, 0x200 + 72, sys(0x290));
-        put_u32(&mut system, 0x240, sys(0x2A0));
-        system[0x250] = 0;
-        put_u32(&mut system, 0x260, 0);
-        put_u32(&mut system, 0x2A0 + 20, sys(0x2C0));
-        system[0x280..0x28A].copy_from_slice(b"gta_normal");
-        system[0x290..0x29A].copy_from_slice(b"normal.fxc");
-        system[0x2C0..0x2C5].copy_from_slice(b"wall\0");
+        put_u32(system, at(0x100 + 8), pointer(0x180));
+        put_u16(system, at(0x100 + 12), 1);
+        put_u32(system, at(0x180), pointer(0x200));
+        put_u32(system, at(0x200 + 20), pointer(0x240));
+        put_u32(system, at(0x200 + 28), 1);
+        put_u32(system, at(0x200 + 36), pointer(0x250));
+        put_u32(system, at(0x200 + 52), pointer(0x260));
+        put_u32(system, at(0x200 + 68), pointer(0x280));
+        put_u32(system, at(0x200 + 72), pointer(0x290));
+        put_u32(system, at(0x240), pointer(0x2A0));
+        system[at(0x250)] = 0;
+        put_u32(system, at(0x260), 0);
+        put_u32(system, at(0x2A0 + 20), pointer(0x2C0));
+        system[at(0x280)..at(0x28A)].copy_from_slice(b"gta_normal");
+        system[at(0x290)..at(0x29A)].copy_from_slice(b"normal.fxc");
+        system[at(0x2C0)..at(0x2C5)].copy_from_slice(b"wall\0");
 
         // LOD group, model, geometry list, bounds, and shader map.
-        put_u32(&mut system, 0x300, sys(0x320));
-        put_u16(&mut system, 0x304, 1);
-        put_u32(&mut system, 0x320, sys(0x340));
-        put_u32(&mut system, 0x340 + 4, sys(0x380));
-        put_u16(&mut system, 0x348, 1);
-        put_u32(&mut system, 0x340 + 12, sys(0x3A0));
-        put_u32(&mut system, 0x340 + 16, sys(0x3C0));
-        put_u16(&mut system, 0x340 + 26, 1);
-        put_u32(&mut system, 0x380, sys(0x3E0));
-        put_u16(&mut system, 0x3C0, 0);
+        put_u32(system, at(0x300), pointer(0x320));
+        put_u16(system, at(0x304), 1);
+        put_u32(system, at(0x320), pointer(0x340));
+        put_u32(system, at(0x340 + 4), pointer(0x380));
+        put_u16(system, at(0x348), 1);
+        put_u32(system, at(0x340 + 12), pointer(0x3A0));
+        put_u32(system, at(0x340 + 16), pointer(0x3C0));
+        put_u16(system, at(0x340 + 26), 1);
+        put_u32(system, at(0x380), pointer(0x3E0));
+        put_u16(system, at(0x3C0), 0);
 
         // Geometry and its buffer headers.
-        put_u32(&mut system, 0x3E0 + 12, sys(0x440));
-        put_u32(&mut system, 0x3E0 + 28, sys(0x480));
-        put_u32(&mut system, 0x3E0 + 44, 6);
-        put_u32(&mut system, 0x3E0 + 48, 2);
-        put_u16(&mut system, 0x3E0 + 52, 4);
-        put_u16(&mut system, 0x3E0 + 54, 3);
-        put_u16(&mut system, 0x3E0 + 60, 32);
-        put_u16(&mut system, 0x440 + 4, 4);
-        put_u32(&mut system, 0x440 + 8, 0x6000_0000);
-        put_u32(&mut system, 0x440 + 12, 32);
-        put_u32(&mut system, 0x480 + 4, 6);
-        put_u32(&mut system, 0x480 + 8, 0x6000_0080);
-        graphics[128..134].copy_from_slice(&[0, 1, 2, 0, 2, 3]);
+        put_u32(system, at(0x3E0 + 12), pointer(0x440));
+        put_u32(system, at(0x3E0 + 28), pointer(0x480));
+        put_u32(system, at(0x3E0 + 44), 6);
+        put_u32(system, at(0x3E0 + 48), 2);
+        put_u16(system, at(0x3E0 + 52), 4);
+        put_u16(system, at(0x3E0 + 54), 3);
+        put_u16(system, at(0x3E0 + 60), 32);
+        put_u16(system, at(0x440 + 4), 4);
+        put_u32(system, at(0x440 + 8), 0x6000_0000);
+        put_u32(system, at(0x440 + 12), 32);
+        put_u32(system, at(0x480 + 4), 6);
+        put_u32(system, at(0x480 + 8), 0x6000_0080);
+    }
 
+    fn container(system: &[u8], graphics: &[u8]) -> Vec<u8> {
         // System 0x800 and graphics 0x200: mantissa 8 and 2 with exponent 0.
         let flags = 8u32 | (2 << 15);
         let mut encoder =
             flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(&mut encoder, &system).unwrap();
-        std::io::Write::write_all(&mut encoder, &graphics).unwrap();
+        std::io::Write::write_all(&mut encoder, system).unwrap();
+        std::io::Write::write_all(&mut encoder, graphics).unwrap();
         let compressed = encoder.finish().unwrap();
         let mut file = Vec::new();
         file.extend_from_slice(b"RSC\x05");
@@ -433,6 +490,31 @@ pub(crate) mod tests {
         file.extend_from_slice(&CODEC_DEFLATE.to_le_bytes());
         file.extend_from_slice(&compressed);
         file
+    }
+
+    /// A hand-built drawable with one LOD, one model, one shader, one texture,
+    /// and one triangle-list geometry. It validates the parser against the
+    /// documented GTA IV layout; it is not a game asset.
+    pub(crate) fn sample_wdr() -> Vec<u8> {
+        let mut system = vec![0u8; 0x800];
+        let graphics = vec![0u8; 0x200];
+        write_drawable(&mut system, 0);
+        container(&system, &graphics)
+    }
+
+    /// A hand-built dictionary with one drawable named by its Joaat hash.
+    pub(crate) fn sample_wdd() -> Vec<u8> {
+        let mut system = vec![0u8; 0x800];
+        let graphics = vec![0u8; 0x200];
+        let hash = crate::rpf::joaat("first");
+        put_u32(&mut system, 16, sys(0x40));
+        put_u16(&mut system, 20, 1);
+        put_u32(&mut system, 24, sys(0x60));
+        put_u16(&mut system, 28, 1);
+        put_u32(&mut system, 0x40, hash);
+        put_u32(&mut system, 0x60, sys(0x80));
+        write_drawable(&mut system, 0x80);
+        container(&system, &graphics)
     }
 
     #[test]
@@ -452,6 +534,19 @@ pub(crate) mod tests {
         assert_eq!(metadata.sphere, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(metadata.bounds_min, [-1.0, -2.0, -3.0, 0.0]);
         assert_eq!(metadata.bounds_max, [1.0, 2.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn parses_a_synthetic_drawable_dictionary() {
+        let metadata = parse_dictionary(&sample_wdd()).unwrap();
+        assert_eq!(metadata.entries.len(), 1);
+        assert_eq!(metadata.entries[0].hash, crate::rpf::joaat("first"));
+        assert_eq!(metadata.entries[0].drawable.lods, 1);
+        assert_eq!(metadata.entries[0].drawable.shaders[0].name, "gta_normal");
+        assert_eq!(
+            metadata.entries[0].drawable.textures,
+            vec!["wall".to_owned()]
+        );
     }
 
     #[test]

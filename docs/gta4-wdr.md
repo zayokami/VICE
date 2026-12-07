@@ -47,6 +47,26 @@ collections at 4,096 items.
   `+20`.
 - Parameter counts are capped at 1,024.
 
+## Drawable dictionary (`.wdd`)
+
+A drawable dictionary uses the same RSC5 drawable type and system/graphics
+split. Its system section starts with:
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 4 | vtable |
+| 4 | 4 | block map |
+| 8 | 4 | parent (zero) |
+| 12 | 4 | usage count (one) |
+| 16 | 4 | system pointer to the name-hash array |
+| 20 | 2 | hash count |
+| 22 | 2 | hash size word |
+| 24 | — | drawable pointer collection |
+
+Hash entry `i` names drawable entry `i`. VICE shows the hash because GTA IV
+name hashes need an external name table. Each drawable is parsed with the same
+reader as a standalone WDR and contributes to the dictionary totals.
+
 ## Models and geometries
 
 - Each LOD collection item is a model.
@@ -59,19 +79,21 @@ collections at 4,096 items.
 
 ## VICE scope
 
-Implemented for `.wdr` files:
+Implemented for `.wdr` and `.wdd` files:
 
 - RSC5 header and Deflate/zlib decompression with size caps.
 - Drawable bounds, bounding sphere, non-null LOD count, model count.
 - Shader names/effects and unique texture references.
 - Geometry, vertex, index, and face totals.
+- Drawable dictionaries: hash-named entries and aggregate totals.
 
 Not implemented:
 
-- `.wdd` drawable dictionaries and `.wft` fragments.
 - Model preview or vertex/index decoding.
 - LZX or encrypted bodies.
-- Validation against a real Max Payne/GTA IV game archive.
+- External GTA IV hash-to-name resolution.
+- `.wft` fragments.
+- Validation against a real GTA IV game file.
 
 The parser is deliberately strict about pointers, counts, and bounds. A
 corrupt or unsupported file reports a short reason instead of guessing.

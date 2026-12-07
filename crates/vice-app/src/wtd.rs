@@ -125,6 +125,7 @@ impl WtdFormat {
     }
 }
 
+#[derive(Clone)]
 pub struct WtdTexture {
     pub name: String,
     pub width: u16,
@@ -367,6 +368,157 @@ impl WtdDictionary {
         graphics.resize(align_512(graphics.len() as u64) as usize, 0);
         encode_wtd(&system, &graphics)
     }
+
+    /// Rebuilds the dictionary with one texture renamed.
+    pub fn rename_texture(&self, index: usize, new_name: &str) -> Result<Vec<u8>, String> {
+        self.textures
+            .get(index)
+            .ok_or_else(|| "texture index out of range".to_owned())?;
+        if !texture_name_is_valid(new_name) {
+            return Err("the texture name is invalid".into());
+        }
+        if self
+            .textures
+            .iter()
+            .enumerate()
+            .any(|(other, texture)| other != index && texture.name.eq_ignore_ascii_case(new_name))
+        {
+            return Err("a texture with that name already exists".into());
+        }
+        let names = self
+            .textures
+            .iter()
+            .enumerate()
+            .map(|(other, texture)| {
+                if other == index {
+                    new_name.to_owned()
+                } else {
+                    texture.name.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        self.rebuild_with_names(&names)
+    }
+
+    /// Rebuilds the dictionary without one texture.
+    pub fn delete_texture(&self, index: usize) -> Result<Vec<u8>, String> {
+        if self.textures.len() <= 1 {
+            return Err("a dictionary must keep at least one texture".into());
+        }
+        if index >= self.textures.len() {
+            return Err("texture index out of range".into());
+        }
+        let filtered = WtdDictionary {
+            system: self.system.clone(),
+            graphics: self.graphics.clone(),
+            textures: self
+                .textures
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, texture)| texture.clone())
+                .collect(),
+        };
+        let names = filtered
+            .textures
+            .iter()
+            .map(|texture| texture.name.clone())
+            .collect::<Vec<_>>();
+        filtered.rebuild_with_names(&names)
+    }
+
+    fn rebuild_with_names(&self, names: &[String]) -> Result<Vec<u8>, String> {
+        let count = self.textures.len();
+        if count == 0 {
+            return Err("a dictionary must keep at least one texture".into());
+        }
+        if names.len() != count {
+            return Err("the texture name count does not match".into());
+        }
+        if count > u16::MAX as usize {
+            return Err("the dictionary is too large".into());
+        }
+        for name in names {
+            if !texture_name_is_valid(name) {
+                return Err("the texture name is invalid".into());
+            }
+        }
+        let hash_offset = 0x40u64;
+        let list_offset = align_4(hash_offset + count as u64 * 4);
+        let info_offset = align_4(list_offset + count as u64 * 4);
+        let mut name_offset = info_offset + count as u64 * 0x64;
+        let mut name_offsets = Vec::with_capacity(count);
+        let mut encoded_names = Vec::new();
+        for name in names {
+            name_offsets.push(name_offset);
+            encoded_names.extend_from_slice(name.as_bytes());
+            encoded_names.push(0);
+            name_offset += name.len() as u64 + 1;
+        }
+        let system_size = align_512(name_offset) as usize;
+        let mut system = vec![0u8; system_size];
+        put_u32(&mut system, 0, 0x1234);
+        put_u32(&mut system, 8, 0);
+        put_u32(&mut system, 12, 1);
+        put_u32(&mut system, 16, (SYSTEM_BASE as u64 + hash_offset) as u32);
+        put_u16(&mut system, 20, count as u16);
+        put_u32(&mut system, 24, (SYSTEM_BASE as u64 + list_offset) as u32);
+        for (index, name) in names.iter().enumerate() {
+            put_u32(
+                &mut system,
+                hash_offset as usize + index * 4,
+                crate::rpf::joaat(name),
+            );
+            put_u32(
+                &mut system,
+                list_offset as usize + index * 4,
+                (SYSTEM_BASE as u64 + info_offset + index as u64 * 0x64) as u32,
+            );
+        }
+        let mut graphics = Vec::new();
+        let mut data_pointers = Vec::with_capacity(count);
+        for (index, texture) in self.textures.iter().enumerate() {
+            let size = mip_chain_size(
+                texture.format,
+                texture.width,
+                texture.height,
+                texture.levels,
+            )
+            .unwrap_or(texture.data_size);
+            let payload = self
+                .graphics
+                .get(texture.data_offset..texture.data_offset + size)
+                .ok_or_else(|| "a texture's pixel data is out of bounds".to_owned())?;
+            data_pointers.push(place_wtd_payload(&mut graphics, payload));
+            let old = self
+                .system
+                .get(texture.info_offset..texture.info_offset + 0x64)
+                .ok_or_else(|| "a texture structure is out of bounds".to_owned())?;
+            let info = info_offset as usize + index * 0x64;
+            system[info..info + 0x64].copy_from_slice(old);
+            put_u32(
+                &mut system,
+                info + 0x14,
+                (SYSTEM_BASE as u64 + name_offsets[index]) as u32,
+            );
+        }
+        for (index, pointer) in data_pointers.into_iter().enumerate() {
+            let info = info_offset as usize + index * 0x64;
+            put_u32(&mut system, info + 0x44, GRAPHICS_BASE | pointer as u32);
+        }
+        let name_start = (info_offset + count as u64 * 0x64) as usize;
+        system[name_start..name_start + encoded_names.len()].copy_from_slice(&encoded_names);
+        graphics.resize(align_512(graphics.len() as u64) as usize, 0);
+        encode_wtd(&system, &graphics)
+    }
+}
+
+fn texture_name_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name
+            .chars()
+            .any(|ch| ch == '\0' || ch == '/' || ch == '\\' || ch.is_control())
 }
 
 fn align_4(value: u64) -> u64 {
@@ -947,6 +1099,32 @@ pub(crate) mod tests {
         assert_eq!(&first.pixels[..4], &[0, 0, 255, 255]);
         let added = crate::texture::decode_dds(&rewritten.to_dds(1).unwrap(), 0).unwrap();
         assert_eq!(&added.pixels[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn renames_and_deletes_textures() {
+        let dictionary = parse(&sample_wtd()).unwrap();
+        let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+        let with_second = dictionary
+            .add_textures_from_dds(&[("extra".into(), dds)])
+            .unwrap();
+        let dictionary = parse(&with_second).unwrap();
+        let renamed = dictionary.rename_texture(1, "brick").unwrap();
+        let dictionary = parse(&renamed).unwrap();
+        assert_eq!(dictionary.textures.len(), 2);
+        assert_eq!(dictionary.textures[0].name, "wall");
+        assert_eq!(dictionary.textures[1].name, "brick");
+        let added = crate::texture::decode_dds(&dictionary.to_dds(1).unwrap(), 0).unwrap();
+        assert_eq!(&added.pixels[..4], &[0, 0, 255, 255]);
+        assert!(dictionary.rename_texture(1, "WALL").is_err());
+
+        let deleted = dictionary.delete_texture(0).unwrap();
+        let dictionary = parse(&deleted).unwrap();
+        assert_eq!(dictionary.textures.len(), 1);
+        assert_eq!(dictionary.textures[0].name, "brick");
+        let kept = crate::texture::decode_dds(&dictionary.to_dds(0).unwrap(), 0).unwrap();
+        assert_eq!(&kept.pixels[..4], &[0, 0, 255, 255]);
+        assert!(dictionary.delete_texture(0).is_err());
     }
 
     #[test]

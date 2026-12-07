@@ -1,9 +1,9 @@
 # RPF4 and RPF8 research
 
 Researched 2026-12-06 from independent public format readers and format notes.
-No real Max Payne 3 or Red Dead Redemption 2 archive was available while
-researching, so VICE only identifies these formats for now; it does not parse
-or write them.
+On 2026-12-07 a real Max Payne 3 install became available; RPF4 is now read-only
+in VICE and was validated against a retail DLC archive. RPF8 still has no local
+sample, so VICE only identifies it; it does not parse or write RPF8.
 
 ## Version map
 
@@ -12,7 +12,7 @@ or write them.
 | RPF0 | `RPF0` | Table Tennis | Not read |
 | RPF2 | `RPF2` | GTA IV | Read and write |
 | RPF3 | `RPF3` | GTA IV audio, Midnight Club: Los Angeles | Read and write |
-| RPF4 | `RPF4` | Max Payne 3 | Identified, not read |
+| RPF4 | `RPF4` | Max Payne 3 | Read-only (validated) |
 | RPF6 | `RPF6` | Red Dead Redemption | Read and write |
 | RPF7 | `7FPR` | GTA V | Read and write |
 | RPF8 | `8FPR` | Red Dead Redemption 2 | Identified, not read |
@@ -61,19 +61,25 @@ tables.
   skip a 12-byte `RSC`/version/flags prefix.
 - File data is aligned to 2048 bytes.
 
-### Open questions
+### Validation
 
-The public readers disagree on two details, so a real archive is needed before
-implementing extraction:
+On 2026-12-07 VICE read `DLCClassicPack.rpf` from a Max Payne 3 install:
 
-- Binary stored-size mask: `0x00FFFFFF` in `rpf-archive-rs` versus a wider mask
-  in OpenRAGE.
-- Exact header length: 20 meaningful bytes versus a 24-byte write with a zero
-  final word.
+- Header: 20 meaningful bytes, table size `0x800`, six rows, encryption tag
+  `0xFFFFFFFC`.
+- The AES-256 key was found in `MaxPayne3.exe` by the archive's own root entry
+  oracle (sixteen ECB rounds).
+- Names and the directory tree parsed correctly, and a 161-byte binary entry
+  extracted.
+- Reading uses the 20-byte header; the trailing 24th word is ignored.
 
-The Max Payne 3 encryption key location has not been researched or validated;
-encrypted tables should stay unreadable until an oracle is written and tested
-against a real executable.
+Remaining open points:
+
+- Binary stored-size masks (`0x00FFFFFF` versus a wider mask) still need a
+  compressed sample; the validated entry was uncompressed.
+- RSC5 resource bodies in RPF4 have not been validated.
+- VICE does not write RPF4; the writer is a later stage.
+- Only a small DLC archive was tested, not `pc.rpf`/`common.rpf`.
 
 ## RPF8 (Red Dead Redemption 2)
 
@@ -142,14 +148,12 @@ outside the current scope; VICE only identifies the magic.
 
 ## Next steps
 
-1. Obtain a real unencrypted Max Payne 3 archive, then validate the header
-   length, stored-size mask, name heap, Deflate handling, and RSC5 layout.
-2. Implement an RPF4 read-only browser and extraction only after that
-   validation. Consider a local-key oracle for encrypted tables afterwards.
-3. Defer RPF8 parsing unless an RDR2 name database and Oodle decoding are
+1. Validate RPF4 on `pc.rpf`/`common.rpf`, compressed binaries, and resource
+   bodies; then consider RPF4 writing with real round-trip tests.
+2. Defer RPF8 parsing unless an RDR2 name database and Oodle decoding are
    available; hash-only listing is possible but limited.
-4. Do not add RPF4/RPF8 writing without real round-trip validation; RPF8
-   signatures and per-entry encryption make arbitrary rebuilds unsafe.
+3. Do not add RPF8 writing; its signatures and per-entry encryption make
+   arbitrary rebuilds unsafe.
 
 ## Sources
 

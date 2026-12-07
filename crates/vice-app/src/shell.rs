@@ -16,7 +16,7 @@ use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
 use crate::scheduler::{CancelToken, Priority, Scheduler, SchedulerConfig, auto_max_running};
 use crate::search::{self, ProjectSearch, SearchHit, SearchIndex, SearchScope};
 use crate::texture::{self, DdsHeader, PreviewFailure, TexturePreview};
-use crate::wdr::{self, WdrMetadata};
+use crate::wdr::{self, WddMetadata, WdrMetadata};
 use crate::worker_pool::WorkerPool;
 use crate::wtd::{self, WtdError, WtdHeader, WtdSurface};
 use crate::ytd::{self, YtdDictionary, YtdError, YtdSurface};
@@ -354,6 +354,7 @@ pub(crate) enum FilePromptKind {
     Rename,
     NewFolder,
     TextureName,
+    TextureRename,
 }
 
 pub(crate) struct FilePrompt {
@@ -365,6 +366,7 @@ pub(crate) struct FilePrompt {
     pub input: Entity<InputState>,
     pub error: Option<String>,
     texture: Option<PendingTextureAdd>,
+    texture_rename: Option<PendingTextureRename>,
     _events: Subscription,
 }
 
@@ -377,9 +379,27 @@ struct PendingTextureAdd {
     dds: PathBuf,
 }
 
+/// A WTD texture waiting for a new name.
+#[derive(Clone)]
+struct PendingTextureRename {
+    path: PathBuf,
+    id: u64,
+    index: usize,
+    old_name: String,
+}
+
 pub(crate) enum DeleteTarget {
     Project(PathBuf),
-    Archive { archive: PathBuf, entry: usize },
+    Archive {
+        archive: PathBuf,
+        entry: usize,
+    },
+    Texture {
+        path: PathBuf,
+        id: u64,
+        index: usize,
+        name: String,
+    },
 }
 
 /// A delete confirmation for one project entry or archive entry.
@@ -408,6 +428,8 @@ pub struct FileHeaders {
     pub wtd: Option<WtdHeader>,
     /// Metadata parsed from a GTA IV `.wdr`; `None` for other files.
     pub model: Option<Result<WdrMetadata, String>>,
+    /// Metadata parsed from a GTA IV `.wdd`; `None` for other files.
+    pub dictionary: Option<Result<WddMetadata, String>>,
 }
 
 /// The selected file's headers, read when the selection changes. `result` is
@@ -591,6 +613,7 @@ pub(crate) fn reason_text(reason: &str) -> String {
         "the texture name is too long" => t("texture.reason_name"),
         "the texture name is invalid" => t("texture.name_invalid"),
         "a texture with that name already exists" => t("texture.name_exists"),
+        "a dictionary must keep at least one texture" => t("texture.last_texture"),
         "the texture is too large" => t("texture.reason_too_large"),
         "this DDS format is not supported in a WTD" => t("texture.reason_wtd_format"),
         "cube and volume textures cannot be replaced yet" => t("texture.reason_shape_replace"),
@@ -831,6 +854,7 @@ fn archive_key_from_local_game(
             game_keys::KeyLayout::Rpf2,
             0x800,
         ),
+        rpf::RPF4_MAGIC => (&["maxpayne3.exe"][..], game_keys::KeyLayout::Rpf4, 0x800),
         rpf::RPF6_MAGIC => (&["rdr.exe"][..], game_keys::KeyLayout::Rpf6, 16),
         rpf::RPF7_MAGIC if header.encryption == rpf::ENCRYPTION_AES => {
             (&["gta5.exe"][..], game_keys::KeyLayout::Rpf7Aes, 16)
@@ -1087,6 +1111,13 @@ fn decrypt_rpf(
                 .get_mut(0x800..)
                 .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
             game_keys::decrypt_archive(body, key, game_keys::KeyLayout::Rpf2);
+            None
+        }
+        rpf::RPF4_MAGIC => {
+            let body = toc
+                .get_mut(0x800..)
+                .ok_or(RpfLoadError::Parse(RpfError::Incomplete))?;
+            game_keys::decrypt_archive(body, key, game_keys::KeyLayout::Rpf4);
             None
         }
         rpf::RPF7_MAGIC => {
@@ -5834,6 +5865,7 @@ impl Shell {
             input: input.clone(),
             error: None,
             texture: None,
+            texture_rename: None,
             _events: events,
         });
         window.focus(&input.focus_handle(cx), cx);
@@ -5857,6 +5889,10 @@ impl Shell {
             self.submit_texture_name(window, cx);
             return;
         }
+        if kind == FilePromptKind::TextureRename {
+            self.submit_texture_rename(window, cx);
+            return;
+        }
         let name = prompt.input.read(cx).value().to_string();
         let target = prompt.target.clone();
         let old_target = target.clone();
@@ -5868,7 +5904,7 @@ impl Shell {
             (FilePromptKind::Rename, Some(target)) => project.rename_entry(&target, &name),
             (FilePromptKind::Rename, None) => return,
             (FilePromptKind::NewFolder, _) => project.create_folder(&parent, &name),
-            (FilePromptKind::TextureName, _) => return,
+            (FilePromptKind::TextureName, _) | (FilePromptKind::TextureRename, _) => return,
         };
         match result {
             Ok(relative) => {
@@ -6037,6 +6073,12 @@ impl Shell {
             DeleteTarget::Archive { archive, entry } => {
                 self.delete_archive_entry(archive, entry, prompt.name, cx);
             }
+            DeleteTarget::Texture {
+                path,
+                id,
+                index,
+                name,
+            } => self.delete_texture_file(path, id, index, name, cx),
         }
     }
 
@@ -6320,23 +6362,34 @@ impl Shell {
         let is_wdr = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("wdr"));
+        let is_wdd = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("wdd"));
         let read = self
             .scheduler
             .submit(Priority::High, Some("headers".into()), move |_cancel| {
-                if !is_wdr {
+                if !is_wdr && !is_wdd {
                     let range =
                         project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)?;
-                    return Ok((range, None));
+                    return Ok((range, None, None));
                 }
                 let probe = project.read_asset_range(&read_path, 0, 0)?;
                 if probe.len > wdr::MAX_WDR_BYTES {
                     let range =
                         project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)?;
-                    return Ok((range, Some(Err("the drawable is too large".to_owned()))));
+                    let model: Option<Result<WdrMetadata, String>> =
+                        is_wdr.then(|| Err("the drawable is too large".to_owned()));
+                    let dictionary: Option<Result<WddMetadata, String>> =
+                        is_wdd.then(|| Err("the drawable is too large".to_owned()));
+                    return Ok((range, model, dictionary));
                 }
                 let range = project.read_asset_range(&read_path, 0, probe.len as usize)?;
-                let model = wdr::parse(&range.bytes).map_err(|error| error.to_string());
-                Ok((range, Some(model)))
+                let model =
+                    is_wdr.then(|| wdr::parse(&range.bytes).map_err(|error| error.to_string()));
+                let dictionary = is_wdd.then(|| {
+                    wdr::parse_dictionary(&range.bytes).map_err(|error| error.to_string())
+                });
+                Ok((range, model, dictionary))
             });
         let cancelled_path = path.clone();
         cx.spawn(async move |this, cx| {
@@ -6369,12 +6422,13 @@ impl Shell {
                     return;
                 }
                 let result = match result {
-                    Ok((range, model)) => Ok(FileHeaders {
+                    Ok((range, model, dictionary)) => Ok(FileHeaders {
                         resource: parse_resource_header(&range.bytes, range.len),
                         dds: texture::parse_dds_header(&range.bytes),
                         rpf: rpf::parse_header(&range.bytes),
                         wtd: wtd::parse_header(&range.bytes),
                         model,
+                        dictionary,
                     }),
                     Err(error) => Err(read_reason(&error)),
                 };
@@ -7052,6 +7106,293 @@ impl Shell {
         self.add_dictionary_textures(DictionaryKind::Wtd, cx);
     }
 
+    pub fn rename_wtd_texture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(surface) = self.wtd.as_ref() else {
+            return;
+        };
+        let Some(dictionary) = surface.dictionary.as_ref() else {
+            return;
+        };
+        let Some(index) = surface.selected else {
+            return;
+        };
+        let Some(texture) = dictionary.textures.get(index) else {
+            return;
+        };
+        let path = surface.path.clone();
+        let id = surface.id;
+        let old_name = texture.name.clone();
+        self.open_texture_rename_prompt(path, id, index, old_name, window, cx);
+    }
+
+    pub fn delete_wtd_texture(&mut self, cx: &mut Context<Self>) {
+        let Some(surface) = self.wtd.as_ref() else {
+            return;
+        };
+        let Some(dictionary) = surface.dictionary.as_ref() else {
+            return;
+        };
+        let Some(index) = surface.selected else {
+            return;
+        };
+        let Some(texture) = dictionary.textures.get(index) else {
+            return;
+        };
+        if dictionary.textures.len() <= 1 {
+            self.feedback = Feedback::error(t("texture.last_texture"));
+            cx.notify();
+            return;
+        }
+        let target = DeleteTarget::Texture {
+            path: surface.path.clone(),
+            id: surface.id,
+            index,
+            name: texture.name.clone(),
+        };
+        self.delete_prompt = Some(DeleteEntryPrompt {
+            target,
+            name: texture.name.clone(),
+            is_dir: false,
+        });
+        self.delete_focus_pending = true;
+        cx.notify();
+    }
+
+    fn open_texture_rename_prompt(
+        &mut self,
+        path: PathBuf,
+        id: u64,
+        index: usize,
+        old_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("texture.name_placeholder")));
+        input.update(cx, |state, cx| state.set_value(&old_name, window, cx));
+        let events = cx.subscribe_in(&input, window, |shell, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => shell.submit_file_prompt(window, cx),
+            InputEvent::Change => {
+                if let Some(prompt) = &mut shell.file_prompt {
+                    prompt.error = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        self.file_prompt = Some(FilePrompt {
+            kind: FilePromptKind::TextureRename,
+            target: Some(path.clone()),
+            parent: PathBuf::new(),
+            input: input.clone(),
+            error: None,
+            texture: None,
+            texture_rename: Some(PendingTextureRename {
+                path,
+                id,
+                index,
+                old_name,
+            }),
+            _events: events,
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        input.update(cx, |state, cx| state.select_all(window, cx));
+        cx.notify();
+    }
+
+    fn submit_texture_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.file_prompt.as_ref() else {
+            return;
+        };
+        let Some(pending) = prompt.texture_rename.clone() else {
+            return;
+        };
+        let name = prompt.input.read(cx).value().trim().to_owned();
+        if name.is_empty()
+            || name.len() > 255
+            || name
+                .chars()
+                .any(|ch| ch == '\0' || ch == '/' || ch == '\\' || ch.is_control())
+        {
+            if let Some(prompt) = &mut self.file_prompt {
+                prompt.error = Some(t("texture.name_invalid"));
+            }
+            cx.notify();
+            return;
+        }
+        let duplicate = self
+            .wtd
+            .as_ref()
+            .filter(|surface| surface.id == pending.id)
+            .and_then(|surface| surface.dictionary.as_ref())
+            .is_some_and(|dictionary| {
+                dictionary
+                    .textures
+                    .iter()
+                    .enumerate()
+                    .any(|(index, texture)| {
+                        index != pending.index && texture.name.eq_ignore_ascii_case(&name)
+                    })
+            });
+        if duplicate {
+            if let Some(prompt) = &mut self.file_prompt {
+                prompt.error = Some(t("texture.name_exists"));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.file_prompt = None;
+        if let Some(surface) = self.wtd.as_ref() {
+            window.focus(&surface.focus, cx);
+        } else {
+            window.focus(&self.list_focus, cx);
+        }
+        let PendingTextureRename {
+            path,
+            id: prompt_id,
+            index,
+            old_name,
+        } = pending;
+        let scheduler = self.scheduler.clone();
+        let job_path = path.clone();
+        let job_project = project.clone();
+        let job_name = name.clone();
+        cx.spawn(async move |this, cx| {
+            let job = scheduler.submit(
+                Priority::Normal,
+                Some("dictionary-rename".into()),
+                move |_cancel| {
+                    let probe = job_project
+                        .read_asset_range(&job_path, 0, 0)
+                        .map_err(|error| error.to_string())?;
+                    if probe.len > wtd::MAX_WTD_BYTES {
+                        return Err("the dictionary is too large".into());
+                    }
+                    let range = job_project
+                        .read_asset_range(&job_path, 0, probe.len as usize)
+                        .map_err(|error| error.to_string())?;
+                    if range.bytes.len() as u64 != probe.len {
+                        return Err("the dictionary changed while replacing".into());
+                    }
+                    let dictionary = wtd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                    if dictionary
+                        .textures
+                        .get(index)
+                        .map(|texture| texture.name.as_str())
+                        != Some(old_name.as_str())
+                    {
+                        return Err("the dictionary changed while replacing".into());
+                    }
+                    let rebuilt = dictionary.rename_texture(index, &job_name)?;
+                    wtd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                    write_dictionary_file(&job_project, &job_path, &rebuilt, true)?;
+                    Ok(())
+                },
+            );
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(()) => {
+                    shell.feedback = Feedback::Text(tf("texture.rename_done", &[("name", &name)]));
+                    if shell
+                        .wtd
+                        .as_ref()
+                        .is_some_and(|surface| surface.id == prompt_id)
+                    {
+                        shell.start_wtd(project, path, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf(
+                        "texture.rename_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn delete_texture_file(
+        &mut self,
+        path: PathBuf,
+        id: u64,
+        index: usize,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let scheduler = self.scheduler.clone();
+        let job_path = path.clone();
+        let job_project = project.clone();
+        let job_name = name.clone();
+        cx.spawn(async move |this, cx| {
+            let job = scheduler.submit(
+                Priority::Normal,
+                Some("dictionary-delete".into()),
+                move |_cancel| {
+                    let probe = job_project
+                        .read_asset_range(&job_path, 0, 0)
+                        .map_err(|error| error.to_string())?;
+                    if probe.len > wtd::MAX_WTD_BYTES {
+                        return Err("the dictionary is too large".into());
+                    }
+                    let range = job_project
+                        .read_asset_range(&job_path, 0, probe.len as usize)
+                        .map_err(|error| error.to_string())?;
+                    if range.bytes.len() as u64 != probe.len {
+                        return Err("the dictionary changed while replacing".into());
+                    }
+                    let dictionary = wtd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                    if dictionary
+                        .textures
+                        .get(index)
+                        .map(|texture| texture.name.as_str())
+                        != Some(job_name.as_str())
+                    {
+                        return Err("the dictionary changed while replacing".into());
+                    }
+                    let rebuilt = dictionary.delete_texture(index)?;
+                    wtd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                    write_dictionary_file(&job_project, &job_path, &rebuilt, true)?;
+                    Ok(())
+                },
+            );
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(()) => {
+                    shell.feedback = Feedback::Text(tf("texture.deleted", &[("name", &name)]));
+                    if shell.wtd.as_ref().is_some_and(|surface| surface.id == id) {
+                        shell.start_wtd(project, path, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf(
+                        "texture.delete_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn add_dictionary_textures(&mut self, kind: DictionaryKind, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
             return;
@@ -7188,6 +7529,7 @@ impl Shell {
                 kind,
                 dds,
             }),
+            texture_rename: None,
             _events: events,
         });
         window.focus(&input.focus_handle(cx), cx);
@@ -10007,6 +10349,153 @@ mod archive_index_tests {
                 .map(|item| (&item.name, &item.levels))
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod real_archive_tests {
+    use super::{
+        CancelToken, KeyCache, PathBuf, Project, encrypt_written_archive, extract_reason,
+        parse_written_archive, prepare_write_source, read_archive, read_archive_range,
+        resolve_extract_spec, rpf, rpf_error_text,
+    };
+    use std::path::Path;
+    use vice_core::Game;
+
+    #[test]
+    fn reads_local_game_archives() {
+        let Some(root) = std::env::var_os("VICE_REAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        for (relative, game, game_folder) in [
+            (
+                "pc/audio/sfx/general.rpf",
+                Game::GtaIv,
+                "Grand Theft Auto IV",
+            ),
+            ("game/act.rpf", Game::Rdr, "Red Dead Redemption"),
+            ("DLCClassicPack.rpf", Game::MaxPayne3, "Max Payne 3"),
+        ] {
+            let source = root.join(game_folder).join(relative);
+            if !source.is_file() {
+                eprintln!("missing {source:?}");
+                continue;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let project = Project::create_for_game(&temp.path().join("p"), game).unwrap();
+            let copied = project.root.join(relative);
+            std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+            std::fs::copy(&source, &copied).unwrap();
+            let mut cache = KeyCache::default();
+            let archive = read_archive(
+                &project,
+                Path::new(relative),
+                Some(&root.join(game_folder)),
+                true,
+                &mut cache,
+                &CancelToken::never(),
+            )
+            .unwrap_or_else(|error| panic!("{relative}: {}", rpf_error_text(error)));
+            assert!(archive.entries.len() > 1);
+
+            let entry = archive
+                .entries
+                .iter()
+                .skip(1)
+                .find(|entry| matches!(entry.kind, rpf::RpfEntryKind::Binary { .. }))
+                .expect("a file entry");
+            let spec = entry.extract_spec().expect("a file extract spec");
+            let spec = resolve_extract_spec(&project, Path::new(relative), None, spec)
+                .unwrap_or_else(|error| panic!("{relative}: {}", extract_reason(error)));
+            let raw = read_archive_range(
+                &project,
+                Path::new(relative),
+                None,
+                spec.offset,
+                spec.stored_size as usize,
+            )
+            .unwrap_or_else(|error| panic!("{relative}: {error}"));
+            let bytes = rpf::prepare_extracted(&spec, &raw, archive.header.version)
+                .unwrap_or_else(|reason| panic!("{relative}: {reason}"));
+            assert_eq!(bytes.len(), spec.output_size as usize);
+            eprintln!(
+                "{relative}: version={:#X} entries={} extracted={} bytes",
+                archive.header.version,
+                archive.entries.len(),
+                bytes.len()
+            );
+        }
+    }
+
+    #[test]
+    fn writes_local_game_archives() {
+        let Some(root) = std::env::var_os("VICE_REAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        for (relative, game, game_folder) in [
+            (
+                "pc/audio/sfx/general.rpf",
+                Game::GtaIv,
+                "Grand Theft Auto IV",
+            ),
+            ("game/act.rpf", Game::Rdr, "Red Dead Redemption"),
+        ] {
+            let source_path = root.join(game_folder).join(relative);
+            if !source_path.is_file() {
+                eprintln!("missing {source_path:?}");
+                continue;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let project = Project::create_for_game(&temp.path().join("p"), game).unwrap();
+            let copied = project.root.join(relative);
+            std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+            std::fs::copy(&source_path, &copied).unwrap();
+            let source = prepare_write_source(
+                &project,
+                &copied,
+                Some(&root.join(game_folder)),
+                true,
+                &CancelToken::never(),
+            )
+            .unwrap_or_else(|reason| panic!("{relative}: {reason}"));
+            let target = source
+                .archive
+                .entries
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, entry)| matches!(entry.kind, rpf::RpfEntryKind::Binary { .. }))
+                .map(|(index, _)| index)
+                .expect("a binary entry");
+            let name = source.archive.entries[target].name.clone();
+            let replacement = b"vice real archive rewrite".to_vec();
+            let rebuilt = project.root.join("rebuilt.rpf");
+            rpf::replace_legacy_entry(
+                &source.source,
+                &rebuilt,
+                &source.archive,
+                target,
+                rpf::LegacyNew::Binary(replacement.clone()),
+            )
+            .unwrap_or_else(|reason| panic!("{relative}: {reason}"));
+            if let Some(key) = &source.key {
+                encrypt_written_archive(&rebuilt, key, source.encryption)
+                    .unwrap_or_else(|reason| panic!("{relative}: {reason}"));
+            }
+            let verified = parse_written_archive(&rebuilt, source.key.as_ref())
+                .unwrap_or_else(|reason| panic!("{relative}: {reason}"));
+            let entry = &verified.entries[target];
+            assert_eq!(entry.name, name);
+            let spec = entry.extract_spec().expect("a rewritten extract spec");
+            let bytes = std::fs::read(&rebuilt).unwrap();
+            let start = spec.offset as usize;
+            let stored = &bytes[start..start + spec.stored_size as usize];
+            let extracted = rpf::prepare_extracted(&spec, stored, verified.header.version).unwrap();
+            assert_eq!(extracted, replacement);
+            eprintln!("{relative}: replaced {name}");
+        }
     }
 }
 

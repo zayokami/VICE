@@ -2824,6 +2824,9 @@ impl Shell {
             FilePromptKind::Rename => (t("fileops.rename_title"), t("fileops.rename_button")),
             FilePromptKind::NewFolder => (t("fileops.new_folder_title"), t("fileops.create")),
             FilePromptKind::TextureName => (t("texture.name_title"), t("texture.add_confirm")),
+            FilePromptKind::TextureRename => {
+                (t("texture.rename_title"), t("texture.rename_confirm"))
+            }
         };
         Some(
             div()
@@ -2940,6 +2943,10 @@ impl Shell {
                 } else {
                     "rpf.delete_body_file"
                 }),
+            ),
+            DeleteTarget::Texture { .. } => (
+                tf("texture.delete_title", &[("name", &prompt.name)]),
+                t("texture.delete_body"),
             ),
         };
         Some(
