@@ -4040,8 +4040,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Reads every `.rpf` in the project in the background and keeps the
-    /// entries that cross-archive search filters.
+    /// Reads every readable `.rpf`/IMG3 `.img` in the project in the background
+    /// and keeps the entries that cross-archive search filters.
     pub fn ensure_archive_index(&mut self, cx: &mut Context<Self>) {
         if self.archive_index.is_some() {
             return;
@@ -4077,11 +4077,10 @@ impl Shell {
                     if entry.kind != EntryKind::File {
                         continue;
                     }
-                    if !entry
-                        .relative
-                        .extension()
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("rpf"))
-                    {
+                    if !entry.relative.extension().is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("rpf")
+                            || extension.eq_ignore_ascii_case("img")
+                    }) {
                         continue;
                     }
                     if cancel.is_cancelled() {

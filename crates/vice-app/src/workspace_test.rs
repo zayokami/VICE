@@ -2292,6 +2292,112 @@ fn conflict_inspector_lists_duplicate_names(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn search_finds_img3_entries_and_opens_the_image(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets_for_game(cx, temp.path(), 1, Game::GtaIv);
+    fs::write(
+        temp.path().join("demo/assets/script.img"),
+        crate::rpf::tests::sample_img3(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.press("ctrl-shift-f", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.input("hello", cx));
+    choose_dropdown(cx, handle, "search-scope", "Everything");
+    cx.run_until_parked();
+
+    let hit = cx.read(|cx| {
+        let shell = shell.read(cx);
+        let search = shell.search.as_ref().expect("open search");
+        search
+            .hits
+            .iter()
+            .position(|hit| {
+                let crate::search::SearchHit::Archive { archive, entry } = hit else {
+                    return false;
+                };
+                let crate::search::ArchiveIndex::Ready(data) =
+                    shell.archive_index.as_ref().expect("archive index")
+                else {
+                    panic!("the archive index should be ready");
+                };
+                let listing = &data.archives[*archive];
+                listing.path == Path::new("assets/script.img")
+                    && listing.entries[*entry].name == "hello.txt"
+            })
+            .expect("the IMG3 hello.txt hit")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.search.as_mut().unwrap().selected = Some(hit);
+            shell.open_search_hit(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the IMG3 opened");
+        let archive = surface.archive.as_ref().expect("the IMG3 parsed");
+        assert_eq!(archive.header.version, crate::rpf::IMG3_MAGIC);
+        let selected = surface.selected.expect("the IMG3 entry is selected");
+        assert_eq!(archive.entries[surface.visible[selected]].name, "hello.txt");
+    });
+}
+
+#[gpui_kit::test]
+fn conflict_inspector_includes_img3_entries(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets_for_game(cx, temp.path(), 1, Game::GtaIv);
+    fs::write(temp.path().join("demo/hello.txt"), b"project").unwrap();
+    fs::write(
+        temp.path().join("demo/assets/script.img"),
+        crate::rpf::tests::sample_img3(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.click("conflicts", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    let row = cx.read(|cx| {
+        let shell = shell.read(cx);
+        let view = shell.conflicts.as_ref().expect("the conflict inspector");
+        let crate::conflicts::ConflictState::Ready(report) = &view.state else {
+            panic!("the conflict report should be ready");
+        };
+        report
+            .rows
+            .iter()
+            .position(|row| {
+                let crate::conflicts::ConflictRow::Location { group, location } = row else {
+                    return false;
+                };
+                let group = &report.groups[*group];
+                let location = &group.locations[*location];
+                group.name == "hello.txt"
+                    && location.archive.as_deref() == Some(Path::new("assets/script.img"))
+            })
+            .expect("the IMG3 conflict location")
+    });
+    view.update(|window, cx| window.click(("conflict-location", row), cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().expect("the IMG3 opened");
+        let archive = surface.archive.as_ref().expect("the IMG3 parsed");
+        assert_eq!(archive.header.version, crate::rpf::IMG3_MAGIC);
+        let selected = surface.lead_entry().expect("the IMG3 entry is selected");
+        assert_eq!(archive.entries[selected].name, "hello.txt");
+    });
+}
+
+#[gpui_kit::test]
 fn conflict_inspector_opens_nested_archive_locations(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

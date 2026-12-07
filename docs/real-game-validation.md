@@ -70,6 +70,7 @@ check does not require game files.
   detection, and file data uses 2048-byte sectors. VICE decrypts the header and
   table, builds a synthetic root, and exposes the flat file list through the
   archive surface.
+- IMG3 entries are included in project search and the conflict inspector.
 - IMG3 is read-only; writing is not implemented.
 
 ## Still unvalidated
