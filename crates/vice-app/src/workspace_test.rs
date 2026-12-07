@@ -1207,6 +1207,25 @@ fn selecting_a_wdr_shows_its_drawable_metadata(cx: &mut TestAppContext) {
         assert_eq!(model.textures, vec!["wall".to_owned()]);
         assert_eq!((model.vertices, model.indices, model.faces), (4, 6, 2));
     });
+
+    view.update(|window, cx| window.click("model-preview", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("model-view").is_some());
+    cx.read(|cx| {
+        let preview = shell
+            .read(cx)
+            .model_preview
+            .as_ref()
+            .expect("the model preview should be open");
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert!(preview.image.is_some());
+        let mesh = preview.mesh.as_ref().expect("the decoded mesh");
+        assert_eq!(mesh.positions.len(), 4);
+        assert_eq!(mesh.triangles.len(), 2);
+    });
+    view.update(|window, cx| window.click("model-close", cx));
+    assert!(cx.read(|cx| shell.read(cx).model_preview.is_none()));
 }
 
 #[gpui_kit::test]
@@ -1456,6 +1475,28 @@ fn archive_shows_drawable_metadata_for_wdr_entries(cx: &mut TestAppContext) {
         assert_eq!(drawable.textures, vec!["wall".to_owned()]);
     });
     assert!(view.debug_bounds("rpf-model").is_some());
+
+    view.update(|window, cx| window.click("rpf-preview-model", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("model-view").is_some());
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(
+            shell.rpf.is_some(),
+            "the archive should stay behind the preview"
+        );
+        let preview = shell.model_preview.as_ref().expect("the model preview");
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert!(preview.image.is_some());
+        assert!(preview.source.ends_with("model.wdr"));
+    });
+    view.update(|window, cx| window.click("model-close", cx));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.model_preview.is_none());
+        assert!(shell.rpf.is_some());
+    });
 }
 
 #[gpui_kit::test]

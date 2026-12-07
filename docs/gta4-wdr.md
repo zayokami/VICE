@@ -1,9 +1,11 @@
 # GTA IV WDR (drawable) format notes
 
-Researched 2026-12-06 for VICE's metadata reader. Layouts come from the
-LibertyFlux GTA IV model reader and are cross-checked against the RSC5 format
-notes used for WTD resources. No game archive was downloaded; VICE validates
-the parser with a hand-built fixture that follows the documented layout.
+Researched 2026-12-06 for VICE's metadata reader and extended on 2026-12-07
+with geometry decoding. Layouts come from the LibertyFlux GTA IV model reader
+and are cross-checked against the RSC5 format notes used for WTD resources.
+VICE validates the parser with a hand-built fixture, and all 180 `.wdr` files
+in `pc/data/maps/east/bronx_w2.img` from a local GTA IV install decode to
+non-empty, finite meshes.
 
 ## Container
 
@@ -69,13 +71,56 @@ reader as a standalone WDR and contributes to the dictionary totals.
 
 ## Models and geometries
 
+- LOD slot 0 is the highest detail. The mesh reader uses the first non-null
+  LOD that produces triangles; other LODs are not overlaid in the preview.
 - Each LOD collection item is a model.
 - Model `+4` is a geometry pointer collection.
-- Geometry fields: index count `+44`, face count `+48`, vertex count `+52`,
-  primitive `+54` (D3D9 point through triangle fan), stride `+60`.
-- VICE reads metadata only. Vertex and index buffers, matrix palettes, bounds
-  per geometry, skeletons, embedded dictionaries, and rendering are not
-  decoded yet.
+- Geometry fields: vertex-buffer pointer `+12`, index-buffer pointer `+28`,
+  index count `+44`, face count `+48`, vertex count `+52`, primitive `+54`
+  (D3D9 point through triangle fan), stride `+60`, matrix-palette count `+62`.
+- Vertex buffer: vertex count `u16` at `+4`, graphics pointer at `+8`, stride
+  `u32` at `+12`, vertex-declaration system pointer at `+16`.
+- Index buffer: index count `u32` at `+4`, graphics pointer at `+8`, then
+  `u16` indices.
+- Graphics pointers use top nibble `6`; their low 28 bits are an offset from
+  the start of the graphics section. System pointers use nibble `5`.
+
+### Vertex declaration
+
+The 16-byte declaration stores a usage mask `u32` at `+0`, a `u16` stride at
+`+4`, two bytes at `+6`/`+7`, and sixteen 4-bit type nibbles packed in a `u64`
+at `+8`.
+
+- Slots: 0 Position, 1 BlendWeight, 2 BlendIndices, 3 Normal, 4/5 Color,
+  6–13 TexCoord0–7, 14 Tangent, 15 Binormal.
+- Types: 0–3 `F16x1`–`F16x4`, 4–7 `F32x1`–`F32x4`, 8 `UByte4`, 9 `Color`
+  (BGRA), 10 `Dec3N` (10-10-10-2 signed normalized).
+- Elements are tightly packed in slot order, so Position starts at byte 0.
+  The reader validates the declared stride against the summed element sizes.
+
+### Triangles
+
+Primitive 3 is a triangle list, 4 a triangle strip with alternating winding,
+and 5 a triangle fan. Degenerate triangles are dropped, indices are checked
+against the vertex count, and one mesh holds at most 2,000,000 vertices and
+4,000,000 triangles.
+
+## Model preview
+
+**Preview Model** is available for a selected `.wdr` and from a `.wdr` entry
+inside an archive. The highest-detail mesh is decoded in a background job and
+rendered by VICE's own software rasterizer: orbit with a left drag, zoom with
+the wheel, and reset with **R** or the toolbar button. A lower-left XYZ
+orientation gizmo rotates with the camera and labels its red X, green Y, and
+blue Z arrows. The viewport also draws the model-space world axes through the
+origin and a ground grid at Z=0, with 1/2/5 decimal cell sizes adapted to the
+model radius and zoom. Grid and axes are clipped to the viewport, depth-tested
+against the mesh, and drawn without depth writes, so geometry occludes them
+without z-fighting on coplanar faces. The viewport is
+orthographic, centers and scales the mesh from its bounds, renders both faces
+with flat directional shading, and uses 2× supersampling. Textures, normals,
+skin weights, matrix palettes, skeleton poses, and per-model transforms are
+not applied, so the preview shows the geometry's bind-pose model space.
 
 ## VICE scope
 
@@ -86,14 +131,14 @@ Implemented for `.wdr` and `.wdd` files:
 - Shader names/effects and unique texture references.
 - Geometry, vertex, index, and face totals.
 - Drawable dictionaries: hash-named entries and aggregate totals.
+- Highest-detail triangle meshes and an interactive model viewport.
 
 Not implemented:
 
-- Model preview or vertex/index decoding.
+- Textures, normals, blend weights, matrix palettes, or skeleton animation.
 - LZX or encrypted bodies.
 - External GTA IV hash-to-name resolution.
 - `.wft` fragments.
-- Validation against a real GTA IV game file.
 
 The parser is deliberately strict about pointers, counts, and bounds. A
 corrupt or unsupported file reports a short reason instead of guessing.

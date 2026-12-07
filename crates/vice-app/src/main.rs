@@ -14,6 +14,7 @@ mod hashgen;
 mod heat;
 mod hex;
 mod i18n;
+mod model_view;
 mod motion;
 mod new_project;
 mod rdr;

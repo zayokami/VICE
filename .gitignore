@@ -1,4 +1,5 @@
 /target/
 /.local/
+/coverage/
 CLAUDE.md
 AGENTS.md

@@ -75,6 +75,11 @@ check does not require game files.
 - `pc/data/maps/east/bronx_w2.img` produced real WDR and WDD metadata:
   drawables such as `blockbarrier.wdr` (1 model, 2 shaders, 2 textures) and
   dictionaries such as `slod_wii2_grp.wdd` (80 drawables).
+- All 180 `.wdr` entries in that image now decode through `parse_mesh`; every
+  mesh has finite vertices and at least one triangle. The largest sampled mesh
+  had 6,458 vertices and 5,636 triangles. The samples cover vertex buffers,
+  declarations, and triangle lists/strips through the same reader the model
+  preview uses.
 - IMG3 stores the first 16 header bytes and the 16-byte row table encrypted
   with the same GTA IV key; bytes 16–17 (`u16` row width = 16) stay clear for
   detection, and file data uses 2048-byte sectors. VICE decrypts the header and
@@ -98,8 +103,9 @@ check does not require game files.
 
 - IMG3 rewrites were not launched in the game; only structural reparse and
   extraction were checked.
-- WDR geometry data, model preview, and IMG3 files beyond the sampled WTD/WDR/WDD
-  resources are not exercised yet.
+- WDR textures, normals, skinning, and per-model transforms are not applied in
+  the preview; only bind-pose geometry is rendered. IMG3 files beyond the
+  sampled WTD/WDR/WDD resources are not exercised yet.
 - RDR resource bodies other than `.wat` ActionTrees are decompressed for size
   but their type-specific fields are not decoded.
 - Legacy RPF writers were verified only by decrypt -> rewrite -> re-encrypt ->

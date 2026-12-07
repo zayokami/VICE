@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: Windows strict checks and coverage
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add rustfmt clippy llvm-tools-preview
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          $env:TEMP = Join-Path $env:GITHUB_WORKSPACE '.local\tmp'
+          $env:TMP = $env:TEMP
+          New-Item -ItemType Directory -Force $env:TEMP | Out-Null
+          cargo test --workspace --all-features --locked -- --include-ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release executable
+        run: cargo build --release --locked -p vice-app
+
+      - name: Run instrumented coverage tests
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/vice-coverage-target
+        run: |
+          $env:TEMP = Join-Path $env:GITHUB_WORKSPACE '.local\tmp'
+          $env:TMP = $env:TEMP
+          New-Item -ItemType Directory -Force $env:TEMP | Out-Null
+          cargo llvm-cov --workspace --all-features --locked --no-fail-fast --no-report -- --include-ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Write coverage reports
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/vice-coverage-target
+        run: |
+          New-Item -ItemType Directory -Force coverage | Out-Null
+          cargo llvm-cov report --ignore-filename-regex 'workspace_test\.rs$' --lcov --output-path coverage/lcov.info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo llvm-cov report --ignore-filename-regex 'workspace_test\.rs$' --html --output-dir coverage/html
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo llvm-cov report --ignore-filename-regex 'workspace_test\.rs$' | Tee-Object -FilePath coverage/summary.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Enforce coverage floor
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/vice-coverage-target
+        run: cargo llvm-cov report --ignore-filename-regex 'workspace_test\.rs$' --fail-under-lines 80 --fail-under-functions 75 --fail-under-regions 78
+
+      - name: Publish coverage summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path coverage/summary.txt) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '## Coverage (excluding workspace_test.rs)'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+            Get-Content coverage/summary.txt | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+          }
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-windows
+          path: coverage
+          if-no-files-found: warn
+          retention-days: 14

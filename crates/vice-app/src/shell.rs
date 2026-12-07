@@ -9,6 +9,7 @@ use crate::hashgen::{Algorithm as HashAlgorithm, Format as HashFormat, HashGener
 use crate::heat;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
+use crate::model_view::ModelPreview;
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
 use crate::rdr::{self, RdrBody};
 use crate::recovery;
@@ -1520,6 +1521,9 @@ pub struct Shell {
     pub headers: Option<HeaderState>,
     pub texture_preview: Option<TexturePreview>,
     texture_request: u64,
+    /// The software-rendered WDR viewport.
+    pub model_preview: Option<ModelPreview>,
+    model_preview_request: u64,
     pub ytd: Option<YtdSurface>,
     ytd_request: u64,
     pub new_project: Option<NewProjectDialog>,
@@ -2670,6 +2674,8 @@ impl Shell {
         self.scheduler.cancel_prefix("ytd-");
         self.scheduler.cancel_prefix("wtd-");
         self.scheduler.cancel_prefix("texture-decode:");
+        self.scheduler.cancel_prefix("model-preview:");
+        self.model_preview = None;
         self.scheduler.cancel_prefix("report-");
         self.scheduler.cancel_prefix("hex:");
         self.scheduler.cancel_prefix("text-open:");
@@ -2835,6 +2841,8 @@ impl Shell {
             headers: None,
             texture_preview: None,
             texture_request: 0,
+            model_preview: None,
+            model_preview_request: 0,
             ytd: None,
             ytd_request: 0,
             new_project: None,
@@ -6846,6 +6854,239 @@ impl Shell {
         self.texture_preview = None;
         window.focus(&self.list_focus, cx);
         cx.notify();
+    }
+
+    /// Opens the software-rendered model viewport for the selected `.wdr`.
+    pub fn open_model_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .browser
+            .selection()
+            .filter(|entry| entry.kind == EntryKind::File)
+        else {
+            return;
+        };
+        if !entry
+            .relative
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("wdr"))
+        {
+            return;
+        }
+        let path = entry.relative.clone();
+        let source = path.display().to_string();
+        let too_large = entry.bytes.is_some_and(|bytes| bytes > wdr::MAX_WDR_BYTES);
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.conflicts = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.wtd = None;
+        self.texture_preview = None;
+        self.compact_pane = CompactPane::Content;
+        let load_path = path.clone();
+        self.start_model_preview(
+            source,
+            too_large.then(|| t("model.too_large")),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                let probe = project
+                    .read_asset_range(&load_path, 0, 0)
+                    .map_err(|error| read_reason(&error))?;
+                if probe.len > wdr::MAX_WDR_BYTES {
+                    return Err("the drawable is too large".to_owned());
+                }
+                let range = project
+                    .read_asset_range(&load_path, 0, probe.len as usize)
+                    .map_err(|error| read_reason(&error))?;
+                wdr::parse_mesh(&range.bytes).map_err(|error| error.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the model viewport for a `.wdr` inside the archive surface. The
+    /// archive stays loaded behind the viewport, so closing it returns there.
+    pub fn preview_archive_model(
+        &mut self,
+        entry_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(surface) = self.rpf.as_ref() else {
+            return;
+        };
+        let Some(archive) = surface.archive.as_ref() else {
+            return;
+        };
+        let Some(entry) = archive.entries.get(entry_index) else {
+            return;
+        };
+        if entry.is_dir() || !entry.name.to_ascii_lowercase().ends_with(".wdr") {
+            return;
+        }
+        let source = format!("{} / {}", surface.path.display(), entry.name);
+        let error = match entry.extract_spec() {
+            None => Some(t("rpf.model_unsupported")),
+            Some(spec) if spec.encrypted => Some(t("rpf.model_unsupported")),
+            Some(spec)
+                if u64::from(spec.stored_size) > wdr::MAX_WDR_BYTES
+                    || u64::from(spec.output_size) > wdr::MAX_WDR_BYTES =>
+            {
+                Some(t("model.too_large"))
+            }
+            Some(_) => None,
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let source_path = surface.path.clone();
+        let source_bytes = surface.source_bytes.clone();
+        let version = archive.header.version;
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.conflicts = None;
+        self.ytd = None;
+        self.wtd = None;
+        self.texture_preview = None;
+        self.compact_pane = CompactPane::Content;
+        if let Some(error) = error {
+            self.start_model_preview(source, Some(error), move |_| unreachable!(), window, cx);
+            return;
+        }
+        let spec = entry.extract_spec().expect("the entry has an extract spec");
+        self.start_model_preview(
+            source,
+            None,
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                let spec =
+                    resolve_extract_spec(&project, &source_path, source_bytes.as_ref(), spec)
+                        .map_err(extract_reason)?;
+                let raw = read_archive_range(
+                    &project,
+                    &source_path,
+                    source_bytes.as_ref(),
+                    spec.offset,
+                    spec.stored_size as usize,
+                )
+                .map_err(|error| error.to_string())?;
+                if raw.len() < spec.stored_size as usize {
+                    return Err("the entry data is incomplete".to_owned());
+                }
+                let bytes = rpf::prepare_extracted(&spec, &raw, version)?;
+                wdr::parse_mesh(&bytes).map_err(|error| error.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn start_model_preview(
+        &mut self,
+        source: String,
+        error: Option<String>,
+        loader: impl FnOnce(CancelToken) -> Result<wdr::WdrMesh, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_surface_jobs();
+        self.model_preview_request += 1;
+        let id = self.model_preview_request;
+        let focus = cx.focus_handle().tab_stop(true);
+        let mut preview = ModelPreview::new(id, source, focus.clone());
+        preview.error = error;
+        let loading = preview.error.is_none();
+        self.model_preview = Some(preview);
+        window.focus(&focus, cx);
+        cx.notify();
+        if !loading {
+            return;
+        }
+        let job = self.scheduler.submit(
+            Priority::Normal,
+            Some(format!("model-preview:{id}")),
+            loader,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |shell, cx| {
+                let Some(preview) = shell
+                    .model_preview
+                    .as_mut()
+                    .filter(|preview| preview.id == id)
+                else {
+                    return;
+                };
+                match result {
+                    Ok(Ok(mesh)) => {
+                        if !preview.install(mesh) && preview.mesh.is_none() {
+                            preview.error = Some(t("model.empty"));
+                        }
+                    }
+                    Ok(Err(reason)) => {
+                        preview.error = Some(tf("model.failed", &[("reason", &reason)]));
+                    }
+                    Err(_) => preview.error = Some(t("error.cancelled")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_model_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scheduler.cancel_prefix("model-preview:");
+        self.model_preview = None;
+        if let Some(surface) = &self.rpf {
+            window.focus(&surface.focus, cx);
+        } else {
+            window.focus(&self.list_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn reset_model_view(&mut self, cx: &mut Context<Self>) {
+        if self
+            .model_preview
+            .as_mut()
+            .is_some_and(ModelPreview::reset_view)
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn orbit_model(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        if self
+            .model_preview
+            .as_mut()
+            .is_some_and(|preview| preview.orbit(dx, dy))
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn zoom_model(&mut self, steps: f32, cx: &mut Context<Self>) {
+        if self
+            .model_preview
+            .as_mut()
+            .is_some_and(|preview| preview.zoom_by(steps))
+        {
+            cx.notify();
+        }
     }
 
     /// Converts the selected DDS into a YTD or WTD beside it, depending on the
@@ -11247,17 +11488,48 @@ mod real_archive_tests {
                 eprintln!("  {}: {} drawables", entry.name, dictionary.entries.len());
                 dictionaries += 1;
             } else {
-                if drawables >= 2 {
-                    continue;
-                }
                 let drawable = crate::wdr::parse(&bytes)
                     .unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+                let mesh = crate::wdr::parse_mesh(&bytes)
+                    .unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+                assert!(!mesh.is_empty(), "{} decoded no triangles", entry.name);
+                assert!(
+                    mesh.positions
+                        .iter()
+                        .all(|position| { position.iter().all(|value| value.is_finite()) })
+                );
+                if drawables == 0 {
+                    let image = crate::model_view::render(
+                        &mesh,
+                        &crate::model_view::OrbitCamera::default(),
+                    );
+                    let width = image.width as usize;
+                    let height = image.height as usize;
+                    let lit = image
+                        .pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, pixel)| {
+                            let (x, y) = (index % width, index / width);
+                            let in_gizmo = x < width / 3 && y >= height * 2 / 3;
+                            !in_gizmo
+                                && pixel[0] > 100
+                                && pixel[0] > pixel[1].saturating_add(15)
+                                && pixel[0] > pixel[2].saturating_add(30)
+                        })
+                        .count();
+                    assert!(lit > 1_000, "{} rendered no model pixels", entry.name);
+                }
                 eprintln!(
-                    "  {}: {} models, {} shaders, {} textures",
+                    "  {}: {} models, {} shaders, {} textures, {} vertices, {} triangles",
                     entry.name,
                     drawable.models,
                     drawable.shaders.len(),
-                    drawable.textures.len()
+                    drawable.textures.len(),
+                    mesh.positions.len(),
+                    mesh.triangles.len()
                 );
                 drawables += 1;
             }

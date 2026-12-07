@@ -5,6 +5,7 @@ use crate::{
     hashgen::{Algorithm as HashAlgorithm, Format as HashFormat},
     hex::{self, ROW_BYTES, Signature},
     i18n::{t, tf},
+    model_view,
     report::CompareStatus,
     rpf,
     search::{ArchiveIndex, SearchHit, SearchIndex, SearchScope},
@@ -2892,6 +2893,21 @@ impl Shell {
                         .px(px(8.)),
                     );
                 }
+                if entry.name.to_ascii_lowercase().ends_with(".wdr") {
+                    panel = panel.child(
+                        action(
+                            "rpf-preview-model",
+                            t("rpf.preview_model"),
+                            cx,
+                            move |shell, window, cx| {
+                                shell.preview_archive_model(entry_index, window, cx)
+                            },
+                        )
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.)),
+                    );
+                }
                 let replaceable = surface.source_bytes.is_none()
                     && archive.is_some_and(|archive| rpf::is_writable(&archive.header))
                     && matches!(
@@ -4058,6 +4074,197 @@ impl Shell {
             )
     }
 
+    fn model_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
+        let Some(view) = &self.model_preview else {
+            return div();
+        };
+        let summary = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(28.))
+            .px(px(size::PANE_X))
+            .border_b_1()
+            .border_color(ink.line)
+            .text_size(px(size::META))
+            .text_color(ink.quiet)
+            .child(
+                div()
+                    .id("model-summary")
+                    .role(Role::Status)
+                    .child(match &view.mesh {
+                        Some(mesh) => tf(
+                            "model.summary",
+                            &[
+                                ("vertices", &mesh.positions.len().to_string()),
+                                ("triangles", &mesh.triangles.len().to_string()),
+                            ],
+                        ),
+                        None if view.error.is_some() => String::new(),
+                        None => t("model.reading").to_owned(),
+                    }),
+            )
+            .when(view.image.is_some(), |row| {
+                row.child(meta(t("model.orbit_hint")))
+                    .child(meta(t("model.zoom_hint")))
+            });
+        let body = if let Some(image) = &view.image {
+            div()
+                .id("model-image")
+                .flex_1()
+                .min_h_0()
+                .p(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, event: &MouseDownEvent, window, cx| {
+                        if let Some(view) = shell.model_preview.as_mut() {
+                            view.dragging = true;
+                            view.last_pointer = Some(event.position);
+                            window.focus(&view.focus, cx);
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, _, cx| {
+                        if let Some(view) = shell.model_preview.as_mut() {
+                            view.dragging = false;
+                            view.last_pointer = None;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, _, _| {
+                        if let Some(view) = shell.model_preview.as_mut() {
+                            view.dragging = false;
+                            view.last_pointer = None;
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
+                    let Some(view) = shell.model_preview.as_mut() else {
+                        return;
+                    };
+                    let last = view.last_pointer.replace(event.position);
+                    if !view.dragging || !event.dragging() {
+                        return;
+                    }
+                    let Some(last) = last else {
+                        return;
+                    };
+                    let delta = event.position - last;
+                    shell.orbit_model(f32::from(delta.x), f32::from(delta.y), cx);
+                }))
+                .on_scroll(cx.listener(|shell, event: &ScrollEvent, _, cx| {
+                    let steps = match event.delta {
+                        ScrollDelta::Lines(point) => point.y,
+                        ScrollDelta::Pixels(point) => f32::from(point.y) / 24.0,
+                    };
+                    if steps != 0.0 {
+                        shell.zoom_model(steps, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    img(image.clone())
+                        .object_fit(ObjectFit::Contain)
+                        .w_full()
+                        .h_full()
+                        .max_w(px(model_view::VIEW_WIDTH as f32))
+                        .max_h(px(model_view::VIEW_HEIGHT as f32)),
+                )
+                .into_any_element()
+        } else if let Some(error) = &view.error {
+            notice(ink)
+                .child(
+                    div()
+                        .id("model-error")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_color(ink.error)
+                        .child(icon(IconName::CircleAlert, size::ICON, ink.error).mt(px(2.)))
+                        .child(div().min_w_0().child(error.clone())),
+                )
+                .into_any_element()
+        } else {
+            notice(ink)
+                .text_color(ink.quiet)
+                .child(t("model.reading"))
+                .into_any_element()
+        };
+        panel(ink)
+            .bg(ink.canvas)
+            .debug_selector(|| "model-view".into())
+            .child(
+                bar(ink)
+                    .on_action(cx.listener(|shell, _: &Escape, window, cx| {
+                        shell.close_model_preview(window, cx)
+                    }))
+                    .child(icon(IconName::Cuboid, size::ICON, ink.quiet))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink.text)
+                            .child(t("model.title")),
+                    )
+                    .child(meta(view.source.clone()).flex_1().min_w_0().truncate())
+                    .child(utility(
+                        "model-reset",
+                        IconName::RotateCcw,
+                        t("model.reset"),
+                        cx,
+                        |shell, _, cx| shell.reset_model_view(cx),
+                    ))
+                    .child(utility(
+                        "model-close",
+                        IconName::Close,
+                        t("model.close"),
+                        cx,
+                        |shell, window, cx| shell.close_model_preview(window, cx),
+                    )),
+            )
+            .child(summary)
+            .child(
+                div()
+                    .id("model-focus")
+                    .test_support()
+                    .role(Role::Image)
+                    .aria_label(t("model.title"))
+                    .track_focus(&view.focus)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(ink.canvas)
+                    .focus_visible(move |style| style.border_color(ink.focus))
+                    .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                        let modifiers = event.keystroke.modifiers;
+                        match event.keystroke.key.as_str() {
+                            "escape" => shell.close_model_preview(window, cx),
+                            "r" | "0"
+                                if !modifiers.control && !modifiers.alt && !modifiers.platform =>
+                            {
+                                shell.reset_model_view(cx)
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(body),
+            )
+    }
+
     fn texture_view(&self, ink: Ink, cx: &Context<Self>) -> Div {
         let Some(view) = &self.texture_preview else {
             return div();
@@ -4948,7 +5155,7 @@ impl Shell {
     }
 
     /// GTA IV `.wdr` metadata, when the selected file parsed as a drawable.
-    fn model_section(&self, ink: Ink) -> Option<Div> {
+    fn model_section(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
         let state = self.headers.as_ref()?;
         let headers = state.result.as_ref()?.as_ref().ok()?;
         let model = headers.model.as_ref()?;
@@ -4960,6 +5167,17 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
+                    .child(
+                        action(
+                            "model-preview",
+                            t("model.preview"),
+                            cx,
+                            |shell, window, cx| shell.open_model_preview(window, cx),
+                        )
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.)),
+                    )
                     .child(field(
                         "model-format",
                         t("props.model_format"),
@@ -5874,7 +6092,7 @@ impl Shell {
                         )
                         .children(self.ytd_section(ink, cx))
                         .children(self.wtd_section(ink, cx))
-                        .children(self.model_section(ink))
+                        .children(self.model_section(ink, cx))
                         .children(self.dictionary_section(ink))
                         .children(self.archive_section(ink, cx))
                         .children(self.resource_section(ink))
@@ -6069,6 +6287,9 @@ impl Shell {
         let (surface, content) = match (&self.editor, self.show_editor) {
             (Some(editor), true) if editor.read(cx).has_tabs() => {
                 ("centre-editor", editor.clone().into_any_element())
+            }
+            _ if self.model_preview.is_some() => {
+                ("centre-model", self.model_view(ink, cx).into_any_element())
             }
             _ if self.wtd.is_some() => ("centre-wtd", self.wtd_view(ink, cx).into_any_element()),
             _ if self.rpf.is_some() => ("centre-rpf", self.rpf_view(ink, cx).into_any_element()),
