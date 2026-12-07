@@ -16,6 +16,7 @@ mod hex;
 mod i18n;
 mod motion;
 mod new_project;
+mod rdr;
 mod recovery;
 mod report;
 mod rpf;

@@ -1122,6 +1122,39 @@ fn selecting_an_rsc5_resource_shows_its_header_in_properties(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn selecting_an_rdr_resource_shows_its_header(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, _shell) = open_assets(cx, temp.path(), 1);
+    let body = crate::rdr::tests::sample_action_tree_body();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RSC\x05");
+    bytes.extend_from_slice(&0x1FB7_D21Eu32.to_le_bytes());
+    bytes.extend_from_slice(&0xC000_0818u32.to_le_bytes());
+    bytes.extend_from_slice(&crate::rdr::tests::zstd_frame(&body));
+    fs::write(temp.path().join("demo/assets/hawk.wat"), bytes).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/hawk.wat").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("resource-section").is_some());
+    let format = view.update(|window, _| window.find("resource-format").label().map(str::to_owned));
+    assert_eq!(format, Some("RSC5 (RDR)".into()));
+    let resource_type =
+        view.update(|window, _| window.find("resource-type").label().map(str::to_owned));
+    assert_eq!(resource_type, Some("0x1FB7D21E".into()));
+    let root = view.update(|window, _| window.find("resource-rdr-root").label().map(str::to_owned));
+    assert_eq!(root, Some("Bank (3)".into()));
+    let name = view.update(|window, _| window.find("resource-rdr-name").label().map(str::to_owned));
+    assert_eq!(name, Some("0x53622F77".into()));
+}
+
+#[gpui_kit::test]
 fn selecting_a_wdr_shows_its_drawable_metadata(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

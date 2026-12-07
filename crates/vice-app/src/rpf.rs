@@ -22,8 +22,6 @@ pub const RPF9_MAGIC: u32 = 0x5250_4639;
 /// "IMG3", the GTA IV image archive magic.
 pub const IMG3_MAGIC: u32 = 0xA94E_2A52;
 pub const IMG3_HEADER_BYTES: usize = 20;
-/// Rewrites are assembled in memory, so very large images are refused.
-const MAX_IMG3_REWRITE_BYTES: u64 = 1024 * 1024 * 1024;
 const IMG3_ROW_BYTES: usize = 16;
 const IMG3_RESOURCE: u16 = 0x2000;
 const IMG3_OLD_RESOURCE: u16 = 0x4000;
@@ -33,7 +31,7 @@ const IMG3_PADDING: u16 = 0x7FF;
 pub const MAX_RPF6_NAMES: u64 = 8 * 1024 * 1024;
 const DIRECTORY_TAG: u32 = 0x7FFF_FF00;
 const RSC7_MAGIC: u32 = 0x3743_5352;
-pub const MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// A resource FileSize of `0xFFFFFF` means the real stored size lives in the
 /// entry's 16-byte prefix instead of the table of contents.
 const RESOURCE_EXTENDED_SIZE: u32 = 0x00FF_FFFF;
@@ -44,10 +42,10 @@ const ENCRYPTION_OPEN: u32 = 0x4E45_504F;
 pub const ENCRYPTION_AES: u32 = 0x0FFF_FFF9;
 pub const ENCRYPTION_NG: u32 = 0x0FEF_FFFF;
 /// Caps for malformed tables; real archives stay far below these.
-const MAX_ENTRIES: u32 = 1_000_000;
-const MAX_NAMES: u32 = 64 * 1024 * 1024;
+const MAX_ENTRIES: u32 = 4_000_000;
+const MAX_NAMES: u32 = 256 * 1024 * 1024;
 /// The header, entries, and names blob a browser reads at once.
-pub const MAX_TOC_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_TOC_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RpfHeader {
@@ -891,9 +889,27 @@ pub enum Img3Edit {
     },
 }
 
+enum Img3Data {
+    /// Bytes already stored in the source image.
+    Original {
+        offset: u64,
+        stored: u32,
+    },
+    New(Vec<u8>),
+}
+
+impl Img3Data {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Original { stored, .. } => u64::from(*stored),
+            Self::New(bytes) => bytes.len() as u64,
+        }
+    }
+}
+
 struct Img3File {
     name: String,
-    bytes: Vec<u8>,
+    data: Img3Data,
     resource: bool,
     system: u32,
     graphics: u32,
@@ -907,7 +923,7 @@ pub fn edit_img3(
     archive: &RpfArchive,
     edit: Img3Edit,
 ) -> Result<(), String> {
-    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 
     let mut files: Vec<Img3File> = Vec::with_capacity(archive.entries.len());
     let (replace, add, delete) = match edit {
@@ -934,56 +950,48 @@ pub fn edit_img3(
         return Err("the entry index is out of range".into());
     }
 
-    let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
-    let mut total = 0u64;
     for (index, entry) in archive.entries.iter().enumerate().skip(1) {
         if delete == Some(index) {
             continue;
         }
-        let (bytes, resource, system, graphics) = if let Some((target, bytes, resource)) = &replace
+        let (data, resource, system, graphics) = if let Some((target, bytes, resource)) = &replace
             && *target == index
         {
-            let (bytes, resource, system, mut graphics) = resource_flags(bytes, *resource)?;
-            total = total.saturating_add(bytes.len() as u64);
-            if total > MAX_IMG3_REWRITE_BYTES {
-                return Err("the IMG3 is too large to rewrite".into());
-            }
+            let (bytes, resource, system, mut graphics) = resource_flags(bytes.clone(), *resource)?;
             if resource && let RpfEntryKind::Resource { graphics_flags, .. } = entry.kind {
                 graphics = graphics_flags;
             }
-            (bytes, resource, system, graphics)
+            (Img3Data::New(bytes), resource, system, graphics)
         } else {
             let spec = entry
                 .extract_spec()
                 .ok_or_else(|| "an entry has no extractable data".to_owned())?;
-            total = total.saturating_add(u64::from(spec.stored_size));
-            if total > MAX_IMG3_REWRITE_BYTES {
-                return Err("the IMG3 is too large to rewrite".into());
-            }
             if spec.stored_size as u64 > MAX_EXTRACT_BYTES {
                 return Err("an entry is too large".into());
             }
-            let mut bytes = vec![0u8; spec.stored_size as usize];
-            source_file
-                .seek(SeekFrom::Start(spec.offset))
-                .map_err(|error| error.to_string())?;
-            source_file
-                .read_exact(&mut bytes)
-                .map_err(|error| error.to_string())?;
-            if let RpfEntryKind::Resource {
+            let (resource, system, graphics) = if let RpfEntryKind::Resource {
                 system_flags,
                 graphics_flags,
                 ..
             } = entry.kind
             {
-                (bytes, true, system_flags, graphics_flags)
+                (true, system_flags, graphics_flags)
             } else {
-                (bytes, false, 0, 0)
-            }
+                (false, 0, 0)
+            };
+            (
+                Img3Data::Original {
+                    offset: spec.offset,
+                    stored: spec.stored_size,
+                },
+                resource,
+                system,
+                graphics,
+            )
         };
         files.push(Img3File {
             name: entry.name.clone(),
-            bytes,
+            data,
             resource,
             system,
             graphics,
@@ -1006,14 +1014,10 @@ pub fn edit_img3(
         {
             return Err("a file with this name already exists".into());
         }
-        let (bytes, resource, system, graphics) = resource_flags(&bytes, resource)?;
-        total = total.saturating_add(bytes.len() as u64);
-        if total > MAX_IMG3_REWRITE_BYTES {
-            return Err("the IMG3 is too large to rewrite".into());
-        }
+        let (bytes, resource, system, graphics) = resource_flags(bytes, resource)?;
         files.push(Img3File {
             name,
-            bytes,
+            data: Img3Data::New(bytes),
             resource,
             system,
             graphics,
@@ -1048,25 +1052,28 @@ pub fn edit_img3(
     let first_sector = data_start / 2048;
 
     let mut rows = vec![0u8; rows_len];
-    let mut data = Vec::new();
+    let mut data_len = 0u64;
     for (index, file) in files.iter().enumerate() {
-        let sectors = file.bytes.len().div_ceil(2048);
+        let length = file.data.len();
+        let sectors = usize::try_from(length.div_ceil(2048))
+            .map_err(|_| "a file is too large for IMG3".to_owned())?;
         if sectors > u16::MAX as usize {
             return Err("a file is too large for IMG3".into());
         }
-        let padding = sectors * 2048 - file.bytes.len();
-        let sector = first_sector + (data.len() / 2048) as u64;
+        let padding = sectors * 2048 - length as usize;
+        let sector = first_sector + data_len / 2048;
         let row = &mut rows[index * IMG3_ROW_BYTES..(index + 1) * IMG3_ROW_BYTES];
-        put_u32(
-            row,
-            0,
-            if file.resource {
-                file.system
-            } else {
-                file.bytes.len() as u32
-            },
-        );
-        put_u32(row, 4, if file.resource { file.graphics } else { 1 });
+        if file.resource {
+            put_u32(row, 0, file.system);
+            put_u32(row, 4, file.graphics);
+        } else {
+            put_u32(
+                row,
+                0,
+                u32::try_from(length).map_err(|_| "a file is too large for IMG3")?,
+            );
+            put_u32(row, 4, 1);
+        }
         put_u32(
             row,
             8,
@@ -1075,32 +1082,78 @@ pub fn edit_img3(
         put_u16(row, 12, sectors as u16);
         let flags = (padding as u16) | if file.resource { IMG3_RESOURCE } else { 0 };
         put_u16(row, 14, flags);
-        data.extend_from_slice(&file.bytes);
-        data.resize(data.len() + padding, 0);
+        data_len = data_len.saturating_add(sectors as u64 * 2048);
     }
-    let mut output = Vec::with_capacity(data_start as usize + data.len());
-    output.resize(IMG3_HEADER_BYTES, 0);
-    put_u32(&mut output, 0, IMG3_MAGIC);
-    put_u32(&mut output, 4, 3);
-    put_u32(&mut output, 8, files.len() as u32);
-    put_u32(&mut output, 12, table_len as u32);
-    put_u16(&mut output, 16, IMG3_ROW_BYTES as u16);
-    output.extend_from_slice(&rows);
-    output.extend_from_slice(&names);
-    output.resize(data_start as usize, 0);
-    output.extend_from_slice(&data);
 
-    let mut file = std::fs::File::create(destination).map_err(|error| error.to_string())?;
-    file.write_all(&output).map_err(|error| error.to_string())?;
+    let output = std::fs::File::create(destination).map_err(|error| error.to_string())?;
+    let mut out = BufWriter::new(output);
+    let mut header = [0u8; IMG3_HEADER_BYTES];
+    put_u32(&mut header, 0, IMG3_MAGIC);
+    put_u32(&mut header, 4, 3);
+    put_u32(&mut header, 8, files.len() as u32);
+    put_u32(&mut header, 12, table_len as u32);
+    put_u16(&mut header, 16, IMG3_ROW_BYTES as u16);
+    out.write_all(&header).map_err(|error| error.to_string())?;
+    out.write_all(&rows).map_err(|error| error.to_string())?;
+    out.write_all(&names).map_err(|error| error.to_string())?;
+    let table_end = IMG3_HEADER_BYTES + table_len;
+    if data_start > table_end as u64 {
+        write_zeros(&mut out, data_start - table_end as u64)?;
+    }
+    let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let zeros = [0u8; 2048];
+    for file in &files {
+        let length = file.data.len();
+        match &file.data {
+            Img3Data::New(bytes) => out.write_all(bytes).map_err(|error| error.to_string())?,
+            Img3Data::Original { offset, stored } => {
+                source_file
+                    .seek(SeekFrom::Start(*offset))
+                    .map_err(|error| error.to_string())?;
+                let mut remaining = u64::from(*stored);
+                while remaining > 0 {
+                    let chunk = remaining.min(buffer.len() as u64) as usize;
+                    source_file
+                        .read_exact(&mut buffer[..chunk])
+                        .map_err(|error| error.to_string())?;
+                    out.write_all(&buffer[..chunk])
+                        .map_err(|error| error.to_string())?;
+                    remaining -= chunk as u64;
+                }
+            }
+        }
+        let padding = length.div_ceil(2048) * 2048 - length;
+        let mut remaining = padding;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            out.write_all(&zeros[..chunk])
+                .map_err(|error| error.to_string())?;
+            remaining -= chunk as u64;
+        }
+    }
+    out.flush().map_err(|error| error.to_string())?;
+    let file = out.into_inner().map_err(|error| error.to_string())?;
     file.sync_all().map_err(|error| error.to_string())
 }
 
-fn resource_flags(bytes: &[u8], resource: bool) -> Result<(Vec<u8>, bool, u32, u32), String> {
-    if !resource {
-        return Ok((bytes.to_vec(), false, 0, 0));
+fn write_zeros(out: &mut impl std::io::Write, mut remaining: u64) -> Result<(), String> {
+    let zeros = [0u8; 2048];
+    while remaining > 0 {
+        let chunk = remaining.min(zeros.len() as u64) as usize;
+        out.write_all(&zeros[..chunk])
+            .map_err(|error| error.to_string())?;
+        remaining -= chunk as u64;
     }
-    let parts = rsc5_parts(bytes)?;
-    Ok((bytes.to_vec(), true, parts.flags, 0))
+    Ok(())
+}
+
+fn resource_flags(bytes: Vec<u8>, resource: bool) -> Result<(Vec<u8>, bool, u32, u32), String> {
+    if !resource {
+        return Ok((bytes, false, 0, 0));
+    }
+    let parts = rsc5_parts(&bytes)?;
+    Ok((bytes, true, parts.flags, 0))
 }
 
 fn align_2048(value: u64) -> u64 {

@@ -13,6 +13,20 @@ pub const RSC5_MAGIC: u32 = 0x0543_5352;
 pub const RSC7_HEADER_BYTES: usize = 16;
 /// Bytes in an RSC5 header.
 pub const RSC5_HEADER_BYTES: usize = 14;
+/// "RSC" followed by `0x05`, with a Zstandard body. Red Dead Redemption's PC
+/// resource header is twelve bytes and omits the codec word.
+pub const RDR5_HEADER_BYTES: usize = 12;
+/// Zstandard frame magic, stored little-endian.
+pub const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+
+/// A Red Dead Redemption resource header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resource5Rdr {
+    pub resource_type: u32,
+    pub flags: u32,
+    /// Bytes after the 12-byte header, as stored in this file.
+    pub body_size: u64,
+}
 
 /// The decoded RSC5 header and the file's stored body length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +65,8 @@ pub struct Resource7 {
 pub enum ResourceHeader {
     Rsc7(Resource7),
     Rsc5(Resource5),
+    /// Red Dead Redemption's 12-byte RSC5 header with a Zstandard body.
+    Rdr5(Resource5Rdr),
     /// RSC8 is the Gen9 header. Only the version byte is interpreted; its
     /// size words are not documented here, so they are not shown.
     Rsc8 {
@@ -144,6 +160,13 @@ pub fn parse_resource_header(head: &[u8], file_len: u64) -> Option<ResourceHeade
             }
             let resource_type = u32::from_le_bytes(head[4..8].try_into().ok()?);
             let flags = u32::from_le_bytes(head[8..12].try_into().ok()?);
+            if head.len() >= 16 && u32::from_le_bytes(head[12..16].try_into().ok()?) == ZSTD_MAGIC {
+                return Some(ResourceHeader::Rdr5(Resource5Rdr {
+                    resource_type,
+                    flags,
+                    body_size: file_len.saturating_sub(RDR5_HEADER_BYTES as u64),
+                }));
+            }
             let codec = u16::from_le_bytes(head[12..14].try_into().ok()?);
             let (system_size, graphics_size) = rsc5_section_sizes(flags);
             Some(ResourceHeader::Rsc5(Resource5 {
@@ -226,6 +249,21 @@ mod tests {
             (info.system_flags, info.graphics_flags),
             (0xA002_0000, 0x5000_0000)
         );
+    }
+
+    #[test]
+    fn an_rdr_resource_header_reports_type_flags_and_zstd_body() {
+        let mut head = Vec::new();
+        head.extend_from_slice(b"RSC\x05");
+        head.extend_from_slice(&0x1FB7_D21Eu32.to_le_bytes());
+        head.extend_from_slice(&0xC000_0818u32.to_le_bytes());
+        head.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        let Some(ResourceHeader::Rdr5(info)) = parse_resource_header(&head, 112) else {
+            panic!("expected an RDR resource header");
+        };
+        assert_eq!(info.resource_type, 0x1FB7_D21E);
+        assert_eq!(info.flags, 0xC000_0818);
+        assert_eq!(info.body_size, 100);
     }
 
     #[test]

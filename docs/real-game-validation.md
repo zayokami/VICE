@@ -46,6 +46,12 @@ check does not require game files.
 - `game/textures.rpf` stores textures as ordinary `.dds` entries compressed with
   Zstandard. `button_dpad.dds` extracts and decodes as a 128×128 image, so RDR
   texture browsing already works through the normal DDS preview path.
+- RSC-style resources such as `hawk.wat` in `act.rpf` use a 12-byte RSC5 header
+  (`type 0x1FB7D21E`, flags `0xC0000818`) followed by a Zstandard frame. The
+  decompressed body starts with the ActionTree VFT `0x049FFF38`; its root node
+  is an ActionNodeBank (`0x04C9E138`) with a name hash. VICE reads those fields
+  and validates six real `.wat` files; other resource types still expose only
+  the container and decompressed size.
 - Resources in this PC port start with a 12-byte `RSC\x05` header followed by a
   Zstandard stream. VICE still extracts them as stored bytes; their
   RDR-specific body/header handling is not implemented.
@@ -82,7 +88,11 @@ check does not require game files.
 - The real `bowling.wtd` resource was edited end-to-end: texture 0 was replaced
   from a DDS, a `vice_test` texture was added, the WTD was written back into the
   image, and the re-extracted dictionary still parsed with the new texture.
-- IMG3 rewrites are assembled in memory and refuse images over 1 GiB.
+- IMG3 rewrites stream untouched entry data and hold only new or replacement
+  bytes in memory, so full-size map images are not capped by RAM. A single
+  entry is still limited to 65,535 sectors (about 128 MiB) by the row format.
+- RDR resources open up to 2 GiB stored and 4 GiB decompressed; ActionTree
+  fields are read from the first 64 MiB of a body.
 
 ## Still unvalidated
 
@@ -90,6 +100,7 @@ check does not require game files.
   extraction were checked.
 - WDR geometry data, model preview, and IMG3 files beyond the sampled WTD/WDR/WDD
   resources are not exercised yet.
-- Red Dead Redemption resources need RDR-specific parsing.
+- RDR resource bodies other than `.wat` ActionTrees are decompressed for size
+  but their type-specific fields are not decoded.
 - Legacy RPF writers were verified only by decrypt -> rewrite -> re-encrypt ->
   reparse -> extract on these archives, not by launching the games.

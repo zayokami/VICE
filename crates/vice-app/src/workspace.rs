@@ -4694,6 +4694,79 @@ impl Shell {
                         format!("0x{:08X}", info.flags),
                     ))
                     .into_any_element(),
+                ResourceHeader::Rdr5(info) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field(
+                        "resource-format",
+                        t("props.resource_format"),
+                        "RSC5 (RDR)".into(),
+                    ))
+                    .child(field(
+                        "resource-type",
+                        t("props.resource_type"),
+                        format!("0x{:X}", info.resource_type),
+                    ))
+                    .child(field(
+                        "resource-flags",
+                        t("props.resource_flags"),
+                        format!("0x{:08X}", info.flags),
+                    ))
+                    .child(field(
+                        "resource-stored",
+                        t("props.resource_stored"),
+                        size_with_bytes(Some(info.body_size)),
+                    ))
+                    .children(headers.rdr.as_ref().map(|result| {
+                        match result {
+                            Ok(body) => {
+                                let mut details = div().flex().flex_col().gap(px(6.)).child(field(
+                                    "resource-decompressed",
+                                    t("props.resource_decompressed"),
+                                    size_with_bytes(Some(body.decompressed_size)),
+                                ));
+                                if let Some(tree) = &body.action_tree {
+                                    let name = match tree.root_type {
+                                        3 => "Bank",
+                                        4 => "Implementation",
+                                        _ => "Node",
+                                    };
+                                    details = details
+                                        .child(field(
+                                            "resource-rdr-root",
+                                            t("props.resource_rdr_root"),
+                                            format!("{name} ({})", tree.root_type),
+                                        ))
+                                        .children(tree.root_name.map(|hash| {
+                                            field(
+                                                "resource-rdr-name",
+                                                t("props.resource_rdr_name"),
+                                                format!("0x{hash:08X}"),
+                                            )
+                                        }));
+                                } else {
+                                    details = details.child(
+                                        div()
+                                            .text_size(px(size::META))
+                                            .text_color(ink.quiet)
+                                            .whitespace_normal()
+                                            .child(t("props.resource_rdr_body")),
+                                    );
+                                }
+                                details.into_any_element()
+                            }
+                            Err(reason) => div()
+                                .text_color(ink.warning)
+                                .whitespace_normal()
+                                .child(tf(
+                                    "props.resource_rdr_failed",
+                                    &[("reason", &reason_text(reason))],
+                                ))
+                                .into_any_element(),
+                        }
+                    }))
+                    .into_any_element(),
                 ResourceHeader::Rsc8 { version } => div()
                     .flex()
                     .flex_col()

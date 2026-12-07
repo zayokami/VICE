@@ -10,6 +10,7 @@ use crate::heat;
 use crate::hex::{self, CHUNK_BYTES, Chunk, HexView, LOOKAHEAD_ROWS, ROW_BYTES};
 use crate::i18n::{self, Language, t, tf};
 use crate::new_project::{self, NewProjectDialog, NewProjectRow};
+use crate::rdr::{self, RdrBody};
 use crate::recovery;
 use crate::report::{ChecksumReport, MAX_MANIFEST_BYTES, ReportRow, compare, parse_manifest};
 use crate::rpf::{self, RpfError, RpfHeader, RpfSurface};
@@ -430,6 +431,8 @@ pub struct FileHeaders {
     pub model: Option<Result<WdrMetadata, String>>,
     /// Metadata parsed from a GTA IV `.wdd`; `None` for other files.
     pub dictionary: Option<Result<WddMetadata, String>>,
+    /// Header and decompressed body info for an RDR resource.
+    pub rdr: Option<Result<RdrBody, String>>,
 }
 
 /// The selected file's headers, read when the selection changes. `result` is
@@ -627,7 +630,6 @@ pub(crate) fn reason_text(reason: &str) -> String {
         "this drawable uses an unsupported compression codec" => t("props.model_unsupported_codec"),
         "the drawable is too large" => t("props.model_too_large"),
         "the drawable could not be decompressed" => t("props.model_deflate"),
-        "the IMG3 is too large to rewrite" => t("rpf.reason_img3_rewrite_large"),
         "local game keys are disabled" => t("rpf.key_disabled"),
         "the archive key was not found in a local game executable" => t("rpf.key_missing"),
         "this archive cannot be edited" => t("rpf.edit_unsupported"),
@@ -6636,7 +6638,20 @@ impl Shell {
                 if !is_wdr && !is_wdd {
                     let range =
                         project.read_asset_range(&read_path, 0, texture::DDS_HEADER_BYTES)?;
-                    return Ok((range, None, None));
+                    let probe = project.read_asset_range(&read_path, 0, 0)?;
+                    let rdr: Option<Result<RdrBody, String>> = if matches!(
+                        parse_resource_header(&range.bytes, range.len),
+                        Some(ResourceHeader::Rdr5(_))
+                    ) {
+                        if probe.len > rdr::MAX_RDR_FILE_BYTES {
+                            Some(Err("the resource is too large".to_owned()))
+                        } else {
+                            Some(rdr::parse_file(&project.root.join(&read_path)))
+                        }
+                    } else {
+                        None
+                    };
+                    return Ok((range, None, None, rdr));
                 }
                 let probe = project.read_asset_range(&read_path, 0, 0)?;
                 if probe.len > wdr::MAX_WDR_BYTES {
@@ -6646,7 +6661,7 @@ impl Shell {
                         is_wdr.then(|| Err("the drawable is too large".to_owned()));
                     let dictionary: Option<Result<WddMetadata, String>> =
                         is_wdd.then(|| Err("the drawable is too large".to_owned()));
-                    return Ok((range, model, dictionary));
+                    return Ok((range, model, dictionary, None));
                 }
                 let range = project.read_asset_range(&read_path, 0, probe.len as usize)?;
                 let model =
@@ -6654,7 +6669,7 @@ impl Shell {
                 let dictionary = is_wdd.then(|| {
                     wdr::parse_dictionary(&range.bytes).map_err(|error| error.to_string())
                 });
-                Ok((range, model, dictionary))
+                Ok((range, model, dictionary, None))
             });
         let cancelled_path = path.clone();
         cx.spawn(async move |this, cx| {
@@ -6687,7 +6702,7 @@ impl Shell {
                     return;
                 }
                 let result = match result {
-                    Ok((range, model, dictionary)) => Ok(FileHeaders {
+                    Ok((range, model, dictionary, rdr)) => Ok(FileHeaders {
                         resource: parse_resource_header(&range.bytes, range.len),
                         dds: texture::parse_dds_header(&range.bytes),
                         rpf: rpf::parse_header(&range.bytes)
@@ -6695,6 +6710,7 @@ impl Shell {
                         wtd: wtd::parse_header(&range.bytes),
                         model,
                         dictionary,
+                        rdr,
                     }),
                     Err(error) => Err(read_reason(&error)),
                 };
@@ -10888,6 +10904,115 @@ mod real_archive_tests {
         eprintln!(
             "{relative}: {} decoded at {}x{}",
             entry.name, image.width, image.height
+        );
+    }
+
+    #[test]
+    fn reads_real_rdr_action_trees() {
+        let Some(root) = std::env::var_os("VICE_REAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let relative = "game/act.rpf";
+        let source_path = root.join("Red Dead Redemption").join(relative);
+        if !source_path.is_file() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("p"), Game::Rdr).unwrap();
+        let copied = project.root.join(relative);
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        std::fs::copy(&source_path, &copied).unwrap();
+        let mut cache = KeyCache::default();
+        let archive = read_archive(
+            &project,
+            Path::new(relative),
+            Some(&root.join("Red Dead Redemption")),
+            true,
+            &mut cache,
+            &CancelToken::never(),
+        )
+        .unwrap_or_else(|error| panic!("{relative}: {}", rpf_error_text(error)));
+        let mut parsed = 0;
+        for entry in archive.entries.iter().skip(1) {
+            if !entry.name.to_ascii_lowercase().ends_with(".wat") {
+                continue;
+            }
+            let spec = entry.extract_spec().unwrap();
+            let raw = read_file_range(&copied, spec.offset, spec.stored_size as usize).unwrap();
+            let body =
+                crate::rdr::parse(&raw).unwrap_or_else(|reason| panic!("{}: {reason}", entry.name));
+            let tree = body
+                .action_tree
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}: no ActionTree", entry.name));
+            assert!(matches!(tree.root_type, 3 | 4));
+            assert!(tree.root_name.is_some());
+            parsed += 1;
+            if parsed >= 6 {
+                break;
+            }
+        }
+        assert!(parsed > 0);
+        eprintln!("{relative}: parsed {parsed} ActionTree bodies");
+    }
+
+    #[test]
+    fn reads_real_rdr_resource_headers() {
+        let Some(root) = std::env::var_os("VICE_REAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let relative = "game/act.rpf";
+        let source_path = root.join("Red Dead Redemption").join(relative);
+        if !source_path.is_file() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("p"), Game::Rdr).unwrap();
+        let copied = project.root.join(relative);
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        std::fs::copy(&source_path, &copied).unwrap();
+        let mut cache = KeyCache::default();
+        let archive = read_archive(
+            &project,
+            Path::new(relative),
+            Some(&root.join("Red Dead Redemption")),
+            true,
+            &mut cache,
+            &CancelToken::never(),
+        )
+        .unwrap_or_else(|error| panic!("{relative}: {}", rpf_error_text(error)));
+        let entry = archive
+            .entries
+            .iter()
+            .skip(1)
+            .find(|entry| matches!(entry.kind, rpf::RpfEntryKind::Resource { .. }))
+            .expect("an RDR resource");
+        let spec = entry.extract_spec().unwrap();
+        let bytes = read_file_range(&copied, spec.offset, spec.stored_size as usize).unwrap();
+        let Some(vice_core::ResourceHeader::Rdr5(info)) =
+            vice_core::parse_resource_header(&bytes, bytes.len() as u64)
+        else {
+            panic!("{}: expected an RDR resource header", entry.name);
+        };
+        assert!(info.body_size > 0);
+        {
+            use ruzstd::decoding::StreamingDecoder;
+            use std::io::Read as _;
+            let mut decoder = StreamingDecoder::new(&bytes[12..]).unwrap();
+            let mut decompressed = Vec::new();
+            decoder.read_to_end(&mut decompressed).unwrap();
+            eprintln!(
+                "  body: compressed={} decompressed={} head={:02X?}",
+                info.body_size,
+                decompressed.len(),
+                &decompressed[..decompressed.len().min(32)]
+            );
+        }
+        eprintln!(
+            "{relative}: {} type=0x{:X} flags=0x{:08X}",
+            entry.name, info.resource_type, info.flags
         );
     }
 
