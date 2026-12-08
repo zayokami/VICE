@@ -20,7 +20,7 @@ use std::{
 
 use axum::{
     Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -59,6 +59,8 @@ const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FOLDER_FILES: u32 = 1_000;
 const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FOLDER_LIST: usize = 100;
+const MAX_CONCURRENT_CALLS: usize = 4;
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IjmPreviewKind {
@@ -123,6 +125,7 @@ impl IjmHost {
             reads: Mutex::new(HashMap::new()),
             reveal: Mutex::new(None),
             started: Instant::now(),
+            calls: tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLS),
         });
         let skills_root =
             skills_root().ok_or_else(|| "the bundled IJM skill folder was not found".to_owned())?;
@@ -267,6 +270,8 @@ struct IjmState {
     /// Latest UI reveal request; the GUI drains it on its refresh tick.
     reveal: Mutex<Option<IjmReveal>>,
     started: Instant,
+    /// Limits how many blocking tool handlers run at once.
+    calls: tokio::sync::Semaphore,
 }
 
 struct ArchiveWriteGuard {
@@ -590,6 +595,7 @@ fn run_server(
         );
         let app = Router::new()
             .route_service("/mcp", service)
+            .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
             .layer(middleware::from_fn_with_state(state.clone(), authorize));
         if ready.send(Ok(actual_port)).is_err() {
             return;
@@ -2245,6 +2251,9 @@ impl ServerHandler for IjmServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let Ok(_permit) = self.state.calls.acquire().await else {
+            return Err(ErrorData::internal_error("IJM is shutting down", None));
+        };
         let tool = request.name.to_string();
         let target = activity_target(request.arguments.as_ref());
         let started = Instant::now();

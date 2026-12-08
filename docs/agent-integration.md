@@ -476,6 +476,8 @@ come directly from those failure modes:
 - Tool results remain bounded: lists paginate, text reads are paged, previews
   are images, and error values are short. The MCP client still owns its call
   timeout and result cap.
+- HTTP request bodies are capped at 4 MiB, and at most four tool calls run at
+  once. Excess calls wait instead of starting more blocking file work.
 - The IJM skill states that a write must be preceded by inspection and explicit
   approval; the server separately enforces the session write toggle and
   `confirm: true`.
