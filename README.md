@@ -192,7 +192,7 @@ The script stops at the first stage that fails. It:
 
 The script keeps test scratch files under `.local\tmp`, so they stay beside the build tree. The Windows filesystem tests need that directory on NTFS and permission to create symlinks, which Windows Developer Mode provides.
 
-GitHub Actions runs the same strict checks on `windows-latest` for pushes to `main`, pull requests, and manual dispatches. It then runs the test suite again with `cargo-llvm-cov` and enforces production coverage floors of **80% lines, 75% functions, and 78% regions**; the large `workspace_test.rs` UI test module is excluded from that percentage. The LCOV file, HTML report, and text summary are uploaded as the `coverage-windows` artifact. The workflow lives in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+GitHub Actions runs the same strict checks on `windows-latest` for pushes to `main`, pull requests, and manual dispatches. It then runs the test suite again with `cargo-llvm-cov` and enforces production coverage floors of **80% lines, 75% functions, and 78% regions**; the large `workspace_test.rs` UI test module is excluded from that percentage. The LCOV file, HTML report, and text summary are uploaded as the `coverage-windows` artifact, and the Release executable is packaged with `locales/`, `skills/`, and the license/notice files as the `vice-windows` artifact. The workflow lives in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 For mutation testing, install [`cargo-mutants`](https://mutants.rs/) and run the curated set:
 

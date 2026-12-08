@@ -51,8 +51,10 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   entry. Archive texture previews are still pending.
 - `texture_export_dds` writes a dictionary texture, or copies a DDS file, to a
   new project `.dds`; it refuses existing destinations.
-- Still pending: archive preview commands, rate limits, batch operations, a
-  richer checkpoint/rewind ledger, and release packaging of `skills/`.
+- CI packages the Release executable with `locales/`, `skills/`, and the
+  license/notice files as the `vice-windows` artifact.
+- Still pending: archive texture previews, rate limits, batch operations, and a
+  richer checkpoint/rewind ledger.
 - Clean production coverage after the IJM handlers landed is 82.25% lines,
   76.60% functions, and 81.17% regions; the CI floors remain 80% / 75% / 78%.
 

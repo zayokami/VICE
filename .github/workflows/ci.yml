@@ -63,6 +63,24 @@ jobs:
       - name: Build release executable
         run: cargo build --release --locked -p vice-app
 
+      - name: Package Windows release
+        shell: pwsh
+        run: |
+          $package = "target/release/vice-package"
+          New-Item -ItemType Directory -Force $package | Out-Null
+          Copy-Item target/release/vice-app.exe $package
+          Copy-Item -Recurse locales, skills $package
+          Copy-Item LICENSE, README.md, TRADEMARKS.md $package
+          Compress-Archive -Path "$package/*" -DestinationPath target/release/vice-windows.zip -Force
+
+      - name: Upload Windows release
+        uses: actions/upload-artifact@v7
+        with:
+          name: vice-windows
+          path: target/release/vice-windows.zip
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Run instrumented coverage tests
         shell: pwsh
         env:
