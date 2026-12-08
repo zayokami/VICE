@@ -2227,7 +2227,9 @@ impl IjmServer {
         }))
     }
 
-    #[tool(description = "Rename a texture in a project WTD dictionary. Keeps a .vice.bak copy.")]
+    #[tool(
+        description = "Rename a texture in a project WTD or YTD dictionary. Keeps a .vice.bak copy."
+    )]
     async fn texture_rename(
         &self,
         Parameters(args): Parameters<TextureRenameArgs>,
@@ -2237,27 +2239,53 @@ impl IjmServer {
             return Err(no_project());
         };
         let path = safe_relative(&args.path)?;
-        if !path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("wtd"))
-        {
-            return Err(tool_error("YTD texture rename is not supported yet"));
-        }
         let bytes = read_project_file(&project, &path)?;
-        let dictionary = crate::wtd::parse(&bytes)
-            .map_err(|error| tool_error(format!("WTD parse failed: {error}")))?;
-        let index = select_texture(
-            &dictionary
-                .textures
-                .iter()
-                .map(|texture| texture.name.as_str())
-                .collect::<Vec<_>>(),
-            Some(&args.texture),
-        )?;
-        let rebuilt = dictionary
-            .rename_texture(index, &args.new_name)
+        let (rebuilt, is_wtd) = match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("wtd") => {
+                let dictionary = crate::wtd::parse(&bytes)
+                    .map_err(|error| tool_error(format!("WTD parse failed: {error}")))?;
+                let index = select_texture(
+                    &dictionary
+                        .textures
+                        .iter()
+                        .map(|texture| texture.name.as_str())
+                        .collect::<Vec<_>>(),
+                    Some(&args.texture),
+                )?;
+                (
+                    dictionary
+                        .rename_texture(index, &args.new_name)
+                        .map_err(tool_error)?,
+                    true,
+                )
+            }
+            Some("ytd") => {
+                let dictionary = crate::ytd::parse(&bytes)
+                    .map_err(|error| tool_error(format!("YTD parse failed: {error}")))?;
+                let index = select_texture(
+                    &dictionary
+                        .textures
+                        .iter()
+                        .map(|texture| texture.name.as_str())
+                        .collect::<Vec<_>>(),
+                    Some(&args.texture),
+                )?;
+                (
+                    dictionary
+                        .rename_texture(index, &args.new_name)
+                        .map_err(tool_error)?,
+                    false,
+                )
+            }
+            _ => return Err(tool_error("the target is not a WTD or YTD dictionary")),
+        };
+        crate::shell::write_dictionary_file(&project, &path, &rebuilt, is_wtd)
             .map_err(tool_error)?;
-        crate::shell::write_dictionary_file(&project, &path, &rebuilt, true).map_err(tool_error)?;
         self.mark_dirty();
         Ok(Json(write_info(
             &project,
@@ -2266,7 +2294,9 @@ impl IjmServer {
         )?))
     }
 
-    #[tool(description = "Delete a texture from a project WTD dictionary. Keeps a .vice.bak copy.")]
+    #[tool(
+        description = "Delete a texture from a project WTD or YTD dictionary. Keeps a .vice.bak copy."
+    )]
     async fn texture_delete(
         &self,
         Parameters(args): Parameters<TextureDeleteArgs>,
@@ -2276,25 +2306,43 @@ impl IjmServer {
             return Err(no_project());
         };
         let path = safe_relative(&args.path)?;
-        if !path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("wtd"))
-        {
-            return Err(tool_error("YTD texture deletion is not supported yet"));
-        }
         let bytes = read_project_file(&project, &path)?;
-        let dictionary = crate::wtd::parse(&bytes)
-            .map_err(|error| tool_error(format!("WTD parse failed: {error}")))?;
-        let index = select_texture(
-            &dictionary
-                .textures
-                .iter()
-                .map(|texture| texture.name.as_str())
-                .collect::<Vec<_>>(),
-            Some(&args.texture),
-        )?;
-        let rebuilt = dictionary.delete_texture(index).map_err(tool_error)?;
-        crate::shell::write_dictionary_file(&project, &path, &rebuilt, true).map_err(tool_error)?;
+        let (rebuilt, is_wtd) = match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("wtd") => {
+                let dictionary = crate::wtd::parse(&bytes)
+                    .map_err(|error| tool_error(format!("WTD parse failed: {error}")))?;
+                let index = select_texture(
+                    &dictionary
+                        .textures
+                        .iter()
+                        .map(|texture| texture.name.as_str())
+                        .collect::<Vec<_>>(),
+                    Some(&args.texture),
+                )?;
+                (dictionary.delete_texture(index).map_err(tool_error)?, true)
+            }
+            Some("ytd") => {
+                let dictionary = crate::ytd::parse(&bytes)
+                    .map_err(|error| tool_error(format!("YTD parse failed: {error}")))?;
+                let index = select_texture(
+                    &dictionary
+                        .textures
+                        .iter()
+                        .map(|texture| texture.name.as_str())
+                        .collect::<Vec<_>>(),
+                    Some(&args.texture),
+                )?;
+                (dictionary.delete_texture(index).map_err(tool_error)?, false)
+            }
+            _ => return Err(tool_error("the target is not a WTD or YTD dictionary")),
+        };
+        crate::shell::write_dictionary_file(&project, &path, &rebuilt, is_wtd)
+            .map_err(tool_error)?;
         self.mark_dirty();
         Ok(Json(write_info(
             &project,
@@ -4062,6 +4110,59 @@ mod tests {
             assert_eq!(status, 200, "{value}");
             assert_eq!(value["result"]["isError"], true);
         }
+    }
+
+    #[test]
+    fn renames_and_deletes_ytd_textures() {
+        let temp = tempfile::tempdir().unwrap();
+        let project =
+            Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+        std::fs::write(
+            project.root.join("dict.ytd"),
+            crate::ytd::tests::sample_ytd_two_textures(),
+        )
+        .unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_rename"),
+            serde_json::json!({
+                "path": "dict.ytd",
+                "texture": "wall",
+                "new_name": "wall2",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let dictionary = crate::ytd::parse(&std::fs::read(project.root.join("dict.ytd")).unwrap())
+            .expect("parse YTD");
+        assert_eq!(dictionary.textures[0].name, "wall2");
+        assert_eq!(dictionary.textures[1].name, "floor");
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_delete"),
+            serde_json::json!({
+                "path": "dict.ytd",
+                "texture": "wall2",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let dictionary = crate::ytd::parse(&std::fs::read(project.root.join("dict.ytd")).unwrap())
+            .expect("parse YTD");
+        assert_eq!(dictionary.textures.len(), 1);
+        assert_eq!(dictionary.textures[0].name, "floor");
     }
 
     #[test]

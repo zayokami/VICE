@@ -124,6 +124,7 @@ impl YtdFormat {
     }
 }
 
+#[derive(Clone)]
 pub struct YtdTexture {
     pub name: String,
     pub width: u16,
@@ -286,6 +287,155 @@ impl YtdDictionary {
         file.extend_from_slice(&system);
         file.extend_from_slice(&graphics);
         Ok(file)
+    }
+
+    /// Rebuilds the dictionary with the given names, keeping every texture
+    /// struct and pixel chain. Used by rename and delete.
+    fn rebuild_with_names(&self, names: &[String]) -> Result<Vec<u8>, String> {
+        let count = self.textures.len();
+        if count == 0 {
+            return Err("a dictionary must keep at least one texture".into());
+        }
+        if names.len() != count {
+            return Err("the texture name count does not match".into());
+        }
+        if count > u16::MAX as usize {
+            return Err("the dictionary is too large".into());
+        }
+        for (index, name) in names.iter().enumerate() {
+            if name.is_empty()
+                || name.len() > 255
+                || name
+                    .chars()
+                    .any(|ch| ch == '\0' || ch == '/' || ch == '\\' || ch.is_control())
+            {
+                return Err("the texture name is invalid".into());
+            }
+            if names[..index]
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(name))
+            {
+                return Err("a texture with that name already exists".into());
+            }
+        }
+        let hash_offset = 0x40u64;
+        let hash_bytes = count
+            .checked_mul(4)
+            .ok_or_else(|| "the dictionary is too large".to_owned())?;
+        let pointer_offset = align(hash_offset + hash_bytes as u64, 8);
+        let struct_offset = align(pointer_offset + count as u64 * 8, 16);
+        let mut name_offset = struct_offset + count as u64 * TEXTURE_SIZE as u64;
+        let mut name_offsets = Vec::with_capacity(count);
+        let mut encoded_names = Vec::new();
+        for name in names {
+            name_offsets.push(name_offset);
+            encoded_names.extend_from_slice(name.as_bytes());
+            encoded_names.push(0);
+            name_offset += name.len() as u64 + 1;
+        }
+        let system_size = align(name_offset, 0x200);
+        let system_size =
+            usize::try_from(system_size).map_err(|_| "the dictionary is too large".to_owned())?;
+        let mut system = vec![0u8; system_size];
+        put_u64(&mut system, 0x20, SYSTEM_BASE + hash_offset);
+        put_u16(&mut system, 0x28, count as u16);
+        put_u64(&mut system, 0x30, SYSTEM_BASE + pointer_offset);
+        put_u16(&mut system, 0x38, count as u16);
+        for (index, name) in names.iter().enumerate() {
+            put_u32(
+                &mut system,
+                hash_offset as usize + index * 4,
+                crate::rpf::joaat(name),
+            );
+            put_u64(
+                &mut system,
+                pointer_offset as usize + index * 8,
+                SYSTEM_BASE + struct_offset + index as u64 * TEXTURE_SIZE as u64,
+            );
+        }
+        let mut graphics = Vec::new();
+        let mut data_pointers = Vec::with_capacity(count);
+        for (index, texture) in self.textures.iter().enumerate() {
+            let payload = self
+                .graphics
+                .get(texture.pixel_offset..texture.pixel_offset + texture.pixel_size)
+                .ok_or_else(|| "a texture's pixel data is out of bounds".to_owned())?;
+            data_pointers.push(place_texture(&mut graphics, payload));
+            let old = self
+                .system
+                .get(texture.info_offset..texture.info_offset + TEXTURE_SIZE)
+                .ok_or_else(|| "a texture structure is out of bounds".to_owned())?;
+            let info = struct_offset as usize + index * TEXTURE_SIZE;
+            system[info..info + TEXTURE_SIZE].copy_from_slice(old);
+            put_u64(&mut system, info + 0x28, SYSTEM_BASE + name_offsets[index]);
+        }
+        for (index, pointer) in data_pointers.into_iter().enumerate() {
+            let info = struct_offset as usize + index * TEXTURE_SIZE;
+            put_u64(&mut system, info + 0x70, GRAPHICS_BASE + pointer);
+        }
+        let name_start = (struct_offset + count as u64 * TEXTURE_SIZE as u64) as usize;
+        system[name_start..name_start + encoded_names.len()].copy_from_slice(&encoded_names);
+        graphics.resize(align(graphics.len() as u64, 0x200) as usize, 0);
+        let system_flags = size_flags(system.len() as u64, (self.system_flags >> 28) & 0xF)?;
+        let graphics_flags = size_flags(graphics.len() as u64, (self.graphics_flags >> 28) & 0xF)?;
+        let mut file = Vec::with_capacity(16 + system.len() + graphics.len());
+        file.extend_from_slice(b"RSC7");
+        file.extend_from_slice(&self.version.to_le_bytes());
+        file.extend_from_slice(&system_flags.to_le_bytes());
+        file.extend_from_slice(&graphics_flags.to_le_bytes());
+        file.extend_from_slice(&system);
+        file.extend_from_slice(&graphics);
+        Ok(file)
+    }
+
+    /// Rebuilds the dictionary with one texture renamed.
+    pub fn rename_texture(&self, index: usize, new_name: &str) -> Result<Vec<u8>, String> {
+        self.textures
+            .get(index)
+            .ok_or_else(|| "texture index out of range".to_owned())?;
+        let names = self
+            .textures
+            .iter()
+            .enumerate()
+            .map(|(other, texture)| {
+                if other == index {
+                    new_name.to_owned()
+                } else {
+                    texture.name.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        self.rebuild_with_names(&names)
+    }
+
+    /// Rebuilds the dictionary without one texture.
+    pub fn delete_texture(&self, index: usize) -> Result<Vec<u8>, String> {
+        if self.textures.len() <= 1 {
+            return Err("a dictionary must keep at least one texture".into());
+        }
+        if index >= self.textures.len() {
+            return Err("texture index out of range".into());
+        }
+        let filtered = YtdDictionary {
+            system: self.system.clone(),
+            graphics: self.graphics.clone(),
+            version: self.version,
+            system_flags: self.system_flags,
+            graphics_flags: self.graphics_flags,
+            textures: self
+                .textures
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, texture)| texture.clone())
+                .collect(),
+        };
+        let names = filtered
+            .textures
+            .iter()
+            .map(|texture| texture.name.clone())
+            .collect::<Vec<_>>();
+        filtered.rebuild_with_names(&names)
     }
 }
 
@@ -969,6 +1119,31 @@ pub(crate) mod tests {
                 .add_textures_from_dds(&[("wall".into(), dds)])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn renames_and_deletes_textures() {
+        let dictionary = parse(&sample_ytd_two_textures()).unwrap();
+        let rebuilt = dictionary.rename_texture(0, "wall2").unwrap();
+        let rewritten = parse(&rebuilt).unwrap();
+        assert_eq!(rewritten.textures.len(), 2);
+        assert_eq!(rewritten.textures[0].name, "wall2");
+        assert_eq!(rewritten.textures[1].name, "floor");
+        assert_eq!(rewritten.to_dds(0).unwrap(), dictionary.to_dds(0).unwrap());
+        assert_eq!(rewritten.to_dds(1).unwrap(), dictionary.to_dds(1).unwrap());
+        assert!(dictionary.rename_texture(0, "floor").is_err());
+        assert!(dictionary.rename_texture(0, "").is_err());
+        assert!(dictionary.rename_texture(5, "x").is_err());
+
+        let rebuilt = dictionary.delete_texture(0).unwrap();
+        let rewritten = parse(&rebuilt).unwrap();
+        assert_eq!(rewritten.textures.len(), 1);
+        assert_eq!(rewritten.textures[0].name, "floor");
+        assert_eq!(rewritten.to_dds(0).unwrap(), dictionary.to_dds(1).unwrap());
+        assert!(dictionary.delete_texture(5).is_err());
+
+        let single = parse(&sample_ytd(false)).unwrap();
+        assert!(single.delete_texture(0).is_err());
     }
 
     #[test]
