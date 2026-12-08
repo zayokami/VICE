@@ -29,9 +29,13 @@ operate only on the project currently open in VICE.
 - Find a file: `project_info` → `list_entries` → `file_info`.
 - Read text: `read_text` with line offsets; keep reads small and paginate.
 - Inspect archives: `archive_list` → `archive_entry_info`, using inner paths.
+  To pull a whole subtree out, create a destination folder and call
+  `archive_extract_folder` with an explicit `max_files`.
 - Inspect dictionaries and drawables: `dictionary_textures`,
   `texture_preview_png`, `drawable_info`, `drawable_preview_png`.
 - Verify: `checksum` for one file, then report the exact digest and path.
+- To show the user something, call `reveal_in_vice`; it queues the selection or
+  archive view in the running VICE window without changing project files.
 - Before a write, inspect/preview the target, state the exact project-relative
   target and source, and wait for the user's explicit approval.
 - Text writes are read-before-write: call `read_text` (or `checksum`) first and
@@ -40,6 +44,8 @@ operate only on the project currently open in VICE.
 - Write tools are only available when the user enables IJM write access in
   VICE for the current session. Every write requires `confirm: true`.
 - After a write, report the backup path and SHA-256 and inspect the result.
+- To undo a write, read the current file and call `restore_backup`. The current
+  file becomes the new `.vice.bak`, so the same call can undo the restore.
 
 ## Safety rules
 

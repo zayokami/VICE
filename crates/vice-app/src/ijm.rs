@@ -56,6 +56,17 @@ use vice_core::{EntryKind, Project};
 const MAX_LIST_ENTRIES: u32 = 500;
 const MAX_TEXT_LINES: u32 = 2_000;
 const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_FOLDER_FILES: u32 = 1_000;
+const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_FOLDER_LIST: usize = 100;
+
+/// A pending request to show a project file or archive entry in the VICE UI.
+#[derive(Clone, Debug)]
+pub struct IjmReveal {
+    pub path: PathBuf,
+    pub inner: Option<String>,
+    pub is_dir: bool,
+}
 
 /// One finished agent tool call. Arguments are deliberately not recorded.
 #[derive(Clone, Debug)]
@@ -103,6 +114,7 @@ impl IjmHost {
             activity: Mutex::new(VecDeque::new()),
             activity_dirty: AtomicBool::new(false),
             reads: Mutex::new(HashMap::new()),
+            reveal: Mutex::new(None),
         });
         let skills_root =
             skills_root().ok_or_else(|| "the bundled IJM skill folder was not found".to_owned())?;
@@ -210,6 +222,14 @@ impl IjmHost {
     pub fn take_activity_dirty(&self) -> bool {
         self.state.activity_dirty.swap(false, Ordering::Relaxed)
     }
+
+    pub fn take_reveal(&self) -> Option<IjmReveal> {
+        self.state
+            .reveal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
 }
 
 impl Drop for IjmHost {
@@ -236,6 +256,8 @@ struct IjmState {
     activity_dirty: AtomicBool,
     /// Digests observed by read tools, keyed by normalized project-relative path.
     reads: Mutex<HashMap<String, String>>,
+    /// Latest UI reveal request; the GUI drains it on its refresh tick.
+    reveal: Mutex<Option<IjmReveal>>,
 }
 
 struct ArchiveWriteGuard {
@@ -296,6 +318,13 @@ impl IjmState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&read_key(path))
             .cloned()
+    }
+
+    fn request_reveal(&self, reveal: IjmReveal) {
+        *self
+            .reveal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reveal);
     }
 
     fn record_activity(&self, tool: String, target: Option<String>, ok: bool, elapsed: Duration) {
@@ -752,6 +781,59 @@ impl IjmServer {
     }
 
     #[tool(
+        description = "Show a project file or an archive entry in the VICE UI. The request is queued and handled on the UI thread."
+    )]
+    async fn reveal_in_vice(
+        &self,
+        Parameters(args): Parameters<RevealArgs>,
+    ) -> Result<Json<RevealInfo>, CallToolResult> {
+        let Some(project) = self.project() else {
+            return Err(no_project());
+        };
+        let path = safe_relative(&args.path)?;
+        if let Some(inner) = args
+            .inner_path
+            .as_deref()
+            .filter(|inner| !inner.trim_matches('/').is_empty())
+        {
+            let inner = normalize_inner(Some(inner))?;
+            let archive = self
+                .state
+                .archive(&project, &path)
+                .map_err(archive_tool_error)?;
+            let index = find_archive_entry(&archive, &inner)
+                .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
+            let is_dir = archive.entries[index].is_dir();
+            self.state.request_reveal(IjmReveal {
+                path: path.clone(),
+                inner: Some(inner.clone()),
+                is_dir,
+            });
+            Ok(Json(RevealInfo {
+                path: slash_path(&path),
+                inner_path: Some(inner),
+                is_dir,
+                queued: true,
+            }))
+        } else {
+            project
+                .read_asset_range(&path, 0, 0)
+                .map_err(io_tool_error)?;
+            self.state.request_reveal(IjmReveal {
+                path: path.clone(),
+                inner: None,
+                is_dir: false,
+            });
+            Ok(Json(RevealInfo {
+                path: slash_path(&path),
+                inner_path: None,
+                is_dir: false,
+                queued: true,
+            }))
+        }
+    }
+
+    #[tool(
         description = "List one folder inside an archive in the open VICE project. Use inner paths, not entry indices."
     )]
     async fn archive_list(
@@ -1074,6 +1156,56 @@ impl IjmServer {
         Ok(Json(info))
     }
 
+    #[tool(
+        description = "Restore a project file from its .vice.bak backup. The current file becomes the new .vice.bak, so repeating the call undoes the restore. Requires a prior read/checksum or expected_sha256."
+    )]
+    async fn restore_backup(
+        &self,
+        Parameters(args): Parameters<RestoreBackupArgs>,
+    ) -> Result<Json<WriteInfo>, CallToolResult> {
+        self.require_write(args.confirm)?;
+        let Some(project) = self.project() else {
+            return Err(no_project());
+        };
+        let path = safe_relative(&args.path)?;
+        // A restore replaces the whole file, so it shares the GUI's lock for
+        // archive targets and serializes with agent writes to the same path.
+        let _guard = self.state.lock_archive(project.root.join(&path))?;
+        let backup = path.with_file_name(format!("{}.vice.bak", file_name(&path)));
+        let backup_file = project.root.join(&backup);
+        let metadata = backup_file
+            .symlink_metadata()
+            .map_err(|_| tool_error(format!("no backup exists at {}", slash_path(&backup))))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(tool_error("the backup is not a regular project file"));
+        }
+        let actual = project
+            .asset_sha256(&path, || false)
+            .map_err(io_tool_error)?;
+        let expected = match &args.expected_sha256 {
+            Some(expected) => expected.clone(),
+            None => self.state.read_digest(&path).ok_or_else(|| {
+                tool_error(
+                    "read the file first with read_text or checksum, or pass expected_sha256",
+                )
+            })?,
+        };
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(tool_error(format!(
+                "the file changed since it was read: expected {expected}, found {actual}; read it again before restoring"
+            )));
+        }
+        let current = read_project_file(&project, &path)?;
+        let restored = read_project_file(&project, &backup)?;
+        replace_project_bytes(&project, &path, &restored)?;
+        // Keep the pre-restore file as the next backup, making this reversible.
+        replace_project_bytes(&project, &backup, &current)?;
+        self.mark_dirty();
+        let info = write_info(&project, &path, Some(backup))?;
+        self.state.record_read(&path, &info.sha256);
+        Ok(Json(info))
+    }
+
     #[tool(description = "Search project file names or UTF-8 text contents.")]
     async fn search(
         &self,
@@ -1232,6 +1364,160 @@ impl IjmServer {
         crate::shell::write_new_project_file(&project, &destination, &bytes).map_err(tool_error)?;
         self.mark_dirty();
         Ok(Json(write_info(&project, &destination, None)?))
+    }
+
+    #[tool(
+        description = "Extract a folder subtree from an archive into an existing project folder. Never overwrites; skips encrypted, oversized, or unsafe entries. Bounded by max_files and a total byte cap."
+    )]
+    async fn archive_extract_folder(
+        &self,
+        Parameters(args): Parameters<ArchiveExtractFolderArgs>,
+    ) -> Result<Json<ExtractFolderSummary>, CallToolResult> {
+        self.require_write(args.confirm)?;
+        let Some(project) = self.project() else {
+            return Err(no_project());
+        };
+        let archive_path = safe_relative(&args.path)?;
+        let destination = safe_relative_allow_root(&args.destination)?;
+        let destination_dir = if destination.as_os_str().is_empty() {
+            project.root.clone()
+        } else {
+            project.entry_path(&destination).map_err(io_tool_error)?
+        };
+        if !destination_dir.is_dir() {
+            return Err(tool_error(
+                "the destination must be an existing project folder",
+            ));
+        }
+        let archive = self
+            .state
+            .archive(&project, &archive_path)
+            .map_err(archive_tool_error)?;
+        let inner = normalize_inner(args.inner_path.as_deref())?;
+        let directory = find_archive_entry(&archive, &inner)
+            .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
+        if !archive.entries[directory].is_dir() {
+            return Err(tool_error(format!("not an archive folder: {inner}")));
+        }
+        let max_files = args.max_files.unwrap_or(200).clamp(1, MAX_FOLDER_FILES) as usize;
+        let prefix = Path::new(&inner);
+        let mut stack = vec![directory];
+        let mut summary = ExtractFolderSummary {
+            destination: slash_path(&destination),
+            written: 0,
+            skipped: 0,
+            failed: 0,
+            bytes: 0,
+            files: Vec::new(),
+            files_truncated: false,
+            truncated: false,
+        };
+        'walk: while let Some(folder) = stack.pop() {
+            for index in crate::rpf::sorted_children(&archive, folder) {
+                let entry = &archive.entries[index];
+                if entry.is_dir() {
+                    stack.push(index);
+                    continue;
+                }
+                if summary.written as usize + summary.failed as usize >= max_files {
+                    summary.truncated = true;
+                    break 'walk;
+                }
+                let Some(spec) = entry.extract_spec() else {
+                    summary.skipped += 1;
+                    continue;
+                };
+                let encrypted = spec.encrypted
+                    || (archive.header.version == crate::rpf::RPF7_MAGIC
+                        && spec.resource
+                        && archive.header.encryption == crate::rpf::ENCRYPTION_AES
+                        && entry.name.to_ascii_lowercase().ends_with(".ysc"));
+                if encrypted
+                    || u64::from(spec.stored_size) > MAX_ASSET_BYTES
+                    || u64::from(spec.output_size) > MAX_ASSET_BYTES
+                {
+                    summary.skipped += 1;
+                    continue;
+                }
+                let Some(full) = archive_entry_path(&archive, index) else {
+                    summary.skipped += 1;
+                    continue;
+                };
+                let relative = if inner.is_empty() {
+                    full
+                } else {
+                    match full.strip_prefix(prefix) {
+                        Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
+                        _ => {
+                            summary.skipped += 1;
+                            continue;
+                        }
+                    }
+                };
+                let target = destination.join(&relative);
+                let Ok(target) = safe_relative(&slash_path(&target)) else {
+                    summary.skipped += 1;
+                    continue;
+                };
+                if project.root.join(&target).symlink_metadata().is_ok() {
+                    summary.skipped += 1;
+                    continue;
+                }
+                let range = match project.read_asset_range(
+                    &archive_path,
+                    spec.offset,
+                    spec.stored_size as usize,
+                ) {
+                    Ok(range) if range.bytes.len() >= spec.stored_size as usize => range,
+                    _ => {
+                        summary.failed += 1;
+                        continue;
+                    }
+                };
+                let bytes = match crate::rpf::prepare_extracted(
+                    &spec,
+                    &range.bytes,
+                    archive.header.version,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        summary.failed += 1;
+                        continue;
+                    }
+                };
+                if summary.bytes + bytes.len() as u64 > MAX_FOLDER_BYTES {
+                    summary.truncated = true;
+                    break 'walk;
+                }
+                if let Some(parent) = target
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    && ensure_project_folders(&project, parent).is_err()
+                {
+                    summary.failed += 1;
+                    continue;
+                }
+                match crate::shell::write_new_project_file(&project, &target, &bytes) {
+                    Ok(()) => {
+                        summary.written += 1;
+                        summary.bytes += bytes.len() as u64;
+                        if summary.files.len() < MAX_FOLDER_LIST {
+                            summary.files.push(slash_path(&target));
+                        } else {
+                            summary.files_truncated = true;
+                        }
+                    }
+                    Err(_) if project.root.join(&target).symlink_metadata().is_ok() => {
+                        summary.skipped += 1;
+                    }
+                    Err(_) => summary.failed += 1,
+                }
+            }
+        }
+        if summary.written > 0 {
+            self.mark_dirty();
+        }
+        Ok(Json(summary))
     }
 
     #[tool(
@@ -1701,6 +1987,7 @@ impl ServerHandler for IjmServer {
                 "project_info"
                 | "list_entries"
                 | "file_info"
+                | "reveal_in_vice"
                 | "read_text"
                 | "checksum"
                 | "search"
@@ -1710,8 +1997,8 @@ impl ServerHandler for IjmServer {
                 | "texture_preview_png"
                 | "drawable_info"
                 | "drawable_preview_png" => (true, false),
-                "write_text" | "archive_replace" | "archive_delete" | "texture_replace"
-                | "texture_delete" | "delete_entry" => (false, true),
+                "write_text" | "restore_backup" | "archive_replace" | "archive_delete"
+                | "texture_replace" | "texture_delete" | "delete_entry" => (false, true),
                 _ => (false, false),
             };
             tool.annotations = Some(
@@ -1843,6 +2130,22 @@ struct ChecksumInfo {
 struct FileInfo {
     path: String,
     bytes: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RevealArgs {
+    /// Project-relative file or archive path.
+    path: String,
+    /// Optional entry path inside the archive.
+    inner_path: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct RevealInfo {
+    path: String,
+    inner_path: Option<String>,
+    is_dir: bool,
+    queued: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1988,6 +2291,30 @@ struct WriteTextArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct RestoreBackupArgs {
+    /// Project-relative file whose sibling `.vice.bak` should be restored.
+    path: String,
+    /// Current SHA-256; the restore is refused if it no longer matches.
+    expected_sha256: Option<String>,
+    /// Must be true after the user approves the restore.
+    confirm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ArchiveExtractFolderArgs {
+    /// Project-relative archive path.
+    path: String,
+    /// Folder inside the archive; the archive root when absent.
+    inner_path: Option<String>,
+    /// Existing project folder; empty means the project root.
+    destination: String,
+    /// Maximum files to write; default 200, capped at 1000.
+    max_files: Option<u32>,
+    /// Must be true after the user approves the extraction.
+    confirm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct ArchiveExtractArgs {
     /// Project-relative archive path.
     path: String,
@@ -2091,6 +2418,20 @@ struct WriteInfo {
     backup: Option<String>,
     bytes: u64,
     sha256: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ExtractFolderSummary {
+    destination: String,
+    written: u32,
+    skipped: u32,
+    failed: u32,
+    bytes: u64,
+    /// The first 100 written paths; `files_truncated` marks a longer list.
+    files: Vec<String>,
+    files_truncated: bool,
+    /// The walk stopped at `max_files` or the total byte cap.
+    truncated: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -2314,6 +2655,45 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Builds the project-relative path named by an archive entry's parent chain.
+fn archive_entry_path(archive: &crate::rpf::RpfArchive, index: usize) -> Option<PathBuf> {
+    let mut parts = Vec::new();
+    let mut current = Some(index);
+    while let Some(entry_index) = current {
+        let entry = archive.entries.get(entry_index)?;
+        if !entry.name.is_empty() {
+            parts.push(entry.name.clone());
+        }
+        current = entry.parent;
+    }
+    parts.reverse();
+    if parts.is_empty() {
+        return None;
+    }
+    safe_relative(&parts.join("/")).ok()
+}
+
+/// Creates each missing folder in `relative` inside the project, refusing
+/// links and non-directory components. Existing folders are accepted.
+fn ensure_project_folders(project: &Project, relative: &Path) -> Result<(), CallToolResult> {
+    let mut current = PathBuf::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(tool_error("the folder path is invalid"));
+        };
+        let parent = current.clone();
+        let name = name.to_string_lossy();
+        current.push(name.as_ref());
+        match project.create_folder(&parent, &name) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_tool_error(error)),
+        }
+    }
+    project.entry_path(relative).map_err(io_tool_error)?;
+    Ok(())
+}
+
 fn read_project_file(project: &Project, path: &Path) -> Result<Vec<u8>, CallToolResult> {
     let probe = project
         .read_asset_range(path, 0, 0)
@@ -2356,6 +2736,37 @@ fn backup_project_file(
         "{}.vice.bak",
         file_name(relative)
     ))))
+}
+
+/// Replaces a regular project file with `bytes`, using a synced sibling temp
+/// file and an atomic rename so a crash never leaves a torn file.
+fn replace_project_bytes(
+    project: &Project,
+    relative: &Path,
+    bytes: &[u8],
+) -> Result<(), CallToolResult> {
+    let target = project.root.join(relative);
+    let metadata = target
+        .symlink_metadata()
+        .map_err(|error| tool_error(error.to_string()))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(tool_error("the target is not a regular project file"));
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| tool_error("the target has no parent folder"))?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".vice-restore-")
+        .tempfile_in(parent)
+        .map_err(|error| tool_error(error.to_string()))?;
+    file.write_all(bytes)
+        .map_err(|error| tool_error(error.to_string()))?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| tool_error(error.to_string()))?;
+    file.persist(&target)
+        .map_err(|error| tool_error(error.error.to_string()))?;
+    Ok(())
 }
 
 fn write_info(
@@ -2623,6 +3034,124 @@ mod tests {
             &list_body(),
         );
         assert_eq!(status, 403);
+    }
+
+    #[test]
+    fn reveal_requests_queue_for_the_ui() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(project.root.join("note.txt"), "hello\n").unwrap();
+        std::fs::write(
+            project.root.join("pack.rpf"),
+            crate::rpf::tests::sample_rpf2_with_data(),
+        )
+        .unwrap();
+        let host = IjmHost::start(0, Some(project)).expect("start IJM");
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("reveal_in_vice"),
+            serde_json::json!({"path": "note.txt"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let reveal = host.take_reveal().expect("queued reveal");
+        assert_eq!(reveal.path, PathBuf::from("note.txt"));
+        assert_eq!(reveal.inner, None);
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("reveal_in_vice"),
+            serde_json::json!({"path": "pack.rpf", "inner_path": "hello.txt"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let reveal = host.take_reveal().expect("queued reveal");
+        assert_eq!(reveal.path, PathBuf::from("pack.rpf"));
+        assert_eq!(reveal.inner.as_deref(), Some("hello.txt"));
+        assert!(!reveal.is_dir);
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("reveal_in_vice"),
+            serde_json::json!({"path": "pack.rpf", "inner_path": "missing"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], true);
+        assert!(host.take_reveal().is_none());
+    }
+
+    #[test]
+    fn extracts_an_archive_folder_without_overwriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(
+            project.root.join("pack.rpf"),
+            crate::rpf::tests::sample_rpf2_with_data(),
+        )
+        .unwrap();
+        std::fs::create_dir(project.root.join("out")).unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("archive_extract_folder"),
+            serde_json::json!({
+                "path": "pack.rpf",
+                "destination": "out",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(value["result"]["structuredContent"]["written"], 2);
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("out").join("hello.txt")).unwrap(),
+            "hello"
+        );
+        assert!(project.root.join("out").join("tex.wtd").is_file());
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("archive_extract_folder"),
+            serde_json::json!({
+                "path": "pack.rpf",
+                "destination": "out",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["structuredContent"]["written"], 0);
+        assert_eq!(value["result"]["structuredContent"]["skipped"], 2);
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("archive_extract_folder"),
+            serde_json::json!({
+                "path": "pack.rpf",
+                "destination": "missing",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], true);
     }
 
     #[test]
@@ -3067,6 +3596,87 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(project.root.join("note.txt")).unwrap(),
             "fresh\n"
+        );
+    }
+
+    #[test]
+    fn restore_backup_restores_and_can_be_repeated() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(project.root.join("note.txt"), "before\n").unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("restore_backup"),
+            serde_json::json!({"path": "note.txt", "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], true);
+        assert!(
+            value["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no backup exists")
+        );
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("read_text"),
+            serde_json::json!({"path": "note.txt"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("write_text"),
+            serde_json::json!({"path": "note.txt", "text": "after\n", "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("restore_backup"),
+            serde_json::json!({"path": "note.txt", "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt.vice.bak")).unwrap(),
+            "after\n"
+        );
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("restore_backup"),
+            serde_json::json!({"path": "note.txt", "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt")).unwrap(),
+            "after\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt.vice.bak")).unwrap(),
+            "before\n"
         );
     }
 

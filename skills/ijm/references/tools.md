@@ -15,6 +15,9 @@ address a file inside an archive, pass the archive path as `path` and set
   `start_line`, `line_count`. The text layer caps files at 1 MiB and a page at
   2,000 lines.
 - `checksum` — SHA-256 for one project file. Argument: `path`.
+- `reveal_in_vice` — show a project file or archive entry in the VICE window.
+  Arguments: `path`, `inner_path`. The request is queued for the UI thread; it
+  does not extract or modify anything.
 - `search` — project file-name or UTF-8 content search. Arguments: `query`,
   `scope` (`files` or `contents`), `limit`.
 
@@ -54,7 +57,13 @@ disk; if anything changed after the read, read it again before writing.
 
 - `write_text` — replace a UTF-8 text file; prior read or `expected_sha256`
   required.
+- `restore_backup` — restore a file from its `.vice.bak`; the current file
+  becomes the new backup, so repeating it undoes the restore.
 - `archive_extract` — extract one entry to a new project-relative file.
+- `archive_extract_folder` — extract a folder subtree into an existing project
+  folder. Never overwrites; skips encrypted, oversized, and unsafe entries.
+  `max_files` defaults to 200 (cap 1000), and the result lists at most the first
+  100 written paths.
 - `archive_replace` — replace one entry from a project source file.
 - `archive_add` — add a project file to an archive folder.
 - `archive_delete` — delete an archive file/folder subtree.

@@ -1585,6 +1585,7 @@ pub struct Shell {
     /// The IJM loopback MCP server, when the user has enabled it.
     pub ijm: Option<crate::ijm::IjmHost>,
     pub ijm_error: Option<String>,
+    pub(crate) pending_ijm_reveal: Option<crate::ijm::IjmReveal>,
     pub history: Vec<Recent>,
     pub feedback: Feedback,
     pub scheduler: Scheduler,
@@ -3059,6 +3060,7 @@ impl Shell {
             prefs: prefs.map(|(prefs, _)| prefs).unwrap_or_default(),
             ijm: None,
             ijm_error: None,
+            pending_ijm_reveal: None,
             history: history.map(|(history, _)| history).unwrap_or_default(),
             store,
             feedback: if errors.is_empty() {
@@ -3107,10 +3109,15 @@ impl Shell {
                     };
                     let dirty = host.take_dirty();
                     let activity = host.take_activity_dirty();
+                    let reveal = host.take_reveal();
                     if dirty {
                         shell.refresh(cx);
                     }
                     if activity {
+                        cx.notify();
+                    }
+                    if let Some(reveal) = reveal {
+                        shell.pending_ijm_reveal = Some(reveal);
                         cx.notify();
                     }
                 });
@@ -4936,6 +4943,26 @@ impl Shell {
         }
         self.read_file_headers(cx);
         cx.notify();
+    }
+
+    /// Handles an IJM reveal request on the UI thread.
+    pub(crate) fn apply_ijm_reveal(
+        &mut self,
+        reveal: crate::ijm::IjmReveal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match reveal.inner {
+            Some(inner) => self.reveal_archive_entry(
+                reveal.path,
+                Vec::new(),
+                PathBuf::from(inner),
+                reveal.is_dir,
+                window,
+                cx,
+            ),
+            None => self.reveal(reveal.path, window, cx),
+        }
     }
 
     /// Applies and saves the theme.

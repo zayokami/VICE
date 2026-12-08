@@ -3959,6 +3959,11 @@ impl Render for Shell {
                 });
             }
         }
+        if let Some(reveal) = self.pending_ijm_reveal.take() {
+            cx.defer_in(window, move |shell, window, cx| {
+                shell.apply_ijm_reveal(reveal, window, cx);
+            });
+        }
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
         let scale = window.scale_factor();

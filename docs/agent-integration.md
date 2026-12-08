@@ -37,9 +37,16 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   an agent rewrite cannot race over the same backup.
 - The bearer token can be rotated from Settings without restarting the server;
   the new token is persisted immediately and the old one stops authenticating.
-- Still pending: reveal/preview UI tools, rate limits, folder extraction,
-  archive-backup restore, batch operations, a checkpoint/rewind ledger, and
-  release packaging of `skills/`.
+- `restore_backup` restores a project file from its `.vice.bak` and makes the
+  pre-restore content the next backup, so the call is reversible.
+- `archive_extract_folder` extracts a subtree without overwriting, skipping
+  encrypted, oversized, and unsafe entries. It is bounded by `max_files`
+  (200 default, 1000 cap), a 2 GiB total byte cap, and a 100-path result list.
+- `reveal_in_vice` queues a file or archive-entry selection for the UI thread;
+  the GUI drains it on its refresh tick and opens the browser or archive view.
+- Still pending: in-UI preview commands (texture/model surfaces), rate limits,
+  batch operations, a richer checkpoint/rewind ledger, and release packaging
+  of `skills/`.
 - Clean production coverage after the IJM handlers landed is 82.25% lines,
   76.60% functions, and 81.17% regions; the CI floors remain 80% / 75% / 78%.
 
