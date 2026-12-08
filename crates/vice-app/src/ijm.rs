@@ -115,6 +115,7 @@ impl IjmHost {
             activity_dirty: AtomicBool::new(false),
             reads: Mutex::new(HashMap::new()),
             reveal: Mutex::new(None),
+            started: Instant::now(),
         });
         let skills_root =
             skills_root().ok_or_else(|| "the bundled IJM skill folder was not found".to_owned())?;
@@ -258,6 +259,7 @@ struct IjmState {
     reads: Mutex<HashMap<String, String>>,
     /// Latest UI reveal request; the GUI drains it on its refresh tick.
     reveal: Mutex<Option<IjmReveal>>,
+    started: Instant,
 }
 
 struct ArchiveWriteGuard {
@@ -644,6 +646,60 @@ impl IjmServer {
             state,
             skills,
         }
+    }
+
+    #[tool(
+        description = "Report IJM server status: version, uptime, open project, write policy, and the last tool call. This works without an open project."
+    )]
+    async fn agent_status(&self) -> Result<Json<AgentStatus>, CallToolResult> {
+        let project = self.project();
+        let last_activity = self
+            .state
+            .activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .front()
+            .cloned();
+        Ok(Json(AgentStatus {
+            name: "IJM".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            uptime_seconds: self.state.started.elapsed().as_secs(),
+            project: project.as_ref().map(|project| project.name.clone()),
+            game: project
+                .as_ref()
+                .map(|project| project.game.label().to_owned()),
+            writes_enabled: self.state.writes.load(Ordering::Relaxed),
+            last_activity: last_activity.map(|activity| StatusActivity {
+                at_unix: activity
+                    .at
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0),
+                tool: activity.tool,
+                ok: activity.ok,
+                millis: u64::try_from(activity.millis).unwrap_or(u64::MAX),
+            }),
+        }))
+    }
+
+    #[tool(description = "Compute the GTA Joaat hash for a name. Works without an open project.")]
+    async fn joaat(
+        &self,
+        Parameters(args): Parameters<JoaatArgs>,
+    ) -> Result<Json<JoaatInfo>, CallToolResult> {
+        let case_sensitive = args.case_sensitive.unwrap_or(false);
+        let hash = if case_sensitive {
+            crate::rpf::joaat_case_sensitive(&args.name)
+        } else {
+            crate::rpf::joaat(&args.name)
+        };
+        Ok(Json(JoaatInfo {
+            name: args.name,
+            case_sensitive,
+            hex: format!("{hash:08X}"),
+            unsigned: hash,
+            signed: hash as i32,
+        }))
     }
 
     #[tool(
@@ -1985,6 +2041,8 @@ impl ServerHandler for IjmServer {
         for tool in &mut tools {
             let (read_only, destructive) = match tool.name.as_ref() {
                 "project_info"
+                | "agent_status"
+                | "joaat"
                 | "list_entries"
                 | "file_info"
                 | "reveal_in_vice"
@@ -2089,6 +2147,42 @@ struct ProjectInfo {
     game: String,
     manifest: String,
     write_access: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct AgentStatus {
+    name: String,
+    version: String,
+    uptime_seconds: u64,
+    project: Option<String>,
+    game: Option<String>,
+    writes_enabled: bool,
+    last_activity: Option<StatusActivity>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct StatusActivity {
+    at_unix: u64,
+    tool: String,
+    ok: bool,
+    millis: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct JoaatArgs {
+    /// Name to hash.
+    name: String,
+    /// Use the case-sensitive variant; the default is case-insensitive.
+    case_sensitive: Option<bool>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct JoaatInfo {
+    name: String,
+    case_sensitive: bool,
+    hex: String,
+    unsigned: u32,
+    signed: i32,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -3870,6 +3964,69 @@ mod tests {
         arguments.remove("path");
         assert_eq!(activity_target(Some(&arguments)), None);
         assert_eq!(activity_target(None), None);
+    }
+
+    #[test]
+    fn status_and_joaat_work_without_a_project() {
+        let host = IjmHost::start(0, None).expect("start IJM");
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("agent_status"),
+            serde_json::json!({}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let info = &value["result"]["structuredContent"];
+        assert_eq!(info["name"], "IJM");
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(info["writes_enabled"], false);
+        assert!(info["project"].is_null());
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("joaat"),
+            serde_json::json!({"name": "Hello"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        let info = &value["result"]["structuredContent"];
+        assert_eq!(info["hex"], format!("{:08X}", crate::rpf::joaat("Hello")));
+        assert_eq!(info["unsigned"], crate::rpf::joaat("Hello"));
+        assert_eq!(info["case_sensitive"], false);
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("joaat"),
+            serde_json::json!({"name": "Hello", "case_sensitive": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        let info = &value["result"]["structuredContent"];
+        assert_eq!(
+            info["hex"],
+            format!("{:08X}", crate::rpf::joaat_case_sensitive("Hello"))
+        );
+        assert_ne!(info["unsigned"], crate::rpf::joaat("Hello"));
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("agent_status"),
+            serde_json::json!({}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(
+            value["result"]["structuredContent"]["last_activity"]["tool"],
+            "joaat"
+        );
     }
 
     #[cfg(windows)]

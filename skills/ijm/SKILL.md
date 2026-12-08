@@ -26,6 +26,8 @@ operate only on the project currently open in VICE.
 
 ## Workflow
 
+- Check the server: `agent_status` for version, project, write policy, and the
+  last call. Hash names with `joaat` when an archive or manifest needs one.
 - Find a file: `project_info` → `list_entries` → `file_info`.
 - Read text: `read_text` with line offsets; keep reads small and paginate.
 - Inspect archives: `archive_list` → `archive_entry_info`, using inner paths.

@@ -7,6 +7,10 @@ address a file inside an archive, pass the archive path as `path` and set
 
 ## Project and files
 
+- `agent_status` — IJM version, uptime, open project, write policy, and the
+  last tool call. Works without a project.
+- `joaat` — GTA Joaat hash for a name. Arguments: `name`, `case_sensitive`
+  (default false). Works without a project.
 - `project_info` — project name, game, manifest name, and write policy.
 - `list_entries` — one project folder. Arguments: `path`, `limit`, `cursor`.
   Omit `path` for the project root. The page is capped at 500 entries.

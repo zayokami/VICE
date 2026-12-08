@@ -44,6 +44,8 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   (200 default, 1000 cap), a 2 GiB total byte cap, and a 100-path result list.
 - `reveal_in_vice` queues a file or archive-entry selection for the UI thread;
   the GUI drains it on its refresh tick and opens the browser or archive view.
+- `agent_status` reports version, uptime, project, write policy, and the last
+  call; `joaat` hashes names. Both work without an open project.
 - Still pending: in-UI preview commands (texture/model surfaces), rate limits,
   batch operations, a richer checkpoint/rewind ledger, and release packaging
   of `skills/`.
