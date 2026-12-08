@@ -81,6 +81,8 @@ disk; if anything changed after the read, read it again before writing.
   a new project `.dds` file. Never overwrites.
 - `texture_replace` — replace a WTD/YTD texture from a project DDS.
 - `texture_add` — append a WTD/YTD texture from a project DDS.
+- `texture_add_many` — append up to 64 DDS textures in one rewrite. Names
+  default to the DDS stems and must be unique.
 - `texture_rename` — rename a WTD texture (YTD is not implemented yet).
 - `texture_delete` — delete a WTD texture (the last texture is refused).
 - `rename_entry` — rename a project file or folder.

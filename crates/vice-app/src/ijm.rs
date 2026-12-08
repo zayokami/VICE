@@ -2120,6 +2120,89 @@ impl IjmServer {
         )?))
     }
 
+    #[tool(
+        description = "Append many DDS textures to a project WTD/YTD in one rewrite. Names default to the DDS stems and must be unique. Keeps a .vice.bak copy."
+    )]
+    async fn texture_add_many(
+        &self,
+        Parameters(args): Parameters<TextureAddManyArgs>,
+    ) -> Result<Json<TextureAddInfo>, CallToolResult> {
+        self.require_write(args.confirm)?;
+        let Some(project) = self.project() else {
+            return Err(no_project());
+        };
+        if args.additions.is_empty() {
+            return Err(tool_error("no textures were chosen"));
+        }
+        if args.additions.len() > 64 {
+            return Err(tool_error("at most 64 textures can be added at once"));
+        }
+        let path = safe_relative(&args.path)?;
+        let bytes = read_project_file(&project, &path)?;
+        let mut seen = HashSet::new();
+        let mut names = Vec::with_capacity(args.additions.len());
+        let mut additions = Vec::with_capacity(args.additions.len());
+        for addition in args.additions {
+            let dds = read_dds_from_project(&project, &addition.dds_path)?;
+            let name = addition.name.or_else(|| {
+                Path::new(&addition.dds_path)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            });
+            let Some(name) = name.filter(|name| !name.is_empty()) else {
+                return Err(tool_error("every texture needs a name"));
+            };
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(tool_error(format!("duplicate texture name: {name}")));
+            }
+            names.push(name.clone());
+            additions.push((name, dds));
+        }
+        let (rebuilt, is_wtd) = match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("wtd") => {
+                let dictionary = crate::wtd::parse(&bytes)
+                    .map_err(|error| tool_error(format!("WTD parse failed: {error}")))?;
+                (
+                    dictionary
+                        .add_textures_from_dds(&additions)
+                        .map_err(tool_error)?,
+                    true,
+                )
+            }
+            Some("ytd") => {
+                let dictionary = crate::ytd::parse(&bytes)
+                    .map_err(|error| tool_error(format!("YTD parse failed: {error}")))?;
+                (
+                    dictionary
+                        .add_textures_from_dds(&additions)
+                        .map_err(tool_error)?,
+                    false,
+                )
+            }
+            _ => return Err(tool_error("the target is not a WTD or YTD dictionary")),
+        };
+        crate::shell::write_dictionary_file(&project, &path, &rebuilt, is_wtd)
+            .map_err(tool_error)?;
+        self.mark_dirty();
+        let info = write_info(
+            &project,
+            &path,
+            Some(path.with_file_name(format!("{}.vice.bak", file_name(&path)))),
+        )?;
+        Ok(Json(TextureAddInfo {
+            path: info.path,
+            backup: info.backup,
+            bytes: info.bytes,
+            sha256: info.sha256,
+            names,
+        }))
+    }
+
     #[tool(description = "Rename a texture in a project WTD dictionary. Keeps a .vice.bak copy.")]
     async fn texture_rename(
         &self,
@@ -2674,6 +2757,33 @@ struct DeleteEntryArgs {
 #[derive(Debug, Serialize, JsonSchema)]
 struct PathInfo {
     path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TextureAddition {
+    /// Project-relative `.dds` source file.
+    dds_path: String,
+    /// Texture name; defaults to the DDS file stem.
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TextureAddManyArgs {
+    /// Project-relative WTD or YTD file.
+    path: String,
+    /// Textures to append; at most 64.
+    additions: Vec<TextureAddition>,
+    /// Must be true after the user approves the write.
+    confirm: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct TextureAddInfo {
+    path: String,
+    backup: Option<String>,
+    bytes: u64,
+    sha256: String,
+    names: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3886,6 +3996,82 @@ mod tests {
             assert_eq!(status, 200, "{value}");
             assert_eq!(value["result"]["isError"], true);
         }
+    }
+
+    #[test]
+    fn adds_many_textures_in_one_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(
+            project.root.join("wall.wtd"),
+            crate::wtd::tests::sample_wtd(),
+        )
+        .unwrap();
+        std::fs::write(project.root.join("one.dds"), crate::texture::sample_dxt1()).unwrap();
+        std::fs::write(project.root.join("two.dds"), crate::texture::sample_dxt1()).unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_add_many"),
+            serde_json::json!({
+                "path": "wall.wtd",
+                "additions": [
+                    {"dds_path": "one.dds", "name": "one"},
+                    {"dds_path": "two.dds"}
+                ],
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(
+            value["result"]["structuredContent"]["names"],
+            serde_json::json!(["one", "two"])
+        );
+        assert!(project.root.join("wall.wtd.vice.bak").is_file());
+        let dictionary = crate::wtd::parse(&std::fs::read(project.root.join("wall.wtd")).unwrap())
+            .expect("parse WTD");
+        assert!(
+            dictionary
+                .textures
+                .iter()
+                .any(|texture| texture.name == "one")
+        );
+        assert!(
+            dictionary
+                .textures
+                .iter()
+                .any(|texture| texture.name == "two")
+        );
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_add_many"),
+            serde_json::json!({
+                "path": "wall.wtd",
+                "additions": [
+                    {"dds_path": "one.dds", "name": "dup"},
+                    {"dds_path": "two.dds", "name": "DUP"}
+                ],
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], true);
+        assert!(
+            value["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("duplicate texture name")
+        );
     }
 
     #[test]
