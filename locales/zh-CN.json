@@ -96,6 +96,8 @@
   "settings.ijm_running": "正在等待 Agent 连接。",
   "settings.ijm_stopped": "星际摇杆机已关闭。",
   "settings.ijm_start_failed": "无法启动星际摇杆机。{reason}",
+  "settings.ijm_writes": "允许 Agent 写入（本次会话）",
+  "settings.ijm_writes_note": "破坏性工具仍然要求 confirm: true，并会保留 .vice.bak 备份。写入权限会在 VICE 重启后重置。",
   "settings.location": "其他游戏项目位置",
   "settings.home_folder": "用户主文件夹",
   "settings.choose_folder": "选择文件夹…",

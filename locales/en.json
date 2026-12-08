@@ -96,6 +96,8 @@
   "settings.ijm_running": "Listening for an agent connection.",
   "settings.ijm_stopped": "IJM is off.",
   "settings.ijm_start_failed": "Couldn’t start IJM. {reason}",
+  "settings.ijm_writes": "Allow agent writes (this session)",
+  "settings.ijm_writes_note": "Destructive tools still require confirm: true and keep .vice.bak backups. Write access resets when VICE restarts.",
   "settings.location": "Other Game project location",
   "settings.home_folder": "Home folder",
   "settings.choose_folder": "Choose folder…",

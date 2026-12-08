@@ -96,6 +96,8 @@
   "settings.ijm_running": "Ожидание подключения агента.",
   "settings.ijm_stopped": "IJM выключен.",
   "settings.ijm_start_failed": "Не удалось запустить IJM. {reason}",
+  "settings.ijm_writes": "Разрешить агенту запись (эта сессия)",
+  "settings.ijm_writes_note": "Для разрушительных инструментов всё равно нужен confirm: true, а резервные копии сохраняются как .vice.bak. При перезапуске VICE доступ на запись сбрасывается.",
   "settings.location": "Расположение проектов Other Game",
   "settings.home_folder": "Домашняя папка",
   "settings.choose_folder": "Выбрать папку…",

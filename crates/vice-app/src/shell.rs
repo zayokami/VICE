@@ -455,7 +455,7 @@ enum YtdLoadError {
     Parse(YtdError),
 }
 
-enum RpfLoadError {
+pub(crate) enum RpfLoadError {
     Read(std::io::Error),
     TooLarge,
     NoKey,
@@ -902,7 +902,7 @@ fn archive_key_from_local_game(
 /// large project does not rescan the game executable for each archive. Dropping
 /// the cache wipes the keys from memory.
 #[derive(Default)]
-struct KeyCache {
+pub(crate) struct KeyCache {
     keys: Vec<(u32, [u8; game_keys::KEY_BYTES])>,
     /// Layouts whose local executable yielded no key; do not rescan for every
     /// archive of the same layout.
@@ -991,7 +991,7 @@ fn read_img3(
     rpf::parse_img3(&toc).map_err(RpfLoadError::Parse)
 }
 
-fn read_archive(
+pub(crate) fn read_archive(
     project: &Project,
     path: &Path,
     last_game: Option<&Path>,
@@ -2179,6 +2179,154 @@ struct ReplaceRequest<'a> {
     cancel: &'a CancelToken,
 }
 
+/// Replaces one archive entry from a project file. Used by IJM's guarded write
+/// tools; the replacement is read from disk by the same verified writer as the
+/// archive surface.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replace_archive_from_project_file(
+    project: &Project,
+    last_game: Option<&Path>,
+    allow_keys: bool,
+    path: &Path,
+    entry_index: usize,
+    expected_name: &str,
+    replacement: &Path,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    let source = project.root.join(path);
+    let replacement = project.root.join(replacement);
+    replace_archive_on_disk(ReplaceRequest {
+        project,
+        last_game,
+        allow_keys,
+        path: &source,
+        entry_index,
+        expected_name,
+        replacement: &replacement,
+        cancel,
+    })
+}
+
+/// Deletes one archive entry from IJM. The same verified temporary/backup path
+/// as the archive surface is used.
+pub(crate) fn delete_archive_from_project(
+    project: &Project,
+    last_game: Option<&Path>,
+    allow_keys: bool,
+    path: &Path,
+    entry: usize,
+    expected_name: &str,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    let disk_path = project.root.join(path);
+    let source = prepare_write_source(project, &disk_path, last_game, allow_keys, cancel)?;
+    let parsed = &source.archive;
+    let current = parsed
+        .entries
+        .get(entry)
+        .ok_or_else(|| "the entry index is out of range".to_owned())?;
+    if current.name != expected_name {
+        return Err("the archive changed while deleting".into());
+    }
+    let parent = disk_path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = tempfile::Builder::new()
+        .prefix(".vice-rpf-")
+        .suffix(&archive_temp_suffix(&disk_path))
+        .tempfile_in(parent)
+        .map_err(|error| error.to_string())?;
+    if parsed.header.version == rpf::IMG3_MAGIC {
+        rpf::edit_img3(
+            &source.source,
+            temp.path(),
+            parsed,
+            rpf::Img3Edit::Delete { index: entry },
+        )?;
+    } else if parsed.header.version == rpf::RPF7_MAGIC {
+        rpf::delete_rpf7_entry(&source.source, temp.path(), parsed, entry)?;
+    } else {
+        rpf::delete_legacy_entry(&source.source, temp.path(), parsed, entry)?;
+    }
+    if let Some(key) = &source.key {
+        encrypt_written_archive(temp.path(), key, source.encryption)?;
+    }
+    let verified = parse_written_archive(temp.path(), source.key.as_ref())?;
+    if verified.entries.len() >= parsed.entries.len() {
+        return Err("the rewritten archive did not verify".into());
+    }
+    commit_archive(temp, &disk_path, &verified)
+}
+
+/// Adds a project file to an archive folder from IJM.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_archive_from_project_file(
+    project: &Project,
+    last_game: Option<&Path>,
+    allow_keys: bool,
+    path: &Path,
+    parent: usize,
+    name: &str,
+    source_path: &Path,
+    resource: bool,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    let bytes = std::fs::read(project.root.join(source_path)).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > rpf::MAX_EXTRACT_BYTES {
+        return Err("the file is too large".into());
+    }
+    let disk_path = project.root.join(path);
+    let source = prepare_write_source(project, &disk_path, last_game, allow_keys, cancel)?;
+    let parsed = &source.archive;
+    let parent_entry = parsed
+        .entries
+        .get(parent)
+        .ok_or_else(|| "the destination folder is out of range".to_owned())?;
+    if !parent_entry.is_dir() {
+        return Err("the destination is not an archive folder".into());
+    }
+    let temp = tempfile::Builder::new()
+        .prefix(".vice-rpf-")
+        .suffix(&archive_temp_suffix(&disk_path))
+        .tempfile_in(disk_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|error| error.to_string())?;
+    if parsed.header.version == rpf::IMG3_MAGIC {
+        rpf::edit_img3(
+            &source.source,
+            temp.path(),
+            parsed,
+            rpf::Img3Edit::Add {
+                name: name.to_owned(),
+                bytes,
+                resource,
+            },
+        )?;
+    } else if parsed.header.version == rpf::RPF7_MAGIC {
+        if resource {
+            rpf::add_rpf7_resource(&source.source, temp.path(), parsed, parent, name, bytes)?;
+        } else {
+            rpf::add_rpf7_file(&source.source, temp.path(), parsed, parent, name, bytes)?;
+        }
+    } else {
+        let entry = if resource {
+            rpf::LegacyNew::Resource(bytes)
+        } else {
+            rpf::LegacyNew::Binary(bytes)
+        };
+        rpf::add_legacy_entry(&source.source, temp.path(), parsed, parent, name, entry)?;
+    }
+    if let Some(key) = &source.key {
+        encrypt_written_archive(temp.path(), key, source.encryption)?;
+    }
+    let verified = parse_written_archive(temp.path(), source.key.as_ref())?;
+    if !verified
+        .entries
+        .iter()
+        .any(|entry| entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err("the added archive entry did not verify".into());
+    }
+    commit_archive(temp, &disk_path, &verified)
+}
+
 /// Rewrites the archive beside itself, verifies the result, and swaps it in
 /// after keeping the original as `<archive>.vice.bak`.
 fn replace_archive_on_disk(request: ReplaceRequest<'_>) -> Result<(), String> {
@@ -2383,7 +2531,11 @@ fn convert_one_dds(
 }
 
 /// Writes a new file beside existing project files without replacing one.
-fn write_new_project_file(project: &Project, relative: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_new_project_file(
+    project: &Project,
+    relative: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
     let target = project.root.join(relative);
     if target.symlink_metadata().is_ok() {
         return Err("a file with this name already exists".into());
@@ -2485,7 +2637,7 @@ fn truncate_texture_name(name: &mut String, limit: usize) {
 /// Writes a rebuilt texture dictionary over its project file. The previous
 /// file is kept as `<file>.vice.bak` after checking that an existing backup
 /// really is a dictionary.
-fn write_dictionary_file(
+pub(crate) fn write_dictionary_file(
     project: &Project,
     relative: &Path,
     bytes: &[u8],
@@ -2618,7 +2770,7 @@ fn commit_archive(
 
 /// Moves one file or folder to the Windows Recycle Bin.
 #[cfg(windows)]
-fn recycle_entry(path: &Path) -> io::Result<()> {
+pub(crate) fn recycle_entry(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
@@ -2644,7 +2796,7 @@ fn recycle_entry(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn recycle_entry(path: &Path) -> io::Result<()> {
+pub(crate) fn recycle_entry(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
@@ -2933,7 +3085,27 @@ impl Shell {
             shell.load(path, None, cx);
         }
         shell.start_recovery_autosave(cx);
+        shell.start_ijm_refresh_loop(cx);
         shell
+    }
+
+    fn start_ijm_refresh_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let result = this.update(cx, |shell, cx| {
+                    if shell.ijm.as_ref().is_some_and(|host| host.take_dirty()) {
+                        shell.refresh(cx);
+                    }
+                });
+                if result.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     fn start_recovery_autosave(&self, cx: &mut Context<Self>) {
@@ -3095,6 +3267,9 @@ impl Shell {
 
     pub fn set_use_local_archive_keys(&mut self, use_keys: bool, cx: &mut Context<Self>) {
         self.prefs.use_local_archive_keys = use_keys;
+        if let Some(host) = &self.ijm {
+            host.set_archive_policy(use_keys, self.prefs.last_game_directory.clone());
+        }
         self.save_prefs(cx);
     }
 
@@ -3117,6 +3292,10 @@ impl Shell {
     fn start_ijm(&mut self, cx: &mut Context<Self>) {
         match crate::ijm::IjmHost::start(self.prefs.ijm_port, self.project.clone()) {
             Ok(host) => {
+                host.set_archive_policy(
+                    self.prefs.use_local_archive_keys,
+                    self.prefs.last_game_directory.clone(),
+                );
                 self.ijm = Some(host);
                 self.ijm_error = None;
             }
@@ -3126,6 +3305,13 @@ impl Shell {
                 self.feedback =
                     Feedback::error(tf("settings.ijm_start_failed", &[("reason", &error)]));
             }
+        }
+        cx.notify();
+    }
+
+    pub fn set_ijm_writes(&mut self, enabled: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = &self.ijm {
+            host.set_writes_enabled(enabled);
         }
         cx.notify();
     }
@@ -3520,6 +3706,12 @@ impl Shell {
             self.prefs.default_directory = Some(folder);
         } else {
             self.prefs.last_game_directory = Some(folder);
+            if let Some(host) = &self.ijm {
+                host.set_archive_policy(
+                    self.prefs.use_local_archive_keys,
+                    self.prefs.last_game_directory.clone(),
+                );
+            }
         }
         self.save_prefs(cx);
         self.load(path, Some(game), cx);

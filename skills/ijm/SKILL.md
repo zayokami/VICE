@@ -28,10 +28,15 @@ operate only on the project currently open in VICE.
 
 - Find a file: `project_info` → `list_entries` → `file_info`.
 - Read text: `read_text` with line offsets; keep reads small and paginate.
+- Inspect archives: `archive_list` → `archive_entry_info`, using inner paths.
+- Inspect dictionaries and drawables: `dictionary_textures`,
+  `texture_preview_png`, `drawable_info`, `drawable_preview_png`.
 - Verify: `checksum` for one file, then report the exact digest and path.
-- Before any future write, state the exact project-relative target and what
-  will change. Write tools are only available when the user enables IJM write
-  access in VICE for the current session.
+- Before a write, inspect/preview the target, state the exact project-relative
+  target and source, and wait for the user's explicit approval.
+- Write tools are only available when the user enables IJM write access in
+  VICE for the current session. Every write requires `confirm: true`.
+- After a write, report the backup path and SHA-256 and inspect the result.
 
 ## Safety rules
 

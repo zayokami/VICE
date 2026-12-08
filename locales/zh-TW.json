@@ -96,6 +96,8 @@
   "settings.ijm_running": "正在等待 Agent 連線。",
   "settings.ijm_stopped": "星際搖桿機已關閉。",
   "settings.ijm_start_failed": "無法啟動星際搖桿機。{reason}",
+  "settings.ijm_writes": "允許 Agent 寫入（本次工作階段）",
+  "settings.ijm_writes_note": "破壞性工具仍然要求 confirm: true，並會保留 .vice.bak 備份。寫入權限會在 VICE 重新啟動後重設。",
   "settings.location": "其他遊戲專案位置",
   "settings.home_folder": "使用者主資料夾",
   "settings.choose_folder": "選擇資料夾…",

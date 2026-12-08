@@ -8034,6 +8034,7 @@ dependencies = [
  "aes",
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "embed-resource",
  "flate2",

@@ -1173,6 +1173,17 @@ impl Shell {
                     |shell, checked, window, cx| shell.set_ijm_enabled(checked, window, cx),
                 ))
                 .child(ijm_status)
+                .when(self.ijm.is_some(), |settings| {
+                    settings.child(toggle_row(
+                        "setting-ijm-writes",
+                        t("settings.ijm_writes"),
+                        t("settings.ijm_writes_note"),
+                        self.ijm.as_ref().is_some_and(|host| host.writes_enabled()),
+                        ink,
+                        cx,
+                        |shell, checked, window, cx| shell.set_ijm_writes(checked, window, cx),
+                    ))
+                })
                 .child(
                     div()
                         .py(px(12.))
@@ -2064,7 +2075,7 @@ impl Shell {
         let groups: [(&'static str, usize); 4] = [
             ("about.group.ui", 2),
             ("about.group.icons", 1),
-            ("about.group.crates", 18),
+            ("about.group.crates", 19),
             ("about.group.grammars", 1),
         ];
         let dependencies: [&[(&str, &str)]; 4] = [
@@ -2080,6 +2091,7 @@ impl Shell {
                 ("aes", "MIT OR Apache-2.0"),
                 ("anyhow", "MIT OR Apache-2.0"),
                 ("axum", "MIT"),
+                ("base64", "MIT OR Apache-2.0"),
                 ("chrono", "MIT OR Apache-2.0"),
                 ("flate2", "MIT OR Apache-2.0"),
                 ("image_dds", "MIT"),

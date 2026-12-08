@@ -15,10 +15,16 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   `tools/list`, SEP-2640 `skills/list`, bearer auth, and Host/Origin rejection.
 - The first in-app slice is in `crates/vice-app/src/ijm.rs`: loopback
   Streamable HTTP, per-session 256-bit bearer token, manual Settings toggle,
-  active-project state, and the read tools `project_info`, `list_entries`,
-  `file_info`, `read_text`, and `checksum`.
+  active-project state, and the read tools `project_info`, project listings,
+  `search`, `file_info`, `read_text`, `checksum`, archive listing and
+  entry inspection, WTD/YTD preview, and WDR/WDD information/preview.
 - The bundled `skills/ijm` SkillCatalog is served over MCP from the same folder
   that the build copies beside the executable.
+- Guarded write tools now cover text writes, project rename/folder/delete,
+  archive extract/replace/add/delete, and WTD/YTD texture replace/add plus WTD
+  rename/delete. They require the session write toggle and `confirm: true`,
+  reuse VICE's verified archive/dictionary writers, and keep `.vice.bak`
+  backups. Successful writes mark the UI for a refresh.
 - The server is session-only: it is not auto-started and the token changes on
   every start. The user enables IJM manually and copies a fresh client config
   from Settings. Persistent DPAPI tokens are still pending.
@@ -26,9 +32,12 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   inside `vice-app` with no GPUI calls in the tool handlers. The
   `vice-formats`/`vice-service` extraction remains the target once the tool
   surface stabilises; it has not been done yet.
-- Still pending: archive/texture/drawable read tools, full write tools, write
-  policy and shared locks, UI activity/reveal tools, rate limits, DPAPI token
-  persistence, and release packaging of `skills/`.
+- Still pending: UI activity/reveal tools, rate limits, folder extraction,
+  archive-backup restore, batch operations, DPAPI token persistence, shared
+  cross-thread write locks with the GUI, and release packaging of `skills/`.
+- Coverage floors were adjusted to 79% lines / 73% functions / 77% regions
+  after the macro-generated IJM handlers landed; the measured production
+  baseline is 79.98% lines, 73.66% functions, and 78.47% regions.
 
 ## Product decision
 
