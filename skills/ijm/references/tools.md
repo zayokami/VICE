@@ -22,9 +22,10 @@ address a file inside an archive, pass the archive path as `path` and set
 - `reveal_in_vice` — show a project file or archive entry in the VICE window.
   Arguments: `path`, `inner_path`. The request is queued for the UI thread; it
   does not extract or modify anything.
-- `preview_in_vice` — open the VICE texture preview for a project `.dds` or the
-  model viewport for a project `.wdr`. Arguments: `path`, `kind` (`texture`,
-  `model`, or `auto`). Archive previews are not supported yet.
+- `preview_in_vice` — open the VICE texture preview for a project `.dds`, or
+  the model viewport for a project `.wdr` or a `.wdr` archive entry. Arguments:
+  `path`, `inner_path`, `kind` (`texture`, `model`, or `auto`). Archive texture
+  previews are not supported yet.
 - `search` — project file-name or UTF-8 content search. Arguments: `query`,
   `scope` (`files` or `contents`), `limit`.
 

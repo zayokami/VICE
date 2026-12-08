@@ -46,8 +46,9 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   the GUI drains it on its refresh tick and opens the browser or archive view.
 - `agent_status` reports version, uptime, project, write policy, and the last
   call; `joaat` hashes names. Both work without an open project.
-- `preview_in_vice` opens the texture preview for a project `.dds` or the model
-  viewport for a project `.wdr`. Archive entry previews are still pending.
+- `preview_in_vice` opens the texture preview for a project `.dds`, the model
+  viewport for a project `.wdr`, or the model viewport for a `.wdr` archive
+  entry. Archive texture previews are still pending.
 - `texture_export_dds` writes a dictionary texture, or copies a DDS file, to a
   new project `.dds`; it refuses existing destinations.
 - Still pending: archive preview commands, rate limits, batch operations, a

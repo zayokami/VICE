@@ -911,6 +911,47 @@ impl IjmServer {
             return Err(no_project());
         };
         let path = safe_relative(&args.path)?;
+        let kind_arg = args
+            .kind
+            .as_deref()
+            .map(|kind| kind.trim().to_ascii_lowercase())
+            .filter(|kind| !kind.is_empty() && kind != "auto");
+        if let Some(inner) = args
+            .inner_path
+            .as_deref()
+            .filter(|inner| !inner.trim_matches('/').is_empty())
+        {
+            let inner = normalize_inner(Some(inner))?;
+            let archive = self
+                .state
+                .archive(&project, &path)
+                .map_err(archive_tool_error)?;
+            let index = find_archive_entry(&archive, &inner)
+                .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
+            let entry = &archive.entries[index];
+            if entry.is_dir() {
+                return Err(tool_error("a folder cannot be previewed"));
+            }
+            if kind_arg.as_deref() == Some("texture") {
+                return Err(tool_error("archive texture previews are not supported yet"));
+            }
+            if !entry.name.to_ascii_lowercase().ends_with(".wdr") {
+                return Err(tool_error("only .wdr archive entries can be previewed"));
+            }
+            self.state.request_reveal(IjmReveal {
+                path: path.clone(),
+                inner: Some(inner.clone()),
+                is_dir: false,
+                preview: Some(IjmPreviewKind::Model),
+            });
+            return Ok(Json(RevealInfo {
+                path: slash_path(&path),
+                inner_path: Some(inner),
+                is_dir: false,
+                preview: Some("model".to_owned()),
+                queued: true,
+            }));
+        }
         project
             .read_asset_range(&path, 0, 0)
             .map_err(io_tool_error)?;
@@ -918,11 +959,6 @@ impl IjmServer {
             .extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or_default();
-        let kind_arg = args
-            .kind
-            .as_deref()
-            .map(|kind| kind.trim().to_ascii_lowercase())
-            .filter(|kind| !kind.is_empty() && kind != "auto");
         let (kind, label) = match (kind_arg.as_deref(), extension) {
             (None, extension) if extension.eq_ignore_ascii_case("dds") => {
                 (IjmPreviewKind::Texture, "texture")
@@ -2376,8 +2412,10 @@ struct RevealInfo {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct PreviewArgs {
-    /// Project-relative `.dds` or `.wdr` file.
+    /// Project-relative `.dds` or `.wdr` file, or an archive path.
     path: String,
+    /// Optional entry path inside an archive.
+    inner_path: Option<String>,
     /// `texture`, `model`, or `auto` (default: by extension).
     kind: Option<String>,
 }
@@ -3391,6 +3429,56 @@ mod tests {
             );
             assert_eq!(status, 200, "{value}");
             assert_eq!(value["result"]["isError"], true);
+        }
+        assert!(host.take_reveal().is_none());
+    }
+
+    #[test]
+    fn archive_preview_rejects_unsupported_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(
+            project.root.join("pack.rpf"),
+            crate::rpf::tests::sample_rpf2_with_data(),
+        )
+        .unwrap();
+        let host = IjmHost::start(0, Some(project)).expect("start IJM");
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        for (arguments, message) in [
+            (
+                serde_json::json!({"path": "pack.rpf", "inner_path": "hello.txt"}),
+                "only .wdr archive entries",
+            ),
+            (
+                serde_json::json!({
+                    "path": "pack.rpf",
+                    "inner_path": "tex.wtd",
+                    "kind": "texture"
+                }),
+                "archive texture previews",
+            ),
+            (
+                serde_json::json!({"path": "pack.rpf", "inner_path": "missing.wdr"}),
+                "archive path not found",
+            ),
+        ] {
+            let (status, value) = call(
+                &endpoint,
+                &token,
+                "tools/call",
+                Some("preview_in_vice"),
+                arguments,
+            );
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(value["result"]["isError"], true);
+            assert!(
+                value["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(message)
+            );
         }
         assert!(host.take_reveal().is_none());
     }

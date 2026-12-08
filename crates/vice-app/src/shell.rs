@@ -1329,6 +1329,20 @@ fn safe_archive_component(name: &str) -> bool {
         && stem.as_bytes()[3] != b'0')
 }
 
+fn find_archive_entry_path(archive: &rpf::RpfArchive, target: &Path) -> Option<usize> {
+    let mut current = 0usize;
+    for component in target.components() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        let name = name.to_string_lossy();
+        current = rpf::sorted_children(archive, current)
+            .into_iter()
+            .find(|&index| archive.entries[index].name.eq_ignore_ascii_case(&name))?;
+    }
+    Some(current)
+}
+
 fn archive_entry_path(archive: &rpf::RpfArchive, index: usize) -> Option<PathBuf> {
     let mut parts = Vec::new();
     let mut current = Some(index);
@@ -4952,27 +4966,37 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(preview) = reveal.preview {
-            match preview {
-                crate::ijm::IjmPreviewKind::Texture => {
-                    self.preview_project_texture(reveal.path, window, cx)
+        let crate::ijm::IjmReveal {
+            path,
+            inner,
+            is_dir,
+            preview,
+        } = reveal;
+        if let Some(preview) = preview {
+            match (preview, inner) {
+                (crate::ijm::IjmPreviewKind::Texture, None) => {
+                    self.preview_project_texture(path, window, cx)
                 }
-                crate::ijm::IjmPreviewKind::Model => {
-                    self.preview_project_model(reveal.path, window, cx)
+                (crate::ijm::IjmPreviewKind::Model, None) => {
+                    self.preview_project_model(path, window, cx)
                 }
+                (crate::ijm::IjmPreviewKind::Model, Some(inner)) => {
+                    self.preview_archive_model_inner(path, inner, window, cx)
+                }
+                (crate::ijm::IjmPreviewKind::Texture, Some(_)) => {}
             }
             return;
         }
-        match reveal.inner {
+        match inner {
             Some(inner) => self.reveal_archive_entry(
-                reveal.path,
+                path,
                 Vec::new(),
                 PathBuf::from(inner),
-                reveal.is_dir,
+                is_dir,
                 window,
                 cx,
             ),
-            None => self.reveal(reveal.path, window, cx),
+            None => self.reveal(path, window, cx),
         }
     }
 
@@ -7290,6 +7314,80 @@ impl Shell {
                     .read_asset_range(&load_path, 0, probe.len as usize)
                     .map_err(|error| read_reason(&error))?;
                 wdr::parse_mesh(&range.bytes).map_err(|error| error.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the model viewport for a `.wdr` entry inside an archive without
+    /// requiring the archive surface to be open first.
+    fn preview_archive_model_inner(
+        &mut self,
+        archive_path: PathBuf,
+        inner: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let source = format!("{} / {inner}", archive_path.display());
+        let last_game = self.prefs.last_game_directory.clone();
+        let allow_keys = self.prefs.use_local_archive_keys;
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.conflicts = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.wtd = None;
+        self.texture_preview = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_model_preview(
+            source,
+            None,
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                let mut cache = KeyCache::default();
+                let archive = read_archive(
+                    &project,
+                    &archive_path,
+                    last_game.as_deref(),
+                    allow_keys,
+                    &mut cache,
+                    &cancel,
+                )
+                .map_err(rpf_error_text)?;
+                let index = find_archive_entry_path(&archive, Path::new(&inner))
+                    .ok_or_else(|| "archive path not found".to_owned())?;
+                let entry = &archive.entries[index];
+                if entry.is_dir() {
+                    return Err("a folder cannot be previewed".to_owned());
+                }
+                let spec = entry
+                    .extract_spec()
+                    .ok_or_else(|| "the entry cannot be extracted".to_owned())?;
+                if spec.encrypted {
+                    return Err("encrypted archive entries cannot be previewed".to_owned());
+                }
+                if u64::from(spec.stored_size) > wdr::MAX_WDR_BYTES
+                    || u64::from(spec.output_size) > wdr::MAX_WDR_BYTES
+                {
+                    return Err("the drawable is too large".to_owned());
+                }
+                let range = project
+                    .read_asset_range(&archive_path, spec.offset, spec.stored_size as usize)
+                    .map_err(|error| error.to_string())?;
+                if range.bytes.len() < spec.stored_size as usize {
+                    return Err("the entry data is incomplete".to_owned());
+                }
+                let bytes = rpf::prepare_extracted(&spec, &range.bytes, archive.header.version)?;
+                wdr::parse_mesh(&bytes).map_err(|error| error.to_string())
             },
             window,
             cx,
