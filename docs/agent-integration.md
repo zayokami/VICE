@@ -25,19 +25,23 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   rename/delete. They require the session write toggle and `confirm: true`,
   reuse VICE's verified archive/dictionary writers, and keep `.vice.bak`
   backups. Successful writes mark the UI for a refresh.
-- The server is session-only: it is not auto-started and the token changes on
-  every start. The user enables IJM manually and copies a fresh client config
-  from Settings. Persistent DPAPI tokens are still pending.
+- The server is session-only: it is not auto-started, and the user enables IJM
+  manually. The token is stable across runs, stored DPAPI-protected in the VICE
+  settings folder on Windows and shown/copied from Settings. Write permission
+  remains session-only.
 - To keep the first slice reviewable, the transport and service boundary start
   inside `vice-app` with no GPUI calls in the tool handlers. The
   `vice-formats`/`vice-service` extraction remains the target once the tool
   surface stabilises; it has not been done yet.
-- Still pending: UI activity/reveal tools, rate limits, folder extraction,
-  archive-backup restore, batch operations, DPAPI token persistence, shared
-  cross-thread write locks with the GUI, and release packaging of `skills/`.
-- Coverage floors were adjusted to 79% lines / 73% functions / 77% regions
-  after the macro-generated IJM handlers landed; the measured production
-  baseline is 79.98% lines, 73.66% functions, and 78.47% regions.
+- Agent archive writes now share the GUI's per-archive lock, so a UI rewrite and
+  an agent rewrite cannot race over the same backup.
+- The bearer token can be rotated from Settings without restarting the server;
+  the new token is persisted immediately and the old one stops authenticating.
+- Still pending: reveal/preview UI tools, rate limits, folder extraction,
+  archive-backup restore, batch operations, a checkpoint/rewind ledger, and
+  release packaging of `skills/`.
+- Clean production coverage after the IJM handlers landed is 82.25% lines,
+  76.60% functions, and 81.17% regions; the CI floors remain 80% / 75% / 78%.
 
 ## Product decision
 
@@ -435,6 +439,38 @@ The About window’s dependency/license list must add `rmcp` (Apache-2.0), `toki
    helpers, activity view, reveal/preview UI tools.
 6. **Hardening** — DPAPI token storage, rate limits, output caps, tests,
    licenses, CI packaging (exe + locales + skills).
+
+## Lessons adopted from the LaBunbun notes
+
+The LaBunbun development notes (`docs/dev/mcp.md`, `tools.md`,
+`output-limits.md`, `crash-consistency.md`, `checkpoint-ledger.md`, and
+`error-handling.md`) were reviewed before extending IJM. The following changes
+come directly from those failure modes:
+
+- Every tool now declares MCP annotations: read tools set
+  `readOnlyHint: true` and `openWorldHint: false`; destructive writes set
+  `readOnlyHint: false` and `destructiveHint: true`. Clients must treat these as
+  hints, not guarantees, but an unannotated tool is fail-closed and cannot be
+  admitted as read-only.
+- The persisted bearer token is written through a synced sibling temp file and
+  rename, not an in-place write, so a killed process cannot leave a torn
+  credential. It is DPAPI-protected on Windows.
+- Archive write-lock keys are canonicalized before insertion. Two spellings of
+  one archive (case, junction, or Windows 8.3 short name) must not acquire two
+  locks.
+- Tool results remain bounded: lists paginate, text reads are paged, previews
+  are images, and error values are short. The MCP client still owns its call
+  timeout and result cap.
+- The IJM skill states that a write must be preceded by inspection and explicit
+  approval; the server separately enforces the session write toggle and
+  `confirm: true`.
+- Text writes are read-before-write gated. `read_text` and `checksum` record the
+  observed SHA-256 per normalized project path; `write_text` refuses a target
+  that was not read and refuses a digest that no longer matches the file. The
+  same digest is returned to the agent and is accepted as `expected_sha256`.
+- Settings → IJM shows a bounded agent activity list (latest 32 calls: time,
+  tool, OK/failed, duration). The GUI wakes on a dirty flag rather than polling
+  the list. A richer checkpoint/rewind ledger is still future work.
 
 ## Open decisions
 

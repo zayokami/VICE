@@ -1030,6 +1030,17 @@ impl Shell {
                             .small()
                             .h(px(size::BUTTON))
                             .px(px(8.)),
+                        )
+                        .child(
+                            action(
+                                "ijm-rotate-token",
+                                t("settings.ijm_rotate"),
+                                cx,
+                                |shell, _, cx| shell.rotate_ijm_token(cx),
+                            )
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.)),
                         ),
                     ink,
                 ))
@@ -1068,6 +1079,71 @@ impl Shell {
                 ink,
             )
         };
+        let ijm_activity = self.ijm.as_ref().map(|host| {
+            let entries = host.activity();
+            let mut list = div().flex().flex_col().gap(px(4.)).pt(px(8.)).child(
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(t("settings.ijm_activity")),
+            );
+            if entries.is_empty() {
+                list = list.child(
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .child(t("settings.ijm_activity_empty")),
+                );
+            } else {
+                for entry in entries.into_iter().take(6) {
+                    let time = chrono::DateTime::<chrono::Local>::from(entry.at)
+                        .format("%H:%M:%S")
+                        .to_string();
+                    let status = div()
+                        .flex_none()
+                        .text_color(if entry.ok { ink.success } else { ink.error })
+                        .child(t(if entry.ok {
+                            "settings.ijm_ok"
+                        } else {
+                            "settings.ijm_failed"
+                        }));
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(size::META))
+                            .child(div().flex_none().text_color(ink.quiet).child(time))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().flex_none().child(entry.tool))
+                                    .when_some(entry.target, |row, target| {
+                                        row.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(ink.quiet)
+                                                .child(target),
+                                        )
+                                    }),
+                            )
+                            .child(status)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(ink.quiet)
+                                    .child(format!("{} ms", entry.millis)),
+                            ),
+                    );
+                }
+            }
+            list
+        });
         div().child(page_title(&t("settings.title"), ink)).child(
             div()
                 .mt(px(8.))
@@ -1221,6 +1297,7 @@ impl Shell {
                         |shell, checked, window, cx| shell.set_ijm_writes(checked, window, cx),
                     ))
                 })
+                .children(ijm_activity)
                 .child(
                     div()
                         .py(px(12.))

@@ -32,8 +32,8 @@ use gpui_kit::{
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use vice_core::{
     EntryKind, Game, MAX_BACKGROUND_JOBS, Preferences, Project, Recent, ResourceHeader,
     SettingsStore, parse_resource_header,
@@ -1539,7 +1539,7 @@ pub struct Shell {
     archive_reveal: Option<ArchiveReveal>,
     pub(crate) archive_texture_focus: FocusHandle,
     /// Archives with a rewrite job in flight; one write per archive at a time.
-    archive_writes: HashSet<PathBuf>,
+    pub(crate) archive_writes: Arc<Mutex<HashSet<PathBuf>>>,
     pub(crate) extract_all_running: bool,
     pub wtd: Option<WtdSurface>,
     wtd_request: u64,
@@ -1675,6 +1675,12 @@ fn dds_export_name(raw: &str, fallback: &str) -> String {
     } else {
         format!("{name}.dds")
     }
+}
+
+/// Canonicalizes an archive's path so the GUI and IJM cannot take two locks on
+/// one file through different spellings, junctions, or Windows short names.
+pub(crate) fn archive_lock_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The one-step backup kept beside an archive that VICE rewrote.
@@ -3008,7 +3014,7 @@ impl Shell {
             archive_texture_large: false,
             archive_reveal: None,
             archive_texture_focus: cx.focus_handle().tab_stop(true),
-            archive_writes: HashSet::new(),
+            archive_writes: Arc::new(Mutex::new(HashSet::new())),
             extract_all_running: false,
             wtd: None,
             wtd_request: 0,
@@ -3096,8 +3102,16 @@ impl Shell {
                     .timer(std::time::Duration::from_millis(500))
                     .await;
                 let result = this.update(cx, |shell, cx| {
-                    if shell.ijm.as_ref().is_some_and(|host| host.take_dirty()) {
+                    let Some(host) = &shell.ijm else {
+                        return;
+                    };
+                    let dirty = host.take_dirty();
+                    let activity = host.take_activity_dirty();
+                    if dirty {
                         shell.refresh(cx);
+                    }
+                    if activity {
+                        cx.notify();
                     }
                 });
                 if result.is_err() {
@@ -3290,7 +3304,12 @@ impl Shell {
     }
 
     fn start_ijm(&mut self, cx: &mut Context<Self>) {
-        match crate::ijm::IjmHost::start(self.prefs.ijm_port, self.project.clone()) {
+        match crate::ijm::IjmHost::start_with_locks(
+            self.prefs.ijm_port,
+            self.project.clone(),
+            self.archive_writes.clone(),
+            Some(crate::ijm::load_or_create_token(&self.store.0)),
+        ) {
             Ok(host) => {
                 host.set_archive_policy(
                     self.prefs.use_local_archive_keys,
@@ -3335,6 +3354,27 @@ impl Shell {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(token));
         self.feedback = Feedback::Status("settings.ijm_copied_value");
+        cx.notify();
+    }
+
+    pub fn rotate_ijm_token(&mut self, cx: &mut Context<Self>) {
+        if self.ijm.is_none() {
+            self.feedback = Feedback::error(t("settings.ijm_off"));
+            cx.notify();
+            return;
+        }
+        match crate::ijm::rotate_token(&self.store.0) {
+            Ok(token) => {
+                if let Some(host) = &mut self.ijm {
+                    host.set_token(token);
+                }
+                self.feedback = Feedback::Status("settings.ijm_token_rotated");
+            }
+            Err(error) => {
+                self.feedback =
+                    Feedback::error(tf("settings.ijm_token_failed", &[("reason", &error)]));
+            }
+        }
         cx.notify();
     }
 
@@ -6632,7 +6672,12 @@ impl Shell {
     /// Reserves an archive for rewriting. A second write is refused until the
     /// first one finishes, so two plans never race over the same backup.
     fn begin_archive_write(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
-        if !self.archive_writes.insert(path.to_path_buf()) {
+        let inserted = self
+            .archive_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(archive_lock_key(path));
+        if !inserted {
             self.feedback = Feedback::error(t("rpf.write_busy"));
             cx.notify();
             return false;
@@ -6641,7 +6686,10 @@ impl Shell {
     }
 
     fn end_archive_write(&mut self, path: &Path) {
-        self.archive_writes.remove(path);
+        self.archive_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&archive_lock_key(path));
     }
 
     /// Whether a write completion still belongs to the open archive and project.

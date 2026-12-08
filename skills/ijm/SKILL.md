@@ -34,6 +34,9 @@ operate only on the project currently open in VICE.
 - Verify: `checksum` for one file, then report the exact digest and path.
 - Before a write, inspect/preview the target, state the exact project-relative
   target and source, and wait for the user's explicit approval.
+- Text writes are read-before-write: call `read_text` (or `checksum`) first and
+  keep the returned `sha256`. If the file changed after that read, read it again
+  before writing.
 - Write tools are only available when the user enables IJM write access in
   VICE for the current session. Every write requires `confirm: true`.
 - After a write, report the backup path and SHA-256 and inspect the result.

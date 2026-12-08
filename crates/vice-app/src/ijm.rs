@@ -7,13 +7,15 @@
 #![allow(clippy::result_large_err)]
 
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -55,6 +57,18 @@ const MAX_LIST_ENTRIES: u32 = 500;
 const MAX_TEXT_LINES: u32 = 2_000;
 const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 
+/// One finished agent tool call. Arguments are deliberately not recorded.
+#[derive(Clone, Debug)]
+pub struct IjmActivity {
+    pub at: SystemTime,
+    pub tool: String,
+    /// Project-relative path, with an inner archive path or texture name when
+    /// the call supplied one.
+    pub target: Option<String>,
+    pub ok: bool,
+    pub millis: u128,
+}
+
 /// The running IJM listener. Drop stops the listener and joins its thread.
 pub struct IjmHost {
     state: Arc<IjmState>,
@@ -65,16 +79,30 @@ pub struct IjmHost {
 }
 
 impl IjmHost {
+    #[cfg(test)]
     pub fn start(port: u16, project: Option<Project>) -> Result<Self, String> {
-        let token = new_token();
+        Self::start_with_locks(port, project, Arc::new(Mutex::new(HashSet::new())), None)
+    }
+
+    pub(crate) fn start_with_locks(
+        port: u16,
+        project: Option<Project>,
+        locks: Arc<Mutex<HashSet<PathBuf>>>,
+        token: Option<String>,
+    ) -> Result<Self, String> {
+        let token = token.unwrap_or_else(new_token);
         let state = Arc::new(IjmState {
             project: RwLock::new(project),
-            token: token.clone(),
+            token: RwLock::new(token.clone()),
             keys: Mutex::new(crate::shell::KeyCache::default()),
             allow_keys: AtomicBool::new(false),
             writes: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
+            locks,
             last_game: RwLock::new(None),
+            activity: Mutex::new(VecDeque::new()),
+            activity_dirty: AtomicBool::new(false),
+            reads: Mutex::new(HashMap::new()),
         });
         let skills_root =
             skills_root().ok_or_else(|| "the bundled IJM skill folder was not found".to_owned())?;
@@ -122,12 +150,29 @@ impl IjmHost {
         &self.token
     }
 
+    /// Replaces the live bearer token. The caller persists it first and must
+    /// tell connected clients to reconnect with the new value.
+    pub fn set_token(&mut self, token: String) {
+        *self
+            .state
+            .token
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = token.clone();
+        self.token = token;
+    }
+
     pub fn set_project(&self, project: Option<Project>) {
         *self
             .state
             .project
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = project;
+        // Read stamps belong to the project they came from.
+        self.state
+            .reads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     pub fn set_archive_policy(&self, allow_keys: bool, last_game: Option<PathBuf>) {
@@ -151,6 +196,20 @@ impl IjmHost {
     pub fn take_dirty(&self) -> bool {
         self.state.dirty.swap(false, Ordering::Relaxed)
     }
+
+    pub fn activity(&self) -> Vec<IjmActivity> {
+        self.state
+            .activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn take_activity_dirty(&self) -> bool {
+        self.state.activity_dirty.swap(false, Ordering::Relaxed)
+    }
 }
 
 impl Drop for IjmHost {
@@ -164,12 +223,33 @@ impl Drop for IjmHost {
 
 struct IjmState {
     project: RwLock<Option<Project>>,
-    token: String,
+    /// Rotatable while the server keeps running.
+    token: RwLock<String>,
     keys: Mutex<crate::shell::KeyCache>,
     allow_keys: AtomicBool,
     writes: AtomicBool,
     dirty: AtomicBool,
+    /// Shared with the GUI: one archive writer at a time across both paths.
+    locks: Arc<Mutex<HashSet<PathBuf>>>,
     last_game: RwLock<Option<PathBuf>>,
+    activity: Mutex<VecDeque<IjmActivity>>,
+    activity_dirty: AtomicBool,
+    /// Digests observed by read tools, keyed by normalized project-relative path.
+    reads: Mutex<HashMap<String, String>>,
+}
+
+struct ArchiveWriteGuard {
+    locks: Arc<Mutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl Drop for ArchiveWriteGuard {
+    fn drop(&mut self) {
+        self.locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.path);
+    }
 }
 
 impl IjmState {
@@ -178,6 +258,61 @@ impl IjmState {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn lock_archive(&self, path: PathBuf) -> Result<ArchiveWriteGuard, CallToolResult> {
+        let path = crate::shell::archive_lock_key(&path);
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !locks.insert(path.clone()) {
+            return Err(tool_error(
+                "the archive is already being written by VICE or another agent",
+            ));
+        }
+        drop(locks);
+        Ok(ArchiveWriteGuard {
+            locks: self.locks.clone(),
+            path,
+        })
+    }
+
+    fn record_read(&self, path: &Path, sha256: &str) {
+        let mut reads = self
+            .reads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Bound the ledger; the oldest entries are the least useful.
+        if reads.len() >= 512 {
+            reads.clear();
+        }
+        reads.insert(read_key(path), sha256.to_owned());
+    }
+
+    fn read_digest(&self, path: &Path) -> Option<String> {
+        self.reads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&read_key(path))
+            .cloned()
+    }
+
+    fn record_activity(&self, tool: String, target: Option<String>, ok: bool, elapsed: Duration) {
+        let mut activity = self
+            .activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        activity.push_front(IjmActivity {
+            at: SystemTime::now(),
+            tool,
+            target,
+            ok,
+            millis: elapsed.as_millis(),
+        });
+        activity.truncate(32);
+        drop(activity);
+        self.activity_dirty.store(true, Ordering::Relaxed);
     }
 
     fn archive(
@@ -207,6 +342,138 @@ impl IjmState {
 
 fn new_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// Loads the stable IJM token from the VICE settings folder, creating and
+/// protecting a new one when needed. The token is a credential: the persisted
+/// bytes are DPAPI-protected on Windows and the value is never logged.
+pub fn load_or_create_token(store: &Path) -> String {
+    let path = store.join("ijm-token");
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Some(token) = unprotect_token(&bytes)
+        && valid_token(&token)
+    {
+        return token;
+    }
+    let token = new_token();
+    let _ = persist_token(store, &token);
+    token
+}
+
+/// Creates and persists a fresh bearer token without restarting the server.
+pub fn rotate_token(store: &Path) -> Result<String, String> {
+    let token = new_token();
+    persist_token(store, &token)?;
+    Ok(token)
+}
+
+fn persist_token(store: &Path, token: &str) -> Result<(), String> {
+    let bytes = protect_token(token.as_bytes())
+        .ok_or_else(|| "the token could not be protected".to_owned())?;
+    std::fs::create_dir_all(store).map_err(|error| error.to_string())?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".ijm-token-")
+        .tempfile_in(store)
+        .map_err(|error| error.to_string())?;
+    file.write_all(&bytes).map_err(|error| error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.persist(store.join("ijm-token"))
+        .map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(windows)]
+fn protect_token(data: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData},
+    };
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(data.len()).ok()?,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: input points at `data` for the duration of the call; output is
+    // initialized by DPAPI and freed below.
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: a successful DPAPI call returns a LocalAlloc buffer of cbData bytes.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    // SAFETY: the buffer came from LocalAlloc inside CryptProtectData.
+    unsafe {
+        LocalFree(output.pbData as _);
+    }
+    Some(bytes)
+}
+
+#[cfg(not(windows))]
+fn protect_token(data: &[u8]) -> Option<Vec<u8>> {
+    Some(data.to_vec())
+}
+
+#[cfg(windows)]
+fn unprotect_token(data: &[u8]) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+        },
+    };
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(data.len()).ok()?,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: input points at `data` for the duration of the call; output is
+    // initialized by DPAPI and freed below.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: a successful DPAPI call returns a LocalAlloc buffer of cbData bytes.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    // SAFETY: the buffer came from LocalAlloc inside CryptUnprotectData.
+    unsafe {
+        LocalFree(output.pbData as _);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(not(windows))]
+fn unprotect_token(data: &[u8]) -> Option<String> {
+    String::from_utf8(data.to_vec()).ok()
 }
 
 fn skills_root() -> Option<PathBuf> {
@@ -305,7 +572,12 @@ async fn authorize(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if supplied.is_some_and(|token| constant_time_eq(token.as_bytes(), state.token.as_bytes())) {
+    let expected = state
+        .token
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if supplied.is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes())) {
         next.run(request).await
     } else {
         let mut response = StatusCode::UNAUTHORIZED.into_response();
@@ -414,19 +686,24 @@ impl IjmServer {
         let Some(project) = self.project() else {
             return Err(no_project());
         };
-        let path = Path::new(&args.path);
-        let document = project.open_text(path).map_err(io_tool_error)?;
+        let path = safe_relative(&args.path)?;
+        let document = project.open_text(&path).map_err(io_tool_error)?;
+        let sha256 = project
+            .asset_sha256(&path, || false)
+            .map_err(io_tool_error)?;
+        self.state.record_read(&path, &sha256);
         let lines = document.text.lines().collect::<Vec<_>>();
         let total = lines.len();
         let start = (args.start_line.unwrap_or(0) as usize).min(total);
         let count = args.line_count.unwrap_or(200).min(MAX_TEXT_LINES) as usize;
         let end = start.saturating_add(count).min(total);
         Ok(Json(TextPage {
-            path: slash_path(path),
+            path: slash_path(&path),
             start_line: start as u32,
             line_count: (end - start) as u32,
             total_lines: total as u32,
             next_line: (end < total).then_some(end as u32),
+            sha256,
             text: lines[start..end].join("\n"),
         }))
     }
@@ -439,15 +716,16 @@ impl IjmServer {
         let Some(project) = self.project() else {
             return Err(no_project());
         };
-        let path = Path::new(&args.path);
+        let path = safe_relative(&args.path)?;
         let sha256 = project
-            .asset_sha256(path, || false)
+            .asset_sha256(&path, || false)
             .map_err(io_tool_error)?;
+        self.state.record_read(&path, &sha256);
         let range = project
-            .read_asset_range(path, 0, 0)
+            .read_asset_range(&path, 0, 0)
             .map_err(io_tool_error)?;
         Ok(Json(ChecksumInfo {
-            path: slash_path(path),
+            path: slash_path(&path),
             bytes: range.len,
             sha256,
         }))
@@ -755,7 +1033,7 @@ impl IjmServer {
     }
 
     #[tool(
-        description = "Replace a UTF-8 project text file after explicit confirmation. Keeps a .vice.bak copy."
+        description = "Replace a UTF-8 project text file after explicit confirmation. Requires a prior read_text or checksum, or an expected_sha256. Keeps a .vice.bak copy."
     )]
     async fn write_text(
         &self,
@@ -769,15 +1047,21 @@ impl IjmServer {
         project
             .read_asset_range(&path, 0, 0)
             .map_err(io_tool_error)?;
-        if let Some(expected) = &args.expected_sha256 {
-            let actual = project
-                .asset_sha256(&path, || false)
-                .map_err(io_tool_error)?;
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(tool_error(format!(
-                    "the file changed: expected {expected}, found {actual}"
-                )));
-            }
+        let actual = project
+            .asset_sha256(&path, || false)
+            .map_err(io_tool_error)?;
+        let expected = match &args.expected_sha256 {
+            Some(expected) => expected.clone(),
+            None => self.state.read_digest(&path).ok_or_else(|| {
+                tool_error(
+                    "read the file first with read_text or checksum, or pass expected_sha256",
+                )
+            })?,
+        };
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(tool_error(format!(
+                "the file changed since it was read: expected {expected}, found {actual}; read it again before writing"
+            )));
         }
         let backup = backup_project_file(&project, &path)?;
         let mut document = project.open_text(&path).map_err(io_tool_error)?;
@@ -785,7 +1069,9 @@ impl IjmServer {
             .save_text(&mut document, &args.text)
             .map_err(io_tool_error)?;
         self.mark_dirty();
-        Ok(Json(write_info(&project, &path, backup)?))
+        let info = write_info(&project, &path, backup)?;
+        self.state.record_read(&path, &info.sha256);
+        Ok(Json(info))
     }
 
     #[tool(description = "Search project file names or UTF-8 text contents.")]
@@ -981,6 +1267,7 @@ impl IjmServer {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let _guard = self.state.lock_archive(project.root.join(&path))?;
         crate::shell::replace_archive_from_project_file(
             &project,
             last_game.as_deref(),
@@ -1037,6 +1324,7 @@ impl IjmServer {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let _guard = self.state.lock_archive(project.root.join(&path))?;
         crate::shell::add_archive_from_project_file(
             &project,
             last_game.as_deref(),
@@ -1086,6 +1374,7 @@ impl IjmServer {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let _guard = self.state.lock_archive(project.root.join(&path))?;
         crate::shell::delete_archive_from_project(
             &project,
             last_game.as_deref(),
@@ -1406,8 +1695,35 @@ impl ServerHandler for IjmServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools = self.tools.list_all();
+        for tool in &mut tools {
+            let (read_only, destructive) = match tool.name.as_ref() {
+                "project_info"
+                | "list_entries"
+                | "file_info"
+                | "read_text"
+                | "checksum"
+                | "search"
+                | "archive_list"
+                | "archive_entry_info"
+                | "dictionary_textures"
+                | "texture_preview_png"
+                | "drawable_info"
+                | "drawable_preview_png" => (true, false),
+                "write_text" | "archive_replace" | "archive_delete" | "texture_replace"
+                | "texture_delete" | "delete_entry" => (false, true),
+                _ => (false, false),
+            };
+            tool.annotations = Some(
+                rmcp::model::ToolAnnotations::new()
+                    .read_only(read_only)
+                    .destructive(destructive)
+                    .idempotent(read_only)
+                    .open_world(false),
+            );
+        }
         Ok(ListToolsResult {
-            tools: self.tools.list_all(),
+            tools,
             ..Default::default()
         })
     }
@@ -1417,9 +1733,23 @@ impl ServerHandler for IjmServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.tools
+        let tool = request.name.to_string();
+        let target = activity_target(request.arguments.as_ref());
+        let started = Instant::now();
+        let response = self
+            .tools
             .call(ToolCallContext::new(self, request, context))
-            .await
+            .await;
+        let ok = response
+            .as_ref()
+            .map(|response| match response {
+                CallToolResponse::Complete(result) => !result.is_error.unwrap_or(false),
+                _ => true,
+            })
+            .unwrap_or(false);
+        self.state
+            .record_activity(tool, target, ok, started.elapsed());
+        response
     }
 
     async fn list_skills(
@@ -1497,6 +1827,8 @@ struct TextPage {
     line_count: u32,
     total_lines: u32,
     next_line: Option<u32>,
+    /// Digest of the whole file, for `write_text`'s `expected_sha256`.
+    sha256: String,
     text: String,
 }
 
@@ -1647,7 +1979,9 @@ struct WriteTextArgs {
     path: String,
     /// Complete replacement UTF-8 text.
     text: String,
-    /// Optional current SHA-256; the write is refused if it no longer matches.
+    /// Current SHA-256 from read_text or checksum. When omitted, the digest
+    /// remembered by a prior read in this session is used; without either,
+    /// the write is refused.
     expected_sha256: Option<String>,
     /// Must be true after the user approves the write.
     confirm: bool,
@@ -2047,6 +2381,33 @@ fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+fn read_key(path: &Path) -> String {
+    let key = slash_path(path);
+    #[cfg(windows)]
+    let key = key.to_ascii_lowercase();
+    key
+}
+
+/// A short display target for the agent activity list. Arguments are not stored.
+fn activity_target(
+    arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let arguments = arguments?;
+    let mut target = arguments.get("path")?.as_str()?.to_owned();
+    if let Some(inner) = arguments
+        .get("inner_path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|inner| !inner.is_empty())
+    {
+        target.push_str(" › ");
+        target.push_str(inner);
+    } else if let Some(texture) = arguments.get("texture").and_then(serde_json::Value::as_str) {
+        target.push_str(": ");
+        target.push_str(texture);
+    }
+    Some(target)
+}
+
 fn io_tool_error(error: std::io::Error) -> CallToolResult {
     tool_error(error.to_string())
 }
@@ -2173,6 +2534,19 @@ mod tests {
         ] {
             assert!(names.contains(&name), "{name} missing from {names:?}");
         }
+        let tools = value["result"]["tools"].as_array().unwrap();
+        let project_info = tools
+            .iter()
+            .find(|tool| tool["name"] == "project_info")
+            .unwrap();
+        assert_eq!(project_info["annotations"]["readOnlyHint"], true);
+        assert_eq!(project_info["annotations"]["openWorldHint"], false);
+        let write_text = tools
+            .iter()
+            .find(|tool| tool["name"] == "write_text")
+            .unwrap();
+        assert_eq!(write_text["annotations"]["readOnlyHint"], false);
+        assert_eq!(write_text["annotations"]["destructiveHint"], true);
 
         let (status, value) = call(
             &endpoint,
@@ -2371,6 +2745,16 @@ mod tests {
         host.set_writes_enabled(true);
         let token = host.token().to_owned();
         let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("read_text"),
+            serde_json::json!({"path": "note.txt"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["structuredContent"]["text"], "before");
 
         let (status, value) = call(
             &endpoint,
@@ -2585,6 +2969,108 @@ mod tests {
     }
 
     #[test]
+    fn write_text_requires_a_fresh_read_before_overwriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(project.root.join("note.txt"), "before\n").unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("write_text"),
+            serde_json::json!({"path": "note.txt", "text": "blind\n", "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], true);
+        assert!(
+            value["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read the file first")
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt")).unwrap(),
+            "before\n"
+        );
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("read_text"),
+            serde_json::json!({"path": "note.txt"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        let digest = value["result"]["structuredContent"]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        std::fs::write(project.root.join("note.txt"), "external\n").unwrap();
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("write_text"),
+            serde_json::json!({"path": "note.txt", "text": "stale\n", "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], true);
+        assert!(
+            value["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("changed since it was read")
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt")).unwrap(),
+            "external\n"
+        );
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("write_text"),
+            serde_json::json!({
+                "path": "note.txt",
+                "text": "fresh\n",
+                "expected_sha256": digest,
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], true);
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("checksum"),
+            serde_json::json!({"path": "note.txt"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("write_text"),
+            serde_json::json!({"path": "note.txt", "text": "fresh\n", "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt")).unwrap(),
+            "fresh\n"
+        );
+    }
+
+    #[test]
     fn write_tools_refuse_until_the_session_allows_writes() {
         let temp = tempfile::tempdir().unwrap();
         let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
@@ -2722,6 +3208,101 @@ mod tests {
         );
         assert_eq!(status, 200, "{value}");
         assert_eq!(value["result"]["isError"], true);
+    }
+
+    #[test]
+    fn activity_ledger_keeps_recent_calls_and_marks_refresh() {
+        let host = IjmHost::start(0, None).expect("start IJM");
+        assert!(host.activity().is_empty());
+        assert!(!host.take_activity_dirty());
+        host.state.record_activity(
+            "project_info".into(),
+            Some("note.txt".into()),
+            true,
+            Duration::from_millis(7),
+        );
+        assert!(host.take_activity_dirty());
+        let entries = host.activity();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tool, "project_info");
+        assert_eq!(entries[0].target.as_deref(), Some("note.txt"));
+        assert!(entries[0].ok);
+        assert_eq!(entries[0].millis, 7);
+        for index in 0..40 {
+            host.state.record_activity(
+                format!("call-{index}"),
+                None,
+                index % 2 == 0,
+                Duration::ZERO,
+            );
+        }
+        let entries = host.activity();
+        assert_eq!(entries.len(), 32);
+        assert_eq!(entries[0].tool, "call-39");
+        assert!(!entries[0].ok);
+    }
+
+    #[test]
+    fn activity_targets_include_inner_paths_and_textures() {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("path".into(), serde_json::json!("pack.rpf"));
+        arguments.insert("inner_path".into(), serde_json::json!("cars/a.wft"));
+        arguments.insert("texture".into(), serde_json::json!("paint"));
+        assert_eq!(
+            activity_target(Some(&arguments)).as_deref(),
+            Some("pack.rpf › cars/a.wft")
+        );
+        arguments.remove("inner_path");
+        assert_eq!(
+            activity_target(Some(&arguments)).as_deref(),
+            Some("pack.rpf: paint")
+        );
+        arguments.remove("path");
+        assert_eq!(activity_target(Some(&arguments)), None);
+        assert_eq!(activity_target(None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persists_a_protected_token() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = load_or_create_token(temp.path());
+        let second = load_or_create_token(temp.path());
+        assert_eq!(first, second);
+        assert!(valid_token(&first));
+        let stored = std::fs::read(temp.path().join("ijm-token")).unwrap();
+        assert_ne!(stored, first.as_bytes());
+        std::fs::write(temp.path().join("ijm-token"), b"broken").unwrap();
+        let third = load_or_create_token(temp.path());
+        assert!(valid_token(&third));
+        assert_ne!(third, first);
+    }
+
+    #[test]
+    fn rotated_tokens_replace_the_live_credential() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = IjmHost::start(0, None).expect("start IJM");
+        let old = host.token().to_owned();
+        let new = rotate_token(temp.path()).expect("rotate token");
+        assert!(valid_token(&new));
+        assert_eq!(load_or_create_token(temp.path()), new);
+        host.set_token(new.clone());
+        let (status, _) = call(
+            host.endpoint(),
+            &old,
+            "tools/list",
+            None,
+            serde_json::json!({}),
+        );
+        assert_eq!(status, 401);
+        let (status, value) = call(
+            host.endpoint(),
+            &new,
+            "tools/list",
+            None,
+            serde_json::json!({}),
+        );
+        assert_eq!(status, 200, "{value}");
     }
 
     #[test]

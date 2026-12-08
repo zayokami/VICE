@@ -90,7 +90,7 @@ jobs:
       - name: Enforce coverage floor
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/vice-coverage-target
-        run: cargo llvm-cov report --ignore-filename-regex 'workspace_test\.rs$' --fail-under-lines 79 --fail-under-functions 73 --fail-under-regions 77
+        run: cargo llvm-cov report --ignore-filename-regex 'workspace_test\.rs$' --fail-under-lines 80 --fail-under-functions 75 --fail-under-regions 78
 
       - name: Publish coverage summary
         if: always()

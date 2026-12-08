@@ -46,7 +46,14 @@ VICE session, and every call must set `confirm: true` after the user approves
 the exact target. VICE keeps the previous archive or dictionary as
 `<name>.vice.bak` and verifies rewritten archives before swapping them in.
 
-- `write_text` — replace a UTF-8 text file; optional `expected_sha256`.
+Text edits are gated read-before-write: `write_text` refuses unless this session
+already read the file with `read_text` or `checksum`, or the call supplies the
+current `expected_sha256`. The remembered digest must still match the file on
+disk; if anything changed after the read, read it again before writing.
+`read_text` and `checksum` return the digest to pass back.
+
+- `write_text` — replace a UTF-8 text file; prior read or `expected_sha256`
+  required.
 - `archive_extract` — extract one entry to a new project-relative file.
 - `archive_replace` — replace one entry from a project source file.
 - `archive_add` — add a project file to an archive folder.
