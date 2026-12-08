@@ -4971,6 +4971,7 @@ impl Shell {
             inner,
             is_dir,
             preview,
+            texture_info,
         } = reveal;
         if let Some(preview) = preview {
             match (preview, inner) {
@@ -4983,7 +4984,11 @@ impl Shell {
                 (crate::ijm::IjmPreviewKind::Model, Some(inner)) => {
                     self.preview_archive_model_inner(path, inner, window, cx)
                 }
-                (crate::ijm::IjmPreviewKind::Texture, Some(_)) => {}
+                (crate::ijm::IjmPreviewKind::Texture, Some(inner)) => {
+                    if let Some(info) = texture_info {
+                        self.preview_archive_texture_inner(path, inner, info, window, cx);
+                    }
+                }
             }
             return;
         }
@@ -7172,6 +7177,26 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let load_path = path.clone();
+        self.start_texture_preview_loader(
+            path,
+            info,
+            move |_cancel| texture::decode_file(&project, &load_path),
+            window,
+            cx,
+        );
+    }
+
+    fn start_texture_preview_loader(
+        &mut self,
+        path: PathBuf,
+        info: texture::DdsInfo,
+        loader: impl FnOnce(CancelToken) -> Result<texture::DecodedTexture, PreviewFailure>
+        + Send
+        + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_surface_jobs();
         self.texture_request += 1;
         let id = self.texture_request;
@@ -7198,7 +7223,7 @@ impl Shell {
         let read = self.scheduler.submit(
             Priority::Normal,
             Some(format!("texture-decode:{id}")),
-            move |_cancel| texture::decode_file(&project, &path),
+            loader,
         );
         cx.spawn(async move |this, cx| {
             let result = match read.await {
@@ -7388,6 +7413,86 @@ impl Shell {
                 }
                 let bytes = rpf::prepare_extracted(&spec, &range.bytes, archive.header.version)?;
                 wdr::parse_mesh(&bytes).map_err(|error| error.to_string())
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the texture preview for a `.dds` entry inside an archive.
+    fn preview_archive_texture_inner(
+        &mut self,
+        archive_path: PathBuf,
+        inner: String,
+        info: texture::DdsInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let last_game = self.prefs.last_game_directory.clone();
+        let allow_keys = self.prefs.use_local_archive_keys;
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.conflicts = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.wtd = None;
+        self.compact_pane = CompactPane::Content;
+        let display = PathBuf::from(format!("{} / {inner}", archive_path.display()));
+        self.start_texture_preview_loader(
+            display,
+            info,
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err(PreviewFailure::Decode("cancelled".to_owned()));
+                }
+                let mut cache = KeyCache::default();
+                let archive = read_archive(
+                    &project,
+                    &archive_path,
+                    last_game.as_deref(),
+                    allow_keys,
+                    &mut cache,
+                    &cancel,
+                )
+                .map_err(|error| PreviewFailure::Decode(rpf_error_text(error)))?;
+                let index = find_archive_entry_path(&archive, Path::new(&inner))
+                    .ok_or_else(|| PreviewFailure::Decode("archive path not found".to_owned()))?;
+                let entry = &archive.entries[index];
+                if entry.is_dir() {
+                    return Err(PreviewFailure::Decode(
+                        "a folder cannot be previewed".to_owned(),
+                    ));
+                }
+                let spec = entry.extract_spec().ok_or_else(|| {
+                    PreviewFailure::Decode("the entry cannot be extracted".to_owned())
+                })?;
+                if spec.encrypted {
+                    return Err(PreviewFailure::Decode(
+                        "encrypted archive entries cannot be previewed".to_owned(),
+                    ));
+                }
+                if u64::from(spec.stored_size) > texture::MAX_TEXTURE_BYTES
+                    || u64::from(spec.output_size) > texture::MAX_TEXTURE_BYTES
+                {
+                    return Err(PreviewFailure::TooLarge);
+                }
+                let range = project
+                    .read_asset_range(&archive_path, spec.offset, spec.stored_size as usize)
+                    .map_err(PreviewFailure::Read)?;
+                if range.bytes.len() < spec.stored_size as usize {
+                    return Err(PreviewFailure::Decode(
+                        "the entry data is incomplete".to_owned(),
+                    ));
+                }
+                let bytes = rpf::prepare_extracted(&spec, &range.bytes, archive.header.version)
+                    .map_err(PreviewFailure::Decode)?;
+                texture::decode_dds(&bytes, 0).map_err(PreviewFailure::Decode)
             },
             window,
             cx,

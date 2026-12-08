@@ -40,8 +40,8 @@ operate only on the project currently open in VICE.
 - Verify: `checksum` for one file, then report the exact digest and path.
 - To show the user something, call `reveal_in_vice`; it queues the selection or
   archive view in the running VICE window without changing project files. Use
-  `preview_in_vice` for a project `.dds` texture, a project `.wdr`, or a `.wdr`
-  archive entry.
+  `preview_in_vice` for a `.dds` texture or `.wdr` model, in the project or an
+  archive.
 - Before a write, inspect/preview the target, state the exact project-relative
   target and source, and wait for the user's explicit approval.
 - Text writes are read-before-write: call `read_text` (or `checksum`) first and

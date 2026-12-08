@@ -46,14 +46,14 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   the GUI drains it on its refresh tick and opens the browser or archive view.
 - `agent_status` reports version, uptime, project, write policy, and the last
   call; `joaat` hashes names. Both work without an open project.
-- `preview_in_vice` opens the texture preview for a project `.dds`, the model
-  viewport for a project `.wdr`, or the model viewport for a `.wdr` archive
-  entry. Archive texture previews are still pending.
+- `preview_in_vice` opens the texture preview for a `.dds` or the model
+  viewport for a `.wdr`, in the project or inside an archive. Archive entries
+  are read through the scheduler with the same cancellation and size limits.
 - `texture_export_dds` writes a dictionary texture, or copies a DDS file, to a
   new project `.dds`; it refuses existing destinations.
 - CI packages the Release executable with `locales/`, `skills/`, and the
   license/notice files as the `vice-windows` artifact.
-- Still pending: archive texture previews, rate limits, batch operations, and a
+- Still pending: rate limits beyond the request cap, batch operations, and a
   richer checkpoint/rewind ledger.
 - Clean production coverage after the IJM handlers landed is 82.25% lines,
   76.60% functions, and 81.17% regions; the CI floors remain 80% / 75% / 78%.

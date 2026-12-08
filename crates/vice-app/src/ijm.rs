@@ -75,6 +75,8 @@ pub struct IjmReveal {
     pub inner: Option<String>,
     pub is_dir: bool,
     pub preview: Option<IjmPreviewKind>,
+    /// DDS metadata when previewing an archive texture entry.
+    pub texture_info: Option<crate::texture::DdsInfo>,
 }
 
 /// One finished agent tool call. Arguments are deliberately not recorded.
@@ -878,6 +880,7 @@ impl IjmServer {
                 inner: Some(inner.clone()),
                 is_dir,
                 preview: None,
+                texture_info: None,
             });
             Ok(Json(RevealInfo {
                 path: slash_path(&path),
@@ -895,6 +898,7 @@ impl IjmServer {
                 inner: None,
                 is_dir: false,
                 preview: None,
+                texture_info: None,
             });
             Ok(Json(RevealInfo {
                 path: slash_path(&path),
@@ -938,23 +942,59 @@ impl IjmServer {
             if entry.is_dir() {
                 return Err(tool_error("a folder cannot be previewed"));
             }
-            if kind_arg.as_deref() == Some("texture") {
-                return Err(tool_error("archive texture previews are not supported yet"));
-            }
-            if !entry.name.to_ascii_lowercase().ends_with(".wdr") {
-                return Err(tool_error("only .wdr archive entries can be previewed"));
-            }
+            let lower = entry.name.to_ascii_lowercase();
+            let is_wdr = lower.ends_with(".wdr");
+            let is_dds = lower.ends_with(".dds");
+            let kind = match kind_arg.as_deref() {
+                Some("texture") if is_dds => IjmPreviewKind::Texture,
+                Some("model") if is_wdr => IjmPreviewKind::Model,
+                Some(_) => {
+                    return Err(tool_error(
+                        "preview kind must be texture or model, and match the entry",
+                    ));
+                }
+                None if is_dds => IjmPreviewKind::Texture,
+                None if is_wdr => IjmPreviewKind::Model,
+                None => {
+                    return Err(tool_error(
+                        "only .dds and .wdr archive entries can be previewed",
+                    ));
+                }
+            };
+            let texture_info = if kind == IjmPreviewKind::Texture {
+                let (bytes, _) = self.read_asset(
+                    &project,
+                    &AssetArgs {
+                        path: args.path.clone(),
+                        inner_path: Some(inner.clone()),
+                    },
+                )?;
+                if bytes.len() as u64 > crate::texture::MAX_TEXTURE_BYTES {
+                    return Err(tool_error("the texture is too large to preview"));
+                }
+                match crate::texture::parse_dds_header(&bytes) {
+                    Some(crate::texture::DdsHeader::Info(info)) => Some(info),
+                    _ => return Err(tool_error("the archive entry is not a valid DDS texture")),
+                }
+            } else {
+                None
+            };
+            let label = match kind {
+                IjmPreviewKind::Texture => "texture",
+                IjmPreviewKind::Model => "model",
+            };
             self.state.request_reveal(IjmReveal {
                 path: path.clone(),
                 inner: Some(inner.clone()),
                 is_dir: false,
-                preview: Some(IjmPreviewKind::Model),
+                preview: Some(kind),
+                texture_info,
             });
             return Ok(Json(RevealInfo {
                 path: slash_path(&path),
                 inner_path: Some(inner),
                 is_dir: false,
-                preview: Some("model".to_owned()),
+                preview: Some(label.to_owned()),
                 queued: true,
             }));
         }
@@ -994,6 +1034,7 @@ impl IjmServer {
             inner: None,
             is_dir: false,
             preview: Some(kind),
+            texture_info: None,
         });
         Ok(Json(RevealInfo {
             path: slash_path(&path),
@@ -3458,7 +3499,7 @@ mod tests {
         for (arguments, message) in [
             (
                 serde_json::json!({"path": "pack.rpf", "inner_path": "hello.txt"}),
-                "only .wdr archive entries",
+                "only .dds and .wdr archive entries",
             ),
             (
                 serde_json::json!({
@@ -3466,7 +3507,7 @@ mod tests {
                     "inner_path": "tex.wtd",
                     "kind": "texture"
                 }),
-                "archive texture previews",
+                "preview kind must be texture or model",
             ),
             (
                 serde_json::json!({"path": "pack.rpf", "inner_path": "missing.wdr"}),
@@ -3490,6 +3531,39 @@ mod tests {
             );
         }
         assert!(host.take_reveal().is_none());
+    }
+
+    #[test]
+    fn archive_preview_queues_a_dds_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        let mut file = crate::rpf::tests::sample_rpf2_with_data();
+        let dds = crate::texture::sample_dxt1();
+        assert!(dds.len() < 0x1000);
+        file[0x1000..0x1000 + dds.len()].copy_from_slice(&dds);
+        file[0x800 + 16 + 4..0x800 + 16 + 8].copy_from_slice(&(dds.len() as u32).to_le_bytes());
+        let names = 0x800 + 3 * 16;
+        file[names + 1..names + 10].copy_from_slice(b"hello.dds");
+        std::fs::write(project.root.join("pack.rpf"), file).unwrap();
+        let host = IjmHost::start(0, Some(project)).expect("start IJM");
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("preview_in_vice"),
+            serde_json::json!({"path": "pack.rpf", "inner_path": "hello.dds"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(value["result"]["structuredContent"]["preview"], "texture");
+        let reveal = host.take_reveal().expect("queued preview");
+        assert_eq!(reveal.path, PathBuf::from("pack.rpf"));
+        assert_eq!(reveal.inner.as_deref(), Some("hello.dds"));
+        assert_eq!(reveal.preview, Some(IjmPreviewKind::Texture));
+        assert!(reveal.texture_info.is_some());
     }
 
     #[test]
