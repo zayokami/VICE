@@ -87,6 +87,10 @@ pub struct IjmActivity {
     /// Project-relative path, with an inner archive path or texture name when
     /// the call supplied one.
     pub target: Option<String>,
+    /// Backup created by a write, when the tool returned one.
+    pub backup: Option<String>,
+    /// Digest of the result, when the tool returned one.
+    pub sha256: Option<String>,
     pub ok: bool,
     pub millis: u128,
 }
@@ -343,7 +347,15 @@ impl IjmState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reveal);
     }
 
-    fn record_activity(&self, tool: String, target: Option<String>, ok: bool, elapsed: Duration) {
+    fn record_activity(
+        &self,
+        tool: String,
+        target: Option<String>,
+        backup: Option<String>,
+        sha256: Option<String>,
+        ok: bool,
+        elapsed: Duration,
+    ) {
         let mut activity = self
             .activity
             .lock()
@@ -352,6 +364,8 @@ impl IjmState {
             at: SystemTime::now(),
             tool,
             target,
+            backup,
+            sha256,
             ok,
             millis: elapsed.as_millis(),
         });
@@ -685,16 +699,43 @@ impl IjmServer {
                 .map(|project| project.game.label().to_owned()),
             writes_enabled: self.state.writes.load(Ordering::Relaxed),
             last_activity: last_activity.map(|activity| StatusActivity {
-                at_unix: activity
-                    .at
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_secs())
-                    .unwrap_or(0),
+                at_unix: unix_seconds(activity.at),
                 tool: activity.tool,
                 ok: activity.ok,
                 millis: u64::try_from(activity.millis).unwrap_or(u64::MAX),
             }),
         }))
+    }
+
+    #[tool(
+        description = "List recent undoable writes with their target, .vice.bak path, and result SHA-256."
+    )]
+    async fn list_changes(&self) -> Result<Json<ChangePage>, CallToolResult> {
+        let activity = self
+            .state
+            .activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut changes = Vec::new();
+        let mut truncated = false;
+        for entry in activity.iter() {
+            if entry.backup.is_none() {
+                continue;
+            }
+            if changes.len() == 32 {
+                truncated = true;
+                break;
+            }
+            changes.push(ChangeInfo {
+                at_unix: unix_seconds(entry.at),
+                tool: entry.tool.clone(),
+                target: entry.target.clone(),
+                backup: entry.backup.clone(),
+                sha256: entry.sha256.clone(),
+                ok: entry.ok,
+            });
+        }
+        Ok(Json(ChangePage { changes, truncated }))
     }
 
     #[tool(description = "Compute the GTA Joaat hash for a name. Works without an open project.")]
@@ -2255,6 +2296,7 @@ impl ServerHandler for IjmServer {
             let (read_only, destructive) = match tool.name.as_ref() {
                 "project_info"
                 | "agent_status"
+                | "list_changes"
                 | "joaat"
                 | "list_entries"
                 | "file_info"
@@ -2309,8 +2351,28 @@ impl ServerHandler for IjmServer {
                 _ => true,
             })
             .unwrap_or(false);
+        let (backup, sha256) = response
+            .as_ref()
+            .ok()
+            .and_then(|response| match response {
+                CallToolResponse::Complete(result) => result.structured_content.as_ref(),
+                _ => None,
+            })
+            .map(|content| {
+                (
+                    content
+                        .get("backup")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    content
+                        .get("sha256")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                )
+            })
+            .unwrap_or_default();
         self.state
-            .record_activity(tool, target, ok, started.elapsed());
+            .record_activity(tool, target, backup, sha256, ok, started.elapsed());
         response
     }
 
@@ -2383,6 +2445,22 @@ struct StatusActivity {
     tool: String,
     ok: bool,
     millis: u64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ChangePage {
+    changes: Vec<ChangeInfo>,
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ChangeInfo {
+    at_unix: u64,
+    tool: String,
+    target: Option<String>,
+    backup: Option<String>,
+    sha256: Option<String>,
+    ok: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3133,6 +3211,12 @@ fn read_key(path: &Path) -> String {
     #[cfg(windows)]
     let key = key.to_ascii_lowercase();
     key
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 /// A short display target for the agent activity list. Arguments are not stored.
@@ -4231,6 +4315,54 @@ mod tests {
     }
 
     #[test]
+    fn list_changes_reports_undoable_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(project.root.join("note.txt"), "before\n").unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("read_text"),
+            serde_json::json!({"path": "note.txt"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("write_text"),
+            serde_json::json!({"path": "note.txt", "text": "after\n", "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("list_changes"),
+            serde_json::json!({}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let changes = value["result"]["structuredContent"]["changes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["tool"], "write_text");
+        assert_eq!(changes[0]["target"], "note.txt");
+        assert_eq!(changes[0]["backup"], "note.txt.vice.bak");
+        assert_eq!(changes[0]["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(changes[0]["ok"], true);
+    }
+
+    #[test]
     fn write_tools_refuse_until_the_session_allows_writes() {
         let temp = tempfile::tempdir().unwrap();
         let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
@@ -4378,6 +4510,8 @@ mod tests {
         host.state.record_activity(
             "project_info".into(),
             Some("note.txt".into()),
+            Some("note.txt.vice.bak".into()),
+            Some("abc".into()),
             true,
             Duration::from_millis(7),
         );
@@ -4386,11 +4520,15 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].tool, "project_info");
         assert_eq!(entries[0].target.as_deref(), Some("note.txt"));
+        assert_eq!(entries[0].backup.as_deref(), Some("note.txt.vice.bak"));
+        assert_eq!(entries[0].sha256.as_deref(), Some("abc"));
         assert!(entries[0].ok);
         assert_eq!(entries[0].millis, 7);
         for index in 0..40 {
             host.state.record_activity(
                 format!("call-{index}"),
+                None,
+                None,
                 None,
                 index % 2 == 0,
                 Duration::ZERO,

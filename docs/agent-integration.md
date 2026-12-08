@@ -39,6 +39,9 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   the new token is persisted immediately and the old one stops authenticating.
 - `restore_backup` restores a project file from its `.vice.bak` and makes the
   pre-restore content the next backup, so the call is reversible.
+- `list_changes` filters the activity ledger to writes that returned a backup,
+  including the target, backup path, and result SHA-256, so an agent can undo a
+  specific change with `restore_backup`.
 - `archive_extract_folder` extracts a subtree without overwriting, skipping
   encrypted, oversized, and unsafe entries. It is bounded by `max_files`
   (200 default, 1000 cap), a 2 GiB total byte cap, and a 100-path result list.

@@ -50,6 +50,7 @@ operate only on the project currently open in VICE.
 - Write tools are only available when the user enables IJM write access in
   VICE for the current session. Every write requires `confirm: true`.
 - After a write, report the backup path and SHA-256 and inspect the result.
+  `list_changes` returns recent undoable writes and their backups.
 - To undo a write, read the current file and call `restore_backup`. The current
   file becomes the new `.vice.bak`, so the same call can undo the restore.
 
