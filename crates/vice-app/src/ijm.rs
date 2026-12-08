@@ -1168,6 +1168,63 @@ impl IjmServer {
         ]))
     }
 
+    #[tool(
+        description = "Export a WTD/YTD texture, or an existing DDS file, to a new project .dds file. Never overwrites."
+    )]
+    async fn texture_export_dds(
+        &self,
+        Parameters(args): Parameters<TextureExportDdsArgs>,
+    ) -> Result<Json<WriteInfo>, CallToolResult> {
+        self.require_write(args.confirm)?;
+        let Some(project) = self.project() else {
+            return Err(no_project());
+        };
+        let destination = safe_relative(&args.destination)?;
+        if !destination
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dds"))
+        {
+            return Err(tool_error("the destination must end in .dds"));
+        }
+        let asset = AssetArgs {
+            path: args.path.clone(),
+            inner_path: args.inner_path.clone(),
+        };
+        let (bytes, name) = self.read_asset(&project, &asset)?;
+        let dds = if name.to_ascii_lowercase().ends_with(".dds") {
+            bytes
+        } else {
+            let dictionary = parse_dictionary(&bytes, &name)?;
+            match dictionary {
+                ParsedDictionary::Wtd(dictionary) => {
+                    let index = select_texture(
+                        &dictionary
+                            .textures
+                            .iter()
+                            .map(|texture| texture.name.as_str())
+                            .collect::<Vec<_>>(),
+                        args.texture.as_deref(),
+                    )?;
+                    dictionary.to_dds(index).map_err(tool_error)?
+                }
+                ParsedDictionary::Ytd(dictionary) => {
+                    let index = select_texture(
+                        &dictionary
+                            .textures
+                            .iter()
+                            .map(|texture| texture.name.as_str())
+                            .collect::<Vec<_>>(),
+                        args.texture.as_deref(),
+                    )?;
+                    dictionary.to_dds(index).map_err(tool_error)?
+                }
+            }
+        };
+        crate::shell::write_new_project_file(&project, &destination, &dds).map_err(tool_error)?;
+        self.mark_dirty();
+        Ok(Json(write_info(&project, &destination, None)?))
+    }
+
     #[tool(description = "Read WDR/WDD drawable metadata from a project file or archive entry.")]
     async fn drawable_info(
         &self,
@@ -2454,6 +2511,20 @@ struct PathInfo {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct TextureExportDdsArgs {
+    /// Project file or archive path holding a WTD/YTD dictionary or DDS file.
+    path: String,
+    /// Entry path when `path` is an archive.
+    inner_path: Option<String>,
+    /// Texture name or index inside the dictionary; defaults to the first.
+    texture: Option<String>,
+    /// New project-relative `.dds` path.
+    destination: String,
+    /// Must be true after the user approves the export.
+    confirm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct WriteTextArgs {
     /// Project-relative text file path.
     path: String,
@@ -3487,6 +3558,79 @@ mod tests {
                 .len()
                 > 100
         );
+    }
+
+    #[test]
+    fn exports_dictionary_textures_to_new_dds_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(
+            project.root.join("wall.wtd"),
+            crate::wtd::tests::sample_wtd(),
+        )
+        .unwrap();
+        std::fs::write(project.root.join("wall.dds"), crate::texture::sample_dxt1()).unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_export_dds"),
+            serde_json::json!({
+                "path": "wall.wtd",
+                "destination": "exported.dds",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let exported = std::fs::read(project.root.join("exported.dds")).unwrap();
+        assert_eq!(&exported[..4], b"DDS ");
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_export_dds"),
+            serde_json::json!({
+                "path": "wall.dds",
+                "destination": "copy.dds",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(
+            std::fs::read(project.root.join("copy.dds")).unwrap(),
+            crate::texture::sample_dxt1()
+        );
+
+        for arguments in [
+            serde_json::json!({
+                "path": "wall.wtd",
+                "destination": "exported.dds",
+                "confirm": true
+            }),
+            serde_json::json!({
+                "path": "wall.wtd",
+                "destination": "exported.bin",
+                "confirm": true
+            }),
+        ] {
+            let (status, value) = call(
+                &endpoint,
+                &token,
+                "tools/call",
+                Some("texture_export_dds"),
+                arguments,
+            );
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(value["result"]["isError"], true);
+        }
     }
 
     #[test]

@@ -48,6 +48,8 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   call; `joaat` hashes names. Both work without an open project.
 - `preview_in_vice` opens the texture preview for a project `.dds` or the model
   viewport for a project `.wdr`. Archive entry previews are still pending.
+- `texture_export_dds` writes a dictionary texture, or copies a DDS file, to a
+  new project `.dds`; it refuses existing destinations.
 - Still pending: archive preview commands, rate limits, batch operations, a
   richer checkpoint/rewind ledger, and release packaging of `skills/`.
 - Clean production coverage after the IJM handlers landed is 82.25% lines,

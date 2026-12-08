@@ -74,6 +74,8 @@ disk; if anything changed after the read, read it again before writing.
 - `archive_replace` — replace one entry from a project source file.
 - `archive_add` — add a project file to an archive folder.
 - `archive_delete` — delete an archive file/folder subtree.
+- `texture_export_dds` — export a WTD/YTD texture (or copy an existing DDS) to
+  a new project `.dds` file. Never overwrites.
 - `texture_replace` — replace a WTD/YTD texture from a project DDS.
 - `texture_add` — append a WTD/YTD texture from a project DDS.
 - `texture_rename` — rename a WTD texture (YTD is not implemented yet).
