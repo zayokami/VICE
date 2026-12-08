@@ -491,8 +491,10 @@ come directly from those failure modes:
   that was not read and refuses a digest that no longer matches the file. The
   same digest is returned to the agent and is accepted as `expected_sha256`.
 - Settings → IJM shows a bounded agent activity list (latest 32 calls: time,
-  tool, OK/failed, duration). The GUI wakes on a dirty flag rather than polling
-  the list. A richer checkpoint/rewind ledger is still future work.
+  tool, OK/failed, duration). Rows that returned a backup also offer Restore,
+  which swaps the file with its `.vice.bak` from the UI thread; this path is a
+  direct user action and does not need the agent write policy. The GUI wakes on
+  a dirty flag rather than polling the list.
 
 ## Open decisions
 

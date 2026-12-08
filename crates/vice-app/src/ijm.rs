@@ -247,6 +247,35 @@ impl IjmHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
     }
+
+    /// Restores a project file from the given project-relative `.vice.bak`
+    /// path. Used by the Settings activity list, so it does not require the
+    /// agent write policy; the user made the request directly.
+    pub fn restore_change(&self, backup: &str) -> Result<(), String> {
+        let project = self
+            .state
+            .project()
+            .ok_or_else(|| "no project is open in VICE".to_owned())?;
+        let backup_path = Path::new(backup.trim_start_matches('/'));
+        let name = backup_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "the backup path is invalid".to_owned())?;
+        let original = name
+            .strip_suffix(".vice.bak")
+            .ok_or_else(|| "not a .vice.bak path".to_owned())?;
+        let path = backup_path.with_file_name(original);
+        let path = safe_relative(&slash_path(&path))
+            .map_err(|_| "the backup path is invalid".to_owned())?;
+        let _guard = self
+            .state
+            .lock_archive(project.root.join(&path))
+            .map_err(|_| "the file is busy".to_owned())?;
+        let info = restore_project_file(&project, &path)?;
+        self.state.record_read(&path, &info.sha256);
+        self.state.dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl Drop for IjmHost {
@@ -1505,13 +1534,8 @@ impl IjmServer {
                 "the file changed since it was read: expected {expected}, found {actual}; read it again before restoring"
             )));
         }
-        let current = read_project_file(&project, &path)?;
-        let restored = read_project_file(&project, &backup)?;
-        replace_project_bytes(&project, &path, &restored)?;
-        // Keep the pre-restore file as the next backup, making this reversible.
-        replace_project_bytes(&project, &backup, &current)?;
+        let info = restore_project_file(&project, &path).map_err(tool_error)?;
         self.mark_dirty();
-        let info = write_info(&project, &path, Some(backup))?;
         self.state.record_read(&path, &info.sha256);
         Ok(Json(info))
     }
@@ -3264,33 +3288,75 @@ fn backup_project_file(
 
 /// Replaces a regular project file with `bytes`, using a synced sibling temp
 /// file and an atomic rename so a crash never leaves a torn file.
-fn replace_project_bytes(
-    project: &Project,
-    relative: &Path,
-    bytes: &[u8],
-) -> Result<(), CallToolResult> {
+fn replace_project_bytes(project: &Project, relative: &Path, bytes: &[u8]) -> Result<(), String> {
     let target = project.root.join(relative);
     let metadata = target
         .symlink_metadata()
-        .map_err(|error| tool_error(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(tool_error("the target is not a regular project file"));
+        return Err("the target is not a regular project file".into());
     }
     let parent = target
         .parent()
-        .ok_or_else(|| tool_error("the target has no parent folder"))?;
+        .ok_or_else(|| "the target has no parent folder".to_owned())?;
     let mut file = tempfile::Builder::new()
         .prefix(".vice-restore-")
         .tempfile_in(parent)
-        .map_err(|error| tool_error(error.to_string()))?;
-    file.write_all(bytes)
-        .map_err(|error| tool_error(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
     file.as_file()
         .sync_all()
-        .map_err(|error| tool_error(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
     file.persist(&target)
-        .map_err(|error| tool_error(error.error.to_string()))?;
+        .map_err(|error| error.error.to_string())?;
     Ok(())
+}
+
+/// Swaps a project file with its sibling `.vice.bak`, making the pre-restore
+/// content the new backup. The caller holds the path lock and read gate.
+fn restore_project_file(project: &Project, path: &Path) -> Result<WriteInfo, String> {
+    let backup = path.with_file_name(format!("{}.vice.bak", file_name(path)));
+    let backup_file = project.root.join(&backup);
+    let metadata = backup_file
+        .symlink_metadata()
+        .map_err(|_| format!("no backup exists at {}", slash_path(&backup)))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("the backup is not a regular project file".into());
+    }
+    let probe = project
+        .read_asset_range(path, 0, 0)
+        .map_err(|error| error.to_string())?;
+    if probe.len > MAX_ASSET_BYTES {
+        return Err("the file is too large".into());
+    }
+    let current = project
+        .read_asset_range(path, 0, probe.len as usize)
+        .map_err(|error| error.to_string())?
+        .bytes;
+    let backup_probe = project
+        .read_asset_range(&backup, 0, 0)
+        .map_err(|error| error.to_string())?;
+    if backup_probe.len > MAX_ASSET_BYTES {
+        return Err("the backup is too large".into());
+    }
+    let restored = project
+        .read_asset_range(&backup, 0, backup_probe.len as usize)
+        .map_err(|error| error.to_string())?
+        .bytes;
+    replace_project_bytes(project, path, &restored)?;
+    replace_project_bytes(project, &backup, &current)?;
+    let range = project
+        .read_asset_range(path, 0, 0)
+        .map_err(|error| error.to_string())?;
+    let sha256 = project
+        .asset_sha256(path, || false)
+        .map_err(|error| error.to_string())?;
+    Ok(WriteInfo {
+        path: slash_path(path),
+        backup: Some(slash_path(&backup)),
+        bytes: range.len,
+        sha256,
+    })
 }
 
 fn write_info(
@@ -4498,6 +4564,19 @@ mod tests {
             std::fs::read_to_string(project.root.join("note.txt.vice.bak")).unwrap(),
             "before\n"
         );
+
+        host.restore_change("note.txt.vice.bak")
+            .expect("restore from the Settings list");
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.root.join("note.txt.vice.bak")).unwrap(),
+            "after\n"
+        );
+        assert!(host.restore_change("missing.vice.bak").is_err());
+        assert!(host.restore_change("note.txt").is_err());
     }
 
     #[test]

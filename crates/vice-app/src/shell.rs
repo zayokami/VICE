@@ -3399,6 +3399,24 @@ impl Shell {
         cx.notify();
     }
 
+    pub fn restore_ijm_change(&mut self, backup: String, cx: &mut Context<Self>) {
+        let result = match self.ijm.as_ref() {
+            Some(host) => host.restore_change(&backup),
+            None => Err(t("settings.ijm_off")),
+        };
+        match result {
+            Ok(()) => {
+                self.feedback = Feedback::Status("settings.ijm_restored");
+                self.refresh(cx);
+            }
+            Err(reason) => {
+                self.feedback =
+                    Feedback::error(tf("settings.ijm_restore_failed", &[("reason", &reason)]));
+            }
+        }
+        cx.notify();
+    }
+
     pub fn copy_ijm_config(&mut self, cx: &mut Context<Self>) {
         let Some(host) = &self.ijm else {
             self.feedback = Feedback::error(t("settings.ijm_off"));

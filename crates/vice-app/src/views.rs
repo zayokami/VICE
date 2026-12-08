@@ -1095,10 +1095,21 @@ impl Shell {
                         .child(t("settings.ijm_activity_empty")),
                 );
             } else {
-                for entry in entries.into_iter().take(6) {
+                for (index, entry) in entries.into_iter().take(6).enumerate() {
                     let time = chrono::DateTime::<chrono::Local>::from(entry.at)
                         .format("%H:%M:%S")
                         .to_string();
+                    let restore = entry.backup.clone().map(|backup| {
+                        action(
+                            format!("ijm-restore-{index}"),
+                            t("settings.ijm_restore"),
+                            cx,
+                            move |shell, _, cx| shell.restore_ijm_change(backup.clone(), cx),
+                        )
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.))
+                    });
                     let status = div()
                         .flex_none()
                         .text_color(if entry.ok { ink.success } else { ink.error })
@@ -1133,6 +1144,7 @@ impl Shell {
                                     }),
                             )
                             .child(status)
+                            .children(restore)
                             .child(
                                 div()
                                     .flex_none()
