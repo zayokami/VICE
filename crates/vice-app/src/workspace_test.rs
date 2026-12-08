@@ -5585,6 +5585,27 @@ fn ijm_starts_copies_its_config_and_stops(cx: &mut TestAppContext) {
         .unwrap_or_default();
     assert!(copied.contains("\"mcpServers\""));
     assert!(copied.contains("\"ijm\""));
+
+    let (endpoint, token) = cx.read(|cx| {
+        let host = shell.read(cx).ijm.as_ref().unwrap();
+        (host.endpoint().to_owned(), host.token().to_owned())
+    });
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| shell.copy_ijm_endpoint(cx));
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(endpoint)
+    );
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| shell.copy_ijm_token(cx));
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(token)
+    );
     cx.update_window(handle, |_, window, cx| {
         shell.update(cx, |shell, cx| shell.set_ijm_enabled(false, window, cx));
     })

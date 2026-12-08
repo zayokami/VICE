@@ -3316,6 +3316,28 @@ impl Shell {
         cx.notify();
     }
 
+    pub fn copy_ijm_endpoint(&mut self, cx: &mut Context<Self>) {
+        let Some(endpoint) = self.ijm.as_ref().map(|host| host.endpoint().to_owned()) else {
+            self.feedback = Feedback::error(t("settings.ijm_off"));
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(endpoint));
+        self.feedback = Feedback::Status("settings.ijm_copied_value");
+        cx.notify();
+    }
+
+    pub fn copy_ijm_token(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self.ijm.as_ref().map(|host| host.token().to_owned()) else {
+            self.feedback = Feedback::error(t("settings.ijm_off"));
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(token));
+        self.feedback = Feedback::Status("settings.ijm_copied_value");
+        cx.notify();
+    }
+
     pub fn copy_ijm_config(&mut self, cx: &mut Context<Self>) {
         let Some(host) = &self.ijm else {
             self.feedback = Feedback::error(t("settings.ijm_off"));

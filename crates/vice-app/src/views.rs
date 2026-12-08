@@ -982,18 +982,55 @@ impl Shell {
                 .child(preference_row(
                     t("settings.ijm_endpoint"),
                     div()
-                        .text_size(px(size::META))
-                        .text_color(ink.quiet)
-                        .child(host.endpoint().to_owned()),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(size::META))
+                                .text_color(ink.quiet)
+                                .child(host.endpoint().to_owned()),
+                        )
+                        .child(
+                            action(
+                                "ijm-copy-endpoint",
+                                t("settings.ijm_copy_short"),
+                                cx,
+                                |shell, _, cx| shell.copy_ijm_endpoint(cx),
+                            )
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.)),
+                        ),
                     ink,
                 ))
                 .child(preference_row(
                     t("settings.ijm_token"),
                     div()
-                        .text_size(px(size::META))
-                        .text_color(ink.quiet)
-                        .truncate()
-                        .child(host.token().to_owned()),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(size::META))
+                                .text_color(ink.quiet)
+                                .child(host.token().to_owned()),
+                        )
+                        .child(
+                            action(
+                                "ijm-copy-token",
+                                t("settings.ijm_copy_short"),
+                                cx,
+                                |shell, _, cx| shell.copy_ijm_token(cx),
+                            )
+                            .small()
+                            .h(px(size::BUTTON))
+                            .px(px(8.)),
+                        ),
                     ink,
                 ))
                 .child(preference_row(
