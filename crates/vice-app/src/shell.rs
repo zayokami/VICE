@@ -1582,6 +1582,9 @@ pub struct Shell {
     pub hide_inspector: bool,
     pub hide_tree: bool,
     pub prefs: Preferences,
+    /// The IJM loopback MCP server, when the user has enabled it.
+    pub ijm: Option<crate::ijm::IjmHost>,
+    pub ijm_error: Option<String>,
     pub history: Vec<Recent>,
     pub feedback: Feedback,
     pub scheduler: Scheduler,
@@ -2896,6 +2899,8 @@ impl Shell {
             }),
             history_writable: history.is_ok(),
             prefs: prefs.map(|(prefs, _)| prefs).unwrap_or_default(),
+            ijm: None,
+            ijm_error: None,
             history: history.map(|(history, _)| history).unwrap_or_default(),
             store,
             feedback: if errors.is_empty() {
@@ -3093,6 +3098,61 @@ impl Shell {
         self.save_prefs(cx);
     }
 
+    pub fn set_ijm_enabled(&mut self, enabled: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if enabled {
+            if self.ijm.is_none() {
+                self.start_ijm(cx);
+            }
+            if self.ijm.is_some() {
+                self.feedback = Feedback::Status("settings.ijm_running");
+            }
+        } else {
+            self.ijm = None;
+            self.ijm_error = None;
+            self.feedback = Feedback::Status("settings.ijm_stopped");
+        }
+        cx.notify();
+    }
+
+    fn start_ijm(&mut self, cx: &mut Context<Self>) {
+        match crate::ijm::IjmHost::start(self.prefs.ijm_port, self.project.clone()) {
+            Ok(host) => {
+                self.ijm = Some(host);
+                self.ijm_error = None;
+            }
+            Err(error) => {
+                self.ijm = None;
+                self.ijm_error = Some(error.clone());
+                self.feedback =
+                    Feedback::error(tf("settings.ijm_start_failed", &[("reason", &error)]));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn copy_ijm_config(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = &self.ijm else {
+            self.feedback = Feedback::error(t("settings.ijm_off"));
+            cx.notify();
+            return;
+        };
+        let config = serde_json::json!({
+            "mcpServers": {
+                "ijm": {
+                    "type": "http",
+                    "url": host.endpoint(),
+                    "headers": {
+                        "Authorization": format!("Bearer {}", host.token()),
+                    }
+                }
+            }
+        });
+        let text = serde_json::to_string_pretty(&config).unwrap_or_default();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.feedback = Feedback::Status("settings.ijm_copied");
+        cx.notify();
+    }
+
     pub fn open_repository(&mut self, cx: &mut Context<Self>) {
         cx.open_url("https://github.com/zayokami/VICE");
     }
@@ -3154,6 +3214,9 @@ impl Shell {
             }
             self.reset_browser();
             self.project = None;
+            if let Some(host) = &self.ijm {
+                host.set_project(None);
+            }
             self.selected_game = Some(game);
         }
         self.scheduler.cancel_key("project-open");
@@ -3572,6 +3635,9 @@ impl Shell {
                             });
                         this.selected_game = Some(project.game);
                         this.project = Some(project);
+                        if let Some(host) = &this.ijm {
+                            host.set_project(this.project.clone());
+                        }
                         this.navigation_epoch += 1;
                         this.reset_browser();
                         this.focus_list_pending = true;
@@ -5877,6 +5943,9 @@ impl Shell {
         self.navigation_epoch += 1;
         self.reset_browser();
         self.project = None;
+        if let Some(host) = &self.ijm {
+            host.set_project(None);
+        }
         self.feedback = Feedback::Idle;
         cx.notify();
     }

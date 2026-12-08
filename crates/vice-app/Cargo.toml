@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 aes = "0.8"
 anyhow = "1"
+axum = "0.8.9"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1"
 gpui-kit = { version = "=0.11.0", features = ["tree-sitter-html", "tree-sitter-lua", "tree-sitter-toml", "tree-sitter-yaml"] }
@@ -16,11 +17,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }
 lsp-types = "0.97"
 regex = "1"
+rmcp = { version = "=3.12.1", features = ["server", "macros", "schemars", "transport-streamable-http-server", "skills-fs"] }
 ruzstd = "0.9"
+schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
 unicode-ident = "1"
 uuid = "1"
 vice-core = { path = "../vice-core" }

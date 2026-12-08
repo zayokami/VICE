@@ -1,0 +1,52 @@
+---
+name: ijm
+description: Work with files in an open VICE project through the IJM MCP bridge. Use when the user mentions VICE, IJM, RAGE asset projects, project files, checksums, or wants an agent to inspect a mod project through VICE.
+license: MIT
+compatibility: Requires VICE to be running with IJM enabled and the MCP server named ijm.
+metadata:
+  application: VICE
+  bridge: IJM
+  version: "0.1"
+---
+
+# IJM — Interstellar Joystick Machine
+
+IJM is VICE's agent bridge. The user opens VICE, opens a project, and enables
+IJM in Settings. The MCP client connects to that running VICE instance. Tools
+operate only on the project currently open in VICE.
+
+## Before acting
+
+1. Call `project_info`. If it reports no project, ask the user to open the
+   project in VICE; do not try to open a path yourself.
+2. Use project-relative paths with `/` separators. Never pass absolute paths,
+   `..`, drive letters, or paths outside the VICE project.
+3. Use IJM tools instead of parsing project files with shell scripts or ad-hoc
+   readers when the tool exists.
+
+## Workflow
+
+- Find a file: `project_info` → `list_entries` → `file_info`.
+- Read text: `read_text` with line offsets; keep reads small and paginate.
+- Verify: `checksum` for one file, then report the exact digest and path.
+- Before any future write, state the exact project-relative target and what
+  will change. Write tools are only available when the user enables IJM write
+  access in VICE for the current session.
+
+## Safety rules
+
+- Never expose or ask for archive keys, game executable paths, or decrypted
+  temporary files.
+- Never write outside the open project.
+- Do not guess a filename or format. Report the tool error and ask for the
+  missing information.
+- If VICE is not connected or IJM reports a protocol/auth error, stop and ask
+  the user to enable IJM or refresh the token in Settings.
+
+## Additional resources
+
+- For the complete tool list and argument shapes, read
+  [references/tools.md](references/tools.md).
+- For supported asset formats and current limits, read
+  [references/formats.md](references/formats.md).
+- For end-to-end workflows, read [references/workflows.md](references/workflows.md).

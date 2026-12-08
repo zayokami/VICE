@@ -52,6 +52,9 @@ pub struct Preferences {
     /// Maximum concurrent background jobs. `None` picks 2–4 from the CPU count.
     #[serde(default)]
     pub background_jobs: Option<usize>,
+    /// Loopback port for IJM. The server is not bound while the toggle is off.
+    #[serde(default = "default_ijm_port")]
+    pub ijm_port: u16,
 }
 
 impl Default for Preferences {
@@ -73,12 +76,17 @@ impl Default for Preferences {
             reopen_last_project: false,
             use_local_archive_keys: true,
             background_jobs: None,
+            ijm_port: default_ijm_port(),
         }
     }
 }
 
 fn default_inspector_width() -> f32 {
     280.
+}
+
+fn default_ijm_port() -> u16 {
+    48620
 }
 
 fn default_true() -> bool {

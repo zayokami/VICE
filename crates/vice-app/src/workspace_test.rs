@@ -5561,6 +5561,38 @@ fn settings_switches_toggle_the_editor_preference(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn ijm_starts_copies_its_config_and_stops(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.prefs.ijm_port = 0;
+            shell.set_ijm_enabled(true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let host = shell.read(cx).ijm.as_ref().expect("IJM should be running");
+        assert!(host.endpoint().starts_with("http://127.0.0.1:"));
+        assert_eq!(host.token().len(), 64);
+    });
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| shell.copy_ijm_config(cx));
+    })
+    .unwrap();
+    let copied = cx
+        .read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap_or_default();
+    assert!(copied.contains("\"mcpServers\""));
+    assert!(copied.contains("\"ijm\""));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.set_ijm_enabled(false, window, cx));
+    })
+    .unwrap();
+    assert!(cx.read(|cx| shell.read(cx).ijm.is_none()));
+}
+
+#[gpui_kit::test]
 fn an_enabled_battleye_warning_can_be_dismissed(cx: &mut TestAppContext) {
     use crate::battle_eye::BattlEyeState;
 

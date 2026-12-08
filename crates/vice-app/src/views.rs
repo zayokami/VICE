@@ -974,6 +974,63 @@ impl Shell {
             job_options,
             cx,
         );
+        let ijm_status = if let Some(host) = &self.ijm {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(preference_row(
+                    t("settings.ijm_endpoint"),
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .child(host.endpoint().to_owned()),
+                    ink,
+                ))
+                .child(preference_row(
+                    t("settings.ijm_token"),
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .truncate()
+                        .child(host.token().to_owned()),
+                    ink,
+                ))
+                .child(preference_row(
+                    t("settings.ijm_config"),
+                    action(
+                        "ijm-copy-config",
+                        t("settings.ijm_copy"),
+                        cx,
+                        |shell, _, cx| shell.copy_ijm_config(cx),
+                    )
+                    .small()
+                    .h(px(size::BUTTON))
+                    .px(px(8.)),
+                    ink,
+                ))
+        } else if let Some(error) = &self.ijm_error {
+            preference_row(
+                t("settings.ijm_status"),
+                div()
+                    .min_w_0()
+                    .max_w(px(360.))
+                    .text_size(px(size::META))
+                    .text_color(ink.error)
+                    .whitespace_normal()
+                    .child(error.clone()),
+                ink,
+            )
+        } else {
+            preference_row(
+                t("settings.ijm_status"),
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(t("settings.ijm_off")),
+                ink,
+            )
+        };
         div().child(page_title(&t("settings.title"), ink)).child(
             div()
                 .mt(px(8.))
@@ -1101,6 +1158,21 @@ impl Shell {
                     background_jobs,
                     ink,
                 ))
+                .child(
+                    div()
+                        .mt(px(28.))
+                        .child(section_title(&t("settings.section_ijm"))),
+                )
+                .child(toggle_row(
+                    "setting-ijm",
+                    t("settings.ijm"),
+                    t("settings.ijm_note"),
+                    self.ijm.is_some(),
+                    ink,
+                    cx,
+                    |shell, checked, window, cx| shell.set_ijm_enabled(checked, window, cx),
+                ))
+                .child(ijm_status)
                 .child(
                     div()
                         .py(px(12.))
@@ -1992,7 +2064,7 @@ impl Shell {
         let groups: [(&'static str, usize); 4] = [
             ("about.group.ui", 2),
             ("about.group.icons", 1),
-            ("about.group.crates", 14),
+            ("about.group.crates", 18),
             ("about.group.grammars", 1),
         ];
         let dependencies: [&[(&str, &str)]; 4] = [
@@ -2007,6 +2079,7 @@ impl Shell {
             &[
                 ("aes", "MIT OR Apache-2.0"),
                 ("anyhow", "MIT OR Apache-2.0"),
+                ("axum", "MIT"),
                 ("chrono", "MIT OR Apache-2.0"),
                 ("flate2", "MIT OR Apache-2.0"),
                 ("image_dds", "MIT"),
@@ -2017,10 +2090,13 @@ impl Shell {
                 ("tempfile", "MIT OR Apache-2.0"),
                 ("uuid", "Apache-2.0 OR MIT"),
                 ("memmap2", "MIT OR Apache-2.0"),
+                ("rmcp", "Apache-2.0"),
                 (
                     "rustix",
                     "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
                 ),
+                ("schemars", "MIT"),
+                ("tokio, tokio-util", "MIT"),
                 ("windows-sys", "MIT OR Apache-2.0"),
             ],
             &[(

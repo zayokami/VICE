@@ -28,6 +28,7 @@ fn main() {
                     .expect("copy a locale file");
             }
         }
+        copy_skills(&manifest.join("../../skills"), &profile.join("skills"));
     }
 
     let sponsor = manifest.join("../../assets");
@@ -56,6 +57,34 @@ fn embed_icon(manifest: &Path) {
     embed_resource::compile(rc, embed_resource::NONE)
         .manifest_optional()
         .expect("embed the application icon");
+}
+
+/// Copies the bundled Agent Skills beside the executable. The MCP server reads
+/// them from this folder, so a release always ships tools and instructions
+/// together.
+fn copy_skills(source: &Path, destination: &Path) {
+    println!("cargo:rerun-if-changed={}", source.display());
+    if !source.is_dir() {
+        return;
+    }
+    if destination.exists() {
+        fs::remove_dir_all(destination).expect("replace the skills output folder");
+    }
+    copy_skills_dir(source, destination);
+}
+
+fn copy_skills_dir(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).expect("create a skills output folder");
+    for entry in fs::read_dir(source).expect("read the skills folder") {
+        let path = entry.expect("read a skill entry").path();
+        let target = destination.join(path.file_name().expect("a skill file name"));
+        if path.is_dir() {
+            copy_skills_dir(&path, &target);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::copy(&path, &target).expect("copy a skill file");
+        }
+    }
 }
 
 /// Removes the opaque white background rectangle, leaving only the dark modules.
