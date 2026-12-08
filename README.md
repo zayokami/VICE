@@ -37,6 +37,16 @@ The game you pick is saved in the project manifest. Every game gets the same wor
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
 - **Multilingual.** The interface comes in English, Simplified Chinese, Traditional Chinese, and Russian.
 
+## Agent bridge (IJM)
+
+IJM — Interstellar Joystick Machine — is VICE's built-in bridge for agent tools such as Claude Code. It hosts a loopback MCP server inside the running VICE process, scoped to the project currently open, and ships an Agent Skill under `skills/ijm`. It is off by default and never starts on its own.
+
+Enable it in **Settings → IJM**, then copy the endpoint, bearer token, or ready-made client configuration from the same section. The server listens only on `127.0.0.1`, requires the bearer token on every request, and rejects foreign `Host` and `Origin` values. The token is stored DPAPI-protected on Windows and can be rotated without restarting the server.
+
+Writes are a separate opt-in for each session: **Allow agent writes** resets when VICE restarts. Every write also requires `confirm: true` after you approve the exact target. VICE keeps a `.vice.bak` next to the previous file, verifies archive rewrites before swapping them in, and refreshes the browser after a successful write. Text edits are read-before-write gated by SHA-256, and `list_changes` plus `restore_backup` make changes reversible.
+
+The bridge can browse and search project files, read text and checksums, inspect archives, texture dictionaries, and WDR drawables, return PNG previews, edit text, rewrite archives and dictionaries, extract folder subtrees, export DDS files, reveal entries in the VICE window, and open texture or model previews. See [docs/agent-integration.md](docs/agent-integration.md) for the design and tool surface, and [skills/ijm/SKILL.md](skills/ijm/SKILL.md) for the agent workflow.
+
 ## Get started
 
 On Windows, install the Rust MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and CMake. The workspace is tested with Rust 1.100.1 on `x86_64-pc-windows-msvc`. From the repository root, run:
