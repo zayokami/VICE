@@ -4952,6 +4952,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(preview) = reveal.preview {
+            match preview {
+                crate::ijm::IjmPreviewKind::Texture => {
+                    self.preview_project_texture(reveal.path, window, cx)
+                }
+                crate::ijm::IjmPreviewKind::Model => {
+                    self.preview_project_model(reveal.path, window, cx)
+                }
+            }
+            return;
+        }
         match reveal.inner {
             Some(inner) => self.reveal_archive_entry(
                 reveal.path,
@@ -7231,11 +7242,25 @@ impl Shell {
             return;
         }
         let path = entry.relative.clone();
+        self.preview_project_model(path, window, cx);
+    }
+
+    /// Opens the model viewport for a project-relative `.wdr`, regardless of
+    /// what the browser currently selects.
+    fn preview_project_model(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let source = path.display().to_string();
-        let too_large = entry.bytes.is_some_and(|bytes| bytes > wdr::MAX_WDR_BYTES);
         let Some(project) = self.project.clone() else {
             return;
         };
+        let too_large = project
+            .read_asset_range(&path, 0, 0)
+            .map(|range| range.len > wdr::MAX_WDR_BYTES)
+            .unwrap_or(false);
         self.page = Page::Workspace;
         self.show_editor = false;
         self.hex = None;
@@ -7247,7 +7272,7 @@ impl Shell {
         self.wtd = None;
         self.texture_preview = None;
         self.compact_pane = CompactPane::Content;
-        let load_path = path.clone();
+        let load_path = path;
         self.start_model_preview(
             source,
             too_large.then(|| t("model.too_large")),
@@ -7269,6 +7294,42 @@ impl Shell {
             window,
             cx,
         );
+    }
+
+    /// Opens the texture preview for a project-relative `.dds` file.
+    fn preview_project_texture(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let header = match project.read_asset_range(&path, 0, 128) {
+            Ok(range) => texture::parse_dds_header(&range.bytes),
+            Err(error) => {
+                self.feedback = Feedback::error(read_reason(&error));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(DdsHeader::Info(info)) = header else {
+            self.feedback = Feedback::error(t("texture.reason_not_dds"));
+            cx.notify();
+            return;
+        };
+        self.page = Page::Workspace;
+        self.show_editor = false;
+        self.hex = None;
+        self.search = None;
+        self.report = None;
+        self.conflicts = None;
+        self.ytd = None;
+        self.rpf = None;
+        self.wtd = None;
+        self.compact_pane = CompactPane::Content;
+        self.start_texture_preview(project, path, info, window, cx);
     }
 
     /// Opens the model viewport for a `.wdr` inside the archive surface. The

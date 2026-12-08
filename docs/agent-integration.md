@@ -46,9 +46,10 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   the GUI drains it on its refresh tick and opens the browser or archive view.
 - `agent_status` reports version, uptime, project, write policy, and the last
   call; `joaat` hashes names. Both work without an open project.
-- Still pending: in-UI preview commands (texture/model surfaces), rate limits,
-  batch operations, a richer checkpoint/rewind ledger, and release packaging
-  of `skills/`.
+- `preview_in_vice` opens the texture preview for a project `.dds` or the model
+  viewport for a project `.wdr`. Archive entry previews are still pending.
+- Still pending: archive preview commands, rate limits, batch operations, a
+  richer checkpoint/rewind ledger, and release packaging of `skills/`.
 - Clean production coverage after the IJM handlers landed is 82.25% lines,
   76.60% functions, and 81.17% regions; the CI floors remain 80% / 75% / 78%.
 

@@ -60,12 +60,19 @@ const MAX_FOLDER_FILES: u32 = 1_000;
 const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FOLDER_LIST: usize = 100;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IjmPreviewKind {
+    Texture,
+    Model,
+}
+
 /// A pending request to show a project file or archive entry in the VICE UI.
 #[derive(Clone, Debug)]
 pub struct IjmReveal {
     pub path: PathBuf,
     pub inner: Option<String>,
     pub is_dir: bool,
+    pub preview: Option<IjmPreviewKind>,
 }
 
 /// One finished agent tool call. Arguments are deliberately not recorded.
@@ -864,11 +871,13 @@ impl IjmServer {
                 path: path.clone(),
                 inner: Some(inner.clone()),
                 is_dir,
+                preview: None,
             });
             Ok(Json(RevealInfo {
                 path: slash_path(&path),
                 inner_path: Some(inner),
                 is_dir,
+                preview: None,
                 queued: true,
             }))
         } else {
@@ -879,14 +888,78 @@ impl IjmServer {
                 path: path.clone(),
                 inner: None,
                 is_dir: false,
+                preview: None,
             });
             Ok(Json(RevealInfo {
                 path: slash_path(&path),
                 inner_path: None,
                 is_dir: false,
+                preview: None,
                 queued: true,
             }))
         }
+    }
+
+    #[tool(
+        description = "Open the texture preview for a project .dds file or the model viewport for a project .wdr file. The request is queued for the UI thread."
+    )]
+    async fn preview_in_vice(
+        &self,
+        Parameters(args): Parameters<PreviewArgs>,
+    ) -> Result<Json<RevealInfo>, CallToolResult> {
+        let Some(project) = self.project() else {
+            return Err(no_project());
+        };
+        let path = safe_relative(&args.path)?;
+        project
+            .read_asset_range(&path, 0, 0)
+            .map_err(io_tool_error)?;
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        let kind_arg = args
+            .kind
+            .as_deref()
+            .map(|kind| kind.trim().to_ascii_lowercase())
+            .filter(|kind| !kind.is_empty() && kind != "auto");
+        let (kind, label) = match (kind_arg.as_deref(), extension) {
+            (None, extension) if extension.eq_ignore_ascii_case("dds") => {
+                (IjmPreviewKind::Texture, "texture")
+            }
+            (None, extension) if extension.eq_ignore_ascii_case("wdr") => {
+                (IjmPreviewKind::Model, "model")
+            }
+            (Some("texture"), extension) if extension.eq_ignore_ascii_case("dds") => {
+                (IjmPreviewKind::Texture, "texture")
+            }
+            (Some("model"), extension) if extension.eq_ignore_ascii_case("wdr") => {
+                (IjmPreviewKind::Model, "model")
+            }
+            (Some(_), _) => {
+                return Err(tool_error(
+                    "preview kind must be texture, model, or auto, and match the file",
+                ));
+            }
+            (None, _) => {
+                return Err(tool_error(
+                    "only .dds and .wdr project files can be previewed",
+                ));
+            }
+        };
+        self.state.request_reveal(IjmReveal {
+            path: path.clone(),
+            inner: None,
+            is_dir: false,
+            preview: Some(kind),
+        });
+        Ok(Json(RevealInfo {
+            path: slash_path(&path),
+            inner_path: None,
+            is_dir: false,
+            preview: Some(label.to_owned()),
+            queued: true,
+        }))
     }
 
     #[tool(
@@ -2046,6 +2119,7 @@ impl ServerHandler for IjmServer {
                 | "list_entries"
                 | "file_info"
                 | "reveal_in_vice"
+                | "preview_in_vice"
                 | "read_text"
                 | "checksum"
                 | "search"
@@ -2239,7 +2313,16 @@ struct RevealInfo {
     path: String,
     inner_path: Option<String>,
     is_dir: bool,
+    preview: Option<String>,
     queued: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PreviewArgs {
+    /// Project-relative `.dds` or `.wdr` file.
+    path: String,
+    /// `texture`, `model`, or `auto` (default: by extension).
+    kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3180,6 +3263,64 @@ mod tests {
         );
         assert_eq!(status, 200, "{value}");
         assert_eq!(value["result"]["isError"], true);
+        assert!(host.take_reveal().is_none());
+    }
+
+    #[test]
+    fn preview_requests_queue_the_right_surface() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(project.root.join("wall.dds"), crate::texture::sample_dxt1()).unwrap();
+        std::fs::write(
+            project.root.join("model.wdr"),
+            crate::wdr::tests::sample_wdr(),
+        )
+        .unwrap();
+        std::fs::write(project.root.join("note.txt"), "hello\n").unwrap();
+        let host = IjmHost::start(0, Some(project)).expect("start IJM");
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("preview_in_vice"),
+            serde_json::json!({"path": "wall.dds"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(value["result"]["structuredContent"]["preview"], "texture");
+        let reveal = host.take_reveal().expect("queued preview");
+        assert_eq!(reveal.path, PathBuf::from("wall.dds"));
+        assert_eq!(reveal.preview, Some(IjmPreviewKind::Texture));
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("preview_in_vice"),
+            serde_json::json!({"path": "model.wdr", "kind": "model"}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let reveal = host.take_reveal().expect("queued preview");
+        assert_eq!(reveal.preview, Some(IjmPreviewKind::Model));
+
+        for arguments in [
+            serde_json::json!({"path": "note.txt"}),
+            serde_json::json!({"path": "wall.dds", "kind": "model"}),
+        ] {
+            let (status, value) = call(
+                &endpoint,
+                &token,
+                "tools/call",
+                Some("preview_in_vice"),
+                arguments,
+            );
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(value["result"]["isError"], true);
+        }
         assert!(host.take_reveal().is_none());
     }
 
