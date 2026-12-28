@@ -530,6 +530,14 @@ impl Project {
             }
         }
         let mut entries = fs::read_dir(&directory)?
+            .filter(|entry| {
+                let hidden_store = relative.as_os_str().is_empty()
+                    && entry
+                        .as_ref()
+                        .ok()
+                        .is_some_and(|entry| entry.file_name().eq_ignore_ascii_case(".vice"));
+                !hidden_store
+            })
             .map(|entry| {
                 let entry = entry?;
                 let relative = relative.join(entry.file_name());

@@ -6401,3 +6401,288 @@ fn checksum_selected_hashes_only_the_selected_files(cx: &mut TestAppContext) {
         assert!(report.rows.iter().all(|row| row.digest.is_some()));
     });
 }
+
+fn write_oiv(dir: &Path, name: &str, files: &[(&str, &[u8])], ops: &str) -> std::path::PathBuf {
+    use std::io::{Cursor, Write as _};
+    let path = dir.join(name);
+    let assembly = format!(
+        r#"<package version="4.0" target="GTAIV">
+  <metadata><name>Harbor Mod</name><version>1.2</version><author>Tester</author><description>Demo package</description></metadata>
+  <content>{ops}</content>
+</package>"#
+    );
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (entry, bytes) in files {
+        writer.start_file(*entry, options).unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.start_file("assembly.xml", options).unwrap();
+    writer.write_all(assembly.as_bytes()).unwrap();
+    fs::write(&path, writer.finish().unwrap().into_inner()).unwrap();
+    path
+}
+
+#[gpui_kit::test]
+fn mods_tab_installs_reviews_and_removes_an_oiv_package(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+    fs::create_dir_all(project.root.join("common")).unwrap();
+    fs::write(project.root.join("common/replaced.bin"), b"old").unwrap();
+    fs::write(project.root.join("common/old.bin"), b"remove").unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("Mods", cx);
+        window.render_frame(cx);
+    });
+    assert!(cx.read(|cx| shell.read(cx).page == Page::Mods));
+
+    let package = write_oiv(
+        temp.path(),
+        "mod.oiv",
+        &[
+            ("content/new.dat", b"new file"),
+            ("content/replaced.bin", b"replacement"),
+        ],
+        r#"<add source="content/new.dat" destination="common/new.dat"/>
+           <replace source="content/replaced.bin" destination="common/replaced.bin"/>
+           <delete destination="common/old.bin"/>"#,
+    );
+    cx.update(|cx| {
+        shell.update(cx, |shell, cx| shell.queue_mod_packages(vec![package], cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| shell.read(cx).mod_review.is_some()));
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("mod-review").is_some());
+    assert!(view.update(|window, _| window.find("mod-review-install").visible()));
+
+    view.update(|window, cx| window.click("mod-review-install", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(project.root.join("common/new.dat")).unwrap(),
+        b"new file"
+    );
+    assert_eq!(
+        fs::read(project.root.join("common/replaced.bin")).unwrap(),
+        b"replacement"
+    );
+    assert!(!project.root.join("common/old.bin").exists());
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.mods.len(), 1);
+        assert!(shell.mod_review.is_none());
+        assert_eq!(shell.mods[0].name, "Harbor Mod");
+        assert!(shell.mod_selected.is_some());
+    });
+    assert!(
+        project
+            .entries(Path::new(""))
+            .unwrap()
+            .iter()
+            .all(|entry| entry.relative != Path::new(".vice"))
+    );
+
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("mod-row-0").is_some());
+    view.update(|window, cx| window.click("mods-remove", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(project.root.join("common/replaced.bin")).unwrap(),
+        b"old"
+    );
+    assert_eq!(
+        fs::read(project.root.join("common/old.bin")).unwrap(),
+        b"remove"
+    );
+    assert!(!project.root.join("common/new.dat").exists());
+    cx.read(|cx| assert!(shell.read(cx).mods.is_empty()));
+}
+
+#[gpui_kit::test]
+fn mods_review_refuses_to_install_while_edit_mode_is_locked(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+    fs::create_dir_all(project.root.join("common")).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let package = write_oiv(
+        temp.path(),
+        "mod.oiv",
+        &[("s", b"data")],
+        r#"<add source="s" destination="common/new.dat"/>"#,
+    );
+    cx.update_window(handle, |_, _window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.prefs.edit_locked = true;
+            shell.queue_mod_packages(vec![package], cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| shell.read(cx).mod_review.is_some()));
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("mod-review").is_some());
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.start_mod_install(window, cx));
+    })
+    .unwrap();
+    assert!(cx.read(|cx| shell.read(cx).mod_review.is_some()));
+    assert!(!project.root.join("common/new.dat").exists());
+
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.prefs.edit_locked = false;
+            shell.start_mod_install(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(project.root.join("common/new.dat")).unwrap(),
+        b"data"
+    );
+}
+
+#[gpui_kit::test]
+fn mods_page_accepts_dropped_oiv_files(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, InputEvent as _};
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+    fs::create_dir_all(project.root.join("common")).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("Mods", cx);
+        window.render_frame(cx);
+    });
+    let package = write_oiv(
+        temp.path(),
+        "drop.oiv",
+        &[("s", b"data")],
+        r#"<add source="s" destination="common/drop.dat"/>"#,
+    );
+    let position = point(px(300.), px(300.));
+    view.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths([package].into_iter().collect()),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| shell.read(cx).mod_review.is_some()));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.cancel_mod_review(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+
+    let invalid = temp.path().join("not-a-package.txt");
+    fs::write(&invalid, b"text").unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths([invalid].into_iter().collect()),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| matches!(shell.read(cx).feedback, Feedback::Error { .. })));
+}
+
+#[gpui_kit::test]
+fn mods_review_escape_cancels_and_opens_the_next_package(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+    fs::create_dir_all(project.root.join("common")).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("Mods", cx);
+        window.render_frame(cx);
+    });
+    let first = write_oiv(
+        temp.path(),
+        "first.oiv",
+        &[("a", b"one")],
+        r#"<add source="a" destination="common/a.dat"/>"#,
+    );
+    let second = write_oiv(
+        temp.path(),
+        "second.oiv",
+        &[("b", b"two")],
+        r#"<add source="b" destination="common/b.dat"/>"#,
+    );
+    cx.update(|cx| {
+        shell.update(cx, |shell, cx| {
+            shell.queue_mod_packages(vec![first, second], cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let review = shell.read(cx).mod_review.as_ref().expect("first review");
+        assert_eq!(review.preview.operations[0].path, "common/a.dat");
+    });
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let review = shell.read(cx).mod_review.as_ref().expect("second review");
+        assert_eq!(review.preview.operations[0].path, "common/b.dat");
+    });
+    view.update(|window, cx| {
+        window.click("mod-review-cancel", cx);
+    });
+    cx.run_until_parked();
+    cx.read(|cx| assert!(shell.read(cx).mod_review.is_none()));
+    assert!(!project.root.join("common/a.dat").exists());
+    assert!(!project.root.join("common/b.dat").exists());
+}

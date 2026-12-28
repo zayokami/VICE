@@ -917,3 +917,25 @@ fn an_unreadable_primary_is_an_error_even_when_a_backup_exists() {
     assert_ne!(error.kind(), ErrorKind::InvalidData, "{error}");
     assert!(!store.0.join("settings.json").is_file());
 }
+
+#[test]
+fn hidden_vice_store_is_never_listed() {
+    let dir = tempdir().unwrap();
+    let project = Project::create(&dir.path().join("demo")).unwrap();
+    fs::write(project.root.join("visible.txt"), b"x").unwrap();
+    fs::create_dir_all(project.root.join(".vice/mods")).unwrap();
+    fs::write(project.root.join(".vice/mods/state.json"), b"{}").unwrap();
+    let root_entries = project.entries(Path::new("")).unwrap();
+    assert!(root_entries.iter().all(|entry| {
+        !entry
+            .relative
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".vice")
+    }));
+    assert!(project.walk(|| false).unwrap().entries.iter().all(|entry| {
+        !entry
+            .relative
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".vice")
+    }));
+}

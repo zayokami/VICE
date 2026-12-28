@@ -29,7 +29,7 @@ use gpui_kit::{
     component::input::{InputEvent, InputState, TextareaState},
     *,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +43,7 @@ use vice_core::{
 pub enum Page {
     Home,
     Workspace,
+    Mods,
     Projects,
     Settings,
 }
@@ -1518,6 +1519,7 @@ pub(crate) enum CommandId {
     GoWorkspace,
     GoProjects,
     GoSettings,
+    GoMods,
     SearchProject,
     FindConflicts,
     HashGenerator,
@@ -1535,7 +1537,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::NewProject,
         Self::OpenProject,
         Self::CloseProject,
@@ -1543,6 +1545,7 @@ impl CommandId {
         Self::GoWorkspace,
         Self::GoProjects,
         Self::GoSettings,
+        Self::GoMods,
         Self::SearchProject,
         Self::FindConflicts,
         Self::HashGenerator,
@@ -1569,6 +1572,7 @@ impl CommandId {
             | Self::GoSettings
             | Self::ToggleTheme => true,
             Self::GoWorkspace
+            | Self::GoMods
             | Self::CloseProject
             | Self::SearchProject
             | Self::FindConflicts
@@ -1605,6 +1609,7 @@ impl CommandId {
             Self::GoWorkspace => t("nav.workspace"),
             Self::GoProjects => t("nav.projects"),
             Self::GoSettings => t("nav.settings"),
+            Self::GoMods => t("nav.mods"),
             Self::SearchProject => t("command.search"),
             Self::FindConflicts => t("conflicts.open"),
             Self::HashGenerator => t("hashgen.title"),
@@ -1651,9 +1656,38 @@ impl CommandId {
     }
 }
 
+/// The install confirmation panel for one reviewed `.oiv` package.
+pub struct ModReview {
+    pub preview: crate::mods::ModPreview,
+    pub scroll: UniformListScrollHandle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModsBusyKind {
+    Reading,
+    Installing,
+    Removing,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModsBusy {
+    pub action: ModsBusyKind,
+    pub name: String,
+}
+
 pub struct Shell {
     pub page: Page,
     pub command_palette: Option<CommandPalette>,
+    pub mods: Vec<crate::mods::InstalledMod>,
+    pub mods_error: Option<String>,
+    pub mod_selected: Option<String>,
+    pub mod_review: Option<ModReview>,
+    pub mod_queue: VecDeque<PathBuf>,
+    pub mod_reading: bool,
+    pub mods_busy: Option<ModsBusy>,
+    pub mod_drop_active: bool,
+    mod_parse_request: u64,
+    pub(crate) mod_review_focus: FocusHandle,
     /// Draw the red debug frame and label over the whole window.
     pub ui_debug: bool,
     pub debug_battleye: bool,
@@ -3139,6 +3173,16 @@ impl Shell {
         let mut shell = Self {
             page: Page::Home,
             command_palette: None,
+            mods: Vec::new(),
+            mods_error: None,
+            mod_selected: None,
+            mod_review: None,
+            mod_queue: VecDeque::new(),
+            mod_reading: false,
+            mods_busy: None,
+            mod_drop_active: false,
+            mod_parse_request: 0,
+            mod_review_focus: cx.focus_handle().tab_stop(true),
             ui_debug: false,
             debug_battleye: false,
             debug_recovery: false,
@@ -4086,6 +4130,7 @@ impl Shell {
                         }
                         this.navigation_epoch += 1;
                         this.reset_browser();
+                        this.reload_mods(cx);
                         this.focus_list_pending = true;
                         this.recovery = recovered;
                         this.browser.set_expanded(Path::new(""), true);
@@ -4468,6 +4513,15 @@ impl Shell {
     fn reset_browser(&mut self) {
         self.cancel_surface_jobs();
         self.reset_battle_eye();
+        self.mods.clear();
+        self.mods_error = None;
+        self.mod_selected = None;
+        self.mod_review = None;
+        self.mod_queue.clear();
+        self.mod_reading = false;
+        self.mods_busy = None;
+        self.mod_drop_active = false;
+        self.mod_parse_request = self.mod_parse_request.wrapping_add(1);
         self.clear_warrant();
         self.recovery = None;
         self.text_request += 1;
@@ -5303,6 +5357,7 @@ impl Shell {
             CommandId::GoWorkspace => self.show_assets(window, cx),
             CommandId::GoProjects => self.navigate_to(Page::Projects, window, cx),
             CommandId::GoSettings => self.navigate_to(Page::Settings, window, cx),
+            CommandId::GoMods => self.navigate_to(Page::Mods, window, cx),
             CommandId::SearchProject => self.open_search(window, cx),
             CommandId::FindConflicts => self.open_conflicts(window, cx),
             CommandId::HashGenerator => self.open_hash_generator(window, cx),
@@ -5330,6 +5385,331 @@ impl Shell {
             CommandId::PreviewTexture => self.open_texture_preview(window, cx),
         }
         cx.notify();
+    }
+
+    pub fn reload_mods(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            self.mods.clear();
+            self.mods_error = None;
+            self.mod_selected = None;
+            cx.notify();
+            return;
+        };
+        match crate::mods::load_mods(&project) {
+            Ok(loaded) => {
+                let recovered = loaded.recovered;
+                self.mods = loaded.mods;
+                self.mods_error = None;
+                if self.mod_selected.as_ref().is_none_or(|selected| {
+                    !self.mods.iter().any(|installed| &installed.id == selected)
+                }) {
+                    self.mod_selected = self.mods.last().map(|installed| installed.id.clone());
+                }
+                if recovered {
+                    self.feedback = Feedback::Status("mods.recovered");
+                }
+            }
+            Err(error) => {
+                self.mods.clear();
+                self.mods_error = Some(error);
+                self.mod_selected = None;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn pick_mod_package(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        if self.mods_busy.is_some() {
+            self.feedback = Feedback::error(t("mods.busy"));
+            cx.notify();
+            return;
+        }
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t("mods.pick_prompt").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            let _ = this.update(cx, |shell, cx| match result {
+                Ok(Ok(Some(paths))) => shell.queue_mod_packages(paths, cx),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    shell.feedback =
+                        Feedback::error(tf("error.open_picker", &[("reason", &error.to_string())]));
+                    cx.notify();
+                }
+                Err(_) => {
+                    shell.feedback = Feedback::error(t("error.picker_closed_open"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn queue_mod_packages(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.project.is_none() || paths.is_empty() {
+            return;
+        }
+        if self.mods_busy.is_some() {
+            self.feedback = Feedback::error(t("mods.busy"));
+            cx.notify();
+            return;
+        }
+        let mut packages = Vec::with_capacity(paths.len());
+        for path in paths {
+            let is_package = path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("oiv"));
+            if !is_package {
+                self.feedback = Feedback::error(t("mods.only_oiv"));
+                cx.notify();
+                return;
+            }
+            packages.push(path);
+        }
+        self.mod_queue.extend(packages);
+        self.start_next_mod_parse(cx);
+    }
+
+    pub(crate) fn accept_mod_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.mod_drop_active = false;
+        self.queue_mod_packages(paths.to_vec(), cx);
+    }
+
+    pub(crate) fn mod_drag_hover(&mut self, hover: bool, cx: &mut Context<Self>) {
+        if self.page == Page::Mods && self.mod_drop_active != hover {
+            self.mod_drop_active = hover;
+            cx.notify();
+        }
+    }
+
+    fn start_next_mod_parse(&mut self, cx: &mut Context<Self>) {
+        if self.mod_reading || self.mod_review.is_some() {
+            return;
+        }
+        let Some(path) = self.mod_queue.pop_front() else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            self.mod_queue.clear();
+            return;
+        };
+        let mods = self.mods.clone();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.mod_reading = true;
+        self.mods_busy = Some(ModsBusy {
+            action: ModsBusyKind::Reading,
+            name,
+        });
+        self.mod_parse_request = self.mod_parse_request.wrapping_add(1);
+        let request = self.mod_parse_request;
+        let scheduler = self.scheduler.clone();
+        let job_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let task = scheduler.submit(
+                Priority::Normal,
+                Some("mods-parse".into()),
+                move |_cancel| {
+                    let package = crate::oiv::read_package(&job_path)?;
+                    crate::mods::preview(&project, &package, &mods)
+                },
+            );
+            let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.mod_parse_request != request {
+                    return;
+                }
+                shell.mod_reading = false;
+                shell.mods_busy = None;
+                match result {
+                    Ok(preview) => {
+                        shell.mod_review = Some(ModReview {
+                            preview,
+                            scroll: UniformListScrollHandle::new(),
+                        });
+                        window.focus(&shell.mod_review_focus, cx);
+                    }
+                    Err(error) => {
+                        shell.mod_queue.clear();
+                        shell.feedback =
+                            Feedback::error(tf("mods.package_failed", &[("reason", &error)]));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_mod_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mod_review.take().is_some() {
+            self.focus_main_surface(window, cx);
+            cx.notify();
+            self.start_next_mod_parse(cx);
+        }
+    }
+
+    pub fn start_mod_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.edit_locked {
+            self.feedback = Feedback::error(t("mods.edit_locked"));
+            cx.notify();
+            return;
+        }
+        if self.mods_busy.is_some() {
+            self.feedback = Feedback::error(t("mods.busy"));
+            cx.notify();
+            return;
+        }
+        let Some(review) = self.mod_review.take() else {
+            return;
+        };
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let package = review.preview.package;
+        let name = package.metadata.name.clone();
+        let project_id = project.id;
+        self.mods_busy = Some(ModsBusy {
+            action: ModsBusyKind::Installing,
+            name: name.clone(),
+        });
+        self.focus_main_surface(window, cx);
+        cx.notify();
+        let scheduler = self.scheduler.clone();
+        cx.spawn(async move |this, cx| {
+            let task =
+                scheduler.submit(Priority::High, Some("mods-install".into()), move |cancel| {
+                    let mut no_progress = |_done: usize, _total: usize| {};
+                    let installed =
+                        crate::mods::install(&project, &package, &cancel, &mut no_progress)?;
+                    let loaded = crate::mods::load_mods(&project)?;
+                    Ok((installed, loaded.mods))
+                });
+            let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell
+                    .project
+                    .as_ref()
+                    .is_none_or(|project| project.id != project_id)
+                {
+                    return;
+                }
+                shell.mods_busy = None;
+                match result {
+                    Ok((installed, mods)) => {
+                        let count = installed.operations.len();
+                        shell.mods = mods;
+                        shell.mods_error = None;
+                        shell.mod_selected = Some(installed.id.clone());
+                        shell.feedback = Feedback::Text(tf(
+                            "mods.installed",
+                            &[("name", &installed.name), ("count", &count.to_string())],
+                        ));
+                        shell.focus_main_surface(window, cx);
+                        shell.start_next_mod_parse(cx);
+                    }
+                    Err(error) => {
+                        shell.mod_queue.clear();
+                        shell.feedback = Feedback::error(tf(
+                            "mods.install_failed",
+                            &[("name", &name), ("reason", &error)],
+                        ));
+                        shell.focus_main_surface(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_mod_remove(&mut self, mod_id: String, cx: &mut Context<Self>) {
+        if self.prefs.edit_locked {
+            self.feedback = Feedback::error(t("mods.edit_locked"));
+            cx.notify();
+            return;
+        }
+        if self.mods_busy.is_some() {
+            self.feedback = Feedback::error(t("mods.busy"));
+            cx.notify();
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let Some(index) = self
+            .mods
+            .iter()
+            .position(|installed| installed.id == mod_id)
+        else {
+            return;
+        };
+        if let Some((blocking, path)) = crate::mods::later_conflict(&self.mods, index) {
+            self.feedback = Feedback::error(tf(
+                "mods.remove_blocked",
+                &[("name", &blocking), ("path", &path)],
+            ));
+            cx.notify();
+            return;
+        }
+        let name = self.mods[index].name.clone();
+        let project_id = project.id;
+        self.mods_busy = Some(ModsBusy {
+            action: ModsBusyKind::Removing,
+            name: name.clone(),
+        });
+        cx.notify();
+        let scheduler = self.scheduler.clone();
+        let job_id = mod_id.clone();
+        cx.spawn(async move |this, cx| {
+            let task =
+                scheduler.submit(Priority::High, Some("mods-remove".into()), move |_cancel| {
+                    let removed = crate::mods::remove(&project, &job_id)?;
+                    let loaded = crate::mods::load_mods(&project)?;
+                    Ok((removed, loaded.mods))
+                });
+            let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
+            let _ = this.update_in(cx, |shell, _window, cx| {
+                if shell
+                    .project
+                    .as_ref()
+                    .is_none_or(|project| project.id != project_id)
+                {
+                    return;
+                }
+                shell.mods_busy = None;
+                match result {
+                    Ok((removed, mods)) => {
+                        shell.mods = mods;
+                        shell.mods_error = None;
+                        if shell.mod_selected.as_deref() == Some(removed.id.as_str()) {
+                            shell.mod_selected =
+                                shell.mods.last().map(|installed| installed.id.clone());
+                        }
+                        shell.feedback =
+                            Feedback::Text(tf("mods.removed", &[("name", &removed.name)]));
+                    }
+                    Err(error) => {
+                        shell.feedback = Feedback::error(tf(
+                            "mods.remove_failed",
+                            &[("name", &name), ("reason", &error)],
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn close_debug_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5540,6 +5920,7 @@ impl Shell {
     /// while one is visible so they cannot steal its focus or stack another.
     pub(crate) fn overlay_open(&self) -> bool {
         self.command_palette.is_some()
+            || self.mod_review.is_some()
             || self.about_open
             || self.sponsor_open
             || self.eight_ball_open

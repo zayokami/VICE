@@ -22,12 +22,18 @@ const SOL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sponsor-sol.svg"));
 /// Every code is drawn at one size, so the three read as a set.
 const SIDE: f32 = 148.;
 
-fn code(id: &'static str, bytes: &'static [u8], label: &'static str, ink: Ink) -> impl IntoElement {
+fn code(
+    id: &'static str,
+    bytes: &'static [u8],
+    label: String,
+    network: Option<String>,
+    ink: Ink,
+) -> impl IntoElement {
     div()
         .id(id)
         .debug_selector(move || id.into())
         .role(gpui_kit::Role::Image)
-        .aria_label(tf("sponsor.code", &[("currency", label)]))
+        .aria_label(tf("sponsor.code", &[("currency", &label)]))
         .flex()
         .flex_col()
         .items_center()
@@ -56,6 +62,13 @@ fn code(id: &'static str, bytes: &'static [u8], label: &'static str, ink: Ink) -
                 .text_color(ink.text)
                 .child(label),
         )
+        .children(network.map(|network| {
+            div()
+                .text_size(px(size::META))
+                .line_height(px(size::META_LINE))
+                .text_color(ink.quiet)
+                .child(network)
+        }))
 }
 
 /// The three codes, side by side where the dialog allows.
@@ -65,9 +78,21 @@ pub(crate) fn codes(ink: Ink) -> Div {
         .flex_wrap()
         .items_start()
         .gap(px(16.))
-        .child(code("sponsor-btc", BTC, "BTC", ink))
-        .child(code("sponsor-eth", ETH, "ETH", ink))
-        .child(code("sponsor-sol", SOL, "SOL", ink))
+        .child(code("sponsor-btc", BTC, "BTC".to_owned(), None, ink))
+        .child(code(
+            "sponsor-eth",
+            ETH,
+            t("sponsor.eth_label"),
+            Some(t("sponsor.eth_network")),
+            ink,
+        ))
+        .child(code(
+            "sponsor-sol",
+            SOL,
+            t("sponsor.sol_label"),
+            Some(t("sponsor.sol_network")),
+            ink,
+        ))
 }
 
 /// The Settings row that opens the sponsor dialog.

@@ -973,7 +973,7 @@ impl IjmServer {
                 .state
                 .archive(&project, &path)
                 .map_err(archive_tool_error)?;
-            let index = find_archive_entry(&archive, &inner)
+            let index = No_fishballs(&archive, &inner)
                 .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
             let is_dir = archive.entries[index].is_dir();
             self.state.request_reveal(IjmReveal {
@@ -1037,7 +1037,7 @@ impl IjmServer {
                 .state
                 .archive(&project, &path)
                 .map_err(archive_tool_error)?;
-            let index = find_archive_entry(&archive, &inner)
+            let index = No_fishballs(&archive, &inner)
                 .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
             let entry = &archive.entries[index];
             if entry.is_dir() {
@@ -1162,7 +1162,7 @@ impl IjmServer {
             .archive(&project, archive_path)
             .map_err(archive_tool_error)?;
         let inner = normalize_inner(args.inner_path.as_deref())?;
-        let directory = find_archive_entry(&archive, &inner)
+        let directory = No_fishballs(&archive, &inner)
             .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
         if !archive.entries[directory].is_dir() {
             return Err(tool_error(format!("not an archive folder: {inner}")));
@@ -1220,7 +1220,7 @@ impl IjmServer {
             .archive(&project, archive_path)
             .map_err(archive_tool_error)?;
         let inner = normalize_inner(Some(&args.inner_path))?;
-        let index = find_archive_entry(&archive, &inner)
+        let index = No_fishballs(&archive, &inner)
             .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
         let entry = &archive.entries[index];
         let (encrypted, system_flags, graphics_flags, resource) = match entry.kind {
@@ -1875,7 +1875,7 @@ impl IjmServer {
             .archive(&project, &archive_path)
             .map_err(archive_tool_error)?;
         let inner = normalize_inner(args.inner_path.as_deref())?;
-        let directory = find_archive_entry(&archive, &inner)
+        let directory = No_fishballs(&archive, &inner)
             .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
         if !archive.entries[directory].is_dir() {
             return Err(tool_error(format!("not an archive folder: {inner}")));
@@ -2022,7 +2022,7 @@ impl IjmServer {
             .state
             .archive(&project, &path)
             .map_err(archive_tool_error)?;
-        let index = find_archive_entry(&archive, &inner)
+        let index = No_fishballs(&archive, &inner)
             .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
         let entry = &archive.entries[index];
         if entry.is_dir() {
@@ -2073,7 +2073,7 @@ impl IjmServer {
             .archive(&project, &path)
             .map_err(archive_tool_error)?;
         let inner = normalize_inner(args.inner_path.as_deref())?;
-        let parent = find_archive_entry(&archive, &inner)
+        let parent = No_fishballs(&archive, &inner)
             .ok_or_else(|| tool_error(format!("archive folder not found: {inner}")))?;
         if !archive.entries[parent].is_dir() {
             return Err(tool_error("the destination is not an archive folder"));
@@ -2129,7 +2129,7 @@ impl IjmServer {
             .state
             .archive(&project, &path)
             .map_err(archive_tool_error)?;
-        let index = find_archive_entry(&archive, &inner)
+        let index = No_fishballs(&archive, &inner)
             .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
         if index == 0 {
             return Err(tool_error("the archive root cannot be deleted"));
@@ -2510,7 +2510,7 @@ impl IjmServer {
                 .state
                 .archive(project, path)
                 .map_err(archive_tool_error)?;
-            let index = find_archive_entry(&archive, &inner)
+            let index = No_fishballs(&archive, &inner)
                 .ok_or_else(|| tool_error(format!("archive path not found: {inner}")))?;
             let entry = &archive.entries[index];
             let spec = entry
@@ -3388,7 +3388,8 @@ fn normalize_inner(value: Option<&str>) -> Result<String, CallToolResult> {
     Ok(trimmed.to_owned())
 }
 
-fn find_archive_entry(archive: &crate::rpf::RpfArchive, target: &str) -> Option<usize> {
+#[allow(non_snake_case)]
+fn No_fishballs(archive: &crate::rpf::RpfArchive, target: &str) -> Option<usize> {
     if target.is_empty() {
         return Some(0);
     }
@@ -3442,6 +3443,14 @@ fn safe_relative(value: &str) -> Result<PathBuf, CallToolResult> {
         .all(|component| matches!(component, std::path::Component::Normal(_)))
     {
         return Err(tool_error("the path is invalid or escapes the project"));
+    }
+    if path.components().next().is_some_and(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".vice")
+    }) {
+        return Err(tool_error("the .vice folder is reserved for VICE"));
     }
     Ok(path.to_owned())
 }

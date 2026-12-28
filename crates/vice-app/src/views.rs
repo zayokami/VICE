@@ -2,8 +2,10 @@ use crate::{
     CommandPalette as CommandPaletteAction, FilterAssets, HashGenerator, NewProject, OpenProject,
     SearchProject, ToggleDebugMenu, ToggleUiDebug,
     i18n::{self, Language, t, tf},
+    mods::{InstalledKind, InstalledMod, PreviewKind},
     shell::{
-        CommandId, DebugTarget, DeleteTarget, Feedback, FilePromptKind, Page, Recovery, Shell,
+        CommandId, DebugTarget, DeleteTarget, Feedback, FilePromptKind, ModsBusyKind, Page,
+        Recovery, Shell,
     },
     sponsor,
     style::{Ink, meta_font, size, ui_font},
@@ -200,7 +202,11 @@ pub(crate) fn action(
 
 impl Shell {
     fn can_navigate_to(&self, page: Page) -> bool {
-        page != Page::Workspace || self.selected_game.is_some()
+        match page {
+            Page::Workspace => self.selected_game.is_some(),
+            Page::Mods => self.project.is_some(),
+            _ => true,
+        }
     }
 
     pub(crate) fn navigate_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -254,6 +260,7 @@ impl Shell {
         for (page, id, key) in [
             (Page::Home, "Home", "nav.home"),
             (Page::Workspace, "Workspace", "nav.workspace"),
+            (Page::Mods, "Mods", "nav.mods"),
             (Page::Projects, "Projects", "nav.projects"),
         ] {
             let selected = self.page == page;
@@ -3503,6 +3510,80 @@ impl Shell {
     }
 }
 
+fn mod_size(bytes: u64) -> String {
+    const KB: f64 = 1024.;
+    const MB: f64 = KB * 1024.;
+    const GB: f64 = MB * 1024.;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn installed_bytes(installed: &InstalledMod) -> u64 {
+    installed
+        .operations
+        .iter()
+        .map(|operation| operation.bytes)
+        .sum()
+}
+
+fn mod_op_row(
+    kind: &str,
+    color: Hsla,
+    path: String,
+    bytes: u64,
+    conflict: Option<String>,
+    ink: Ink,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(24.))
+        .px(px(8.))
+        .text_size(px(size::META))
+        .child(
+            div()
+                .flex_none()
+                .w(px(64.))
+                .text_color(color)
+                .child(kind.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(ink.text)
+                .child(path),
+        )
+        .when_some(conflict, |row, conflict| {
+            row.child(
+                div()
+                    .flex_none()
+                    .max_w(px(140.))
+                    .truncate()
+                    .text_color(ink.warning)
+                    .child(format!("! {conflict}")),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .w(px(72.))
+                .text_right()
+                .text_color(ink.quiet)
+                .child(mod_size(bytes)),
+        )
+}
+
 fn toggle_row(
     id: &'static str,
     title: String,
@@ -3581,6 +3662,7 @@ impl Shell {
         let page = match self.page {
             Page::Home => "Home",
             Page::Workspace => "Workspace",
+            Page::Mods => "Mods",
             Page::Projects => "Projects",
             Page::Settings => "Settings",
         };
@@ -3714,6 +3796,718 @@ impl Shell {
                     .child("VICE")
                     .child(size),
             )
+    }
+
+    pub(crate) fn mods_page(
+        &self,
+        ink: Ink,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let busy = self.mods_busy.as_ref();
+        let busy_label = busy.map(|busy| match busy.action {
+            ModsBusyKind::Reading => tf("mods.reading", &[("name", &busy.name)]),
+            ModsBusyKind::Installing => tf("mods.installing", &[("name", &busy.name)]),
+            ModsBusyKind::Removing => tf("mods.removing", &[("name", &busy.name)]),
+        });
+        let locked = self.prefs.edit_locked;
+        let drop_active = self.mod_drop_active;
+        let mut inner = div()
+            .w_full()
+            .max_w(px(1080.))
+            .px(px(32.))
+            .pt(px(40.))
+            .pb(px(32.))
+            .flex()
+            .flex_col()
+            .child(page_title(&t("nav.mods"), ink));
+        if self.project.is_none() {
+            return div()
+                .size_full()
+                .child(
+                    inner.child(
+                        div()
+                            .mt(px(16.))
+                            .text_color(ink.quiet)
+                            .child(t("status.no_project")),
+                    ),
+                )
+                .into_any_element();
+        }
+        let drop_zone = div()
+            .flex_1()
+            .min_w_0()
+            .h(px(44.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_dashed()
+            .border_color(ink.line)
+            .bg(ink.panel)
+            .text_size(px(size::META))
+            .text_color(ink.quiet)
+            .child(
+                Icon::new(gpui_kit::assets::IconName::Package)
+                    .with_size(px(size::ICON))
+                    .text_color(ink.quiet),
+            )
+            .child(t("mods.drop"));
+        let install = action(
+            "mods-install-package",
+            t("mods.install_button"),
+            cx,
+            |shell, _, cx| shell.pick_mod_package(cx),
+        )
+        .primary()
+        .small()
+        .h(px(32.))
+        .px(px(12.))
+        .disabled(busy.is_some());
+        inner = inner.child(
+            div()
+                .mt(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(drop_zone)
+                .child(install),
+        );
+        if let Some(label) = busy_label {
+            inner = inner.child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(label),
+            );
+        }
+        if locked {
+            inner = inner.child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(size::META))
+                    .text_color(ink.warning)
+                    .child(t("mods.edit_locked")),
+            );
+        }
+        if let Some(error) = &self.mods_error {
+            inner = inner.child(
+                div()
+                    .mt(px(16.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(ink.line)
+                    .bg(ink.panel)
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(px(size::ICON))
+                            .text_color(ink.error),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(size::META))
+                            .whitespace_normal()
+                            .child(tf("mods.load_failed", &[("reason", error)])),
+                    )
+                    .child(
+                        action("mods-retry", t("assets.retry"), cx, |shell, _, cx| {
+                            shell.reload_mods(cx)
+                        })
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.)),
+                    ),
+            );
+        } else if self.mods.is_empty() {
+            inner = inner.child(
+                div()
+                    .mt(px(24.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(48.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(ink.line)
+                    .bg(ink.panel)
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Package)
+                            .with_size(px(28.))
+                            .text_color(ink.quiet),
+                    )
+                    .child(div().text_color(ink.quiet).child(t("mods.empty"))),
+            );
+        } else {
+            let mut list = div()
+                .mt(px(16.))
+                .flex()
+                .flex_col()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(ink.line)
+                .bg(ink.panel)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .h(px(28.))
+                        .border_b_1()
+                        .border_color(ink.line)
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .child(div().flex_1().min_w_0().child(t("mods.col_name")))
+                        .child(div().w(px(72.)).child(t("mods.col_version")))
+                        .child(div().w(px(120.)).child(t("mods.col_author")))
+                        .child(div().w(px(48.)).text_right().child(t("mods.col_files")))
+                        .child(div().w(px(76.)).text_right().child(t("mods.col_size"))),
+                );
+            let total = self.mods.len();
+            for (display_index, installed) in self.mods.iter().rev().enumerate() {
+                list = list.child(self.mod_row(display_index, total, installed, ink, cx));
+            }
+            inner = inner.child(list);
+            if let Some(detail) = self.mod_detail(ink, cx) {
+                inner = inner.child(detail);
+            }
+        }
+        div()
+            .id("mods-page")
+            .size_full()
+            .relative()
+            .on_drop(cx.listener(|shell, paths: &ExternalPaths, _, cx| {
+                if shell.page == Page::Mods {
+                    shell.accept_mod_drop(paths.paths(), cx);
+                }
+            }))
+            .on_drag_move(
+                cx.listener(|shell, _: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    shell.mod_drag_hover(true, cx);
+                }),
+            )
+            .on_file_drop_exit(cx.listener(|shell, _: &FileDropEvent, _, cx| {
+                shell.mod_drag_hover(false, cx);
+            }))
+            .child(inner)
+            .when(drop_active, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(cx.theme().overlay)
+                        .child(
+                            div()
+                                .px(px(24.))
+                                .py(px(20.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_dashed()
+                                .border_color(ink.focus)
+                                .bg(ink.panel)
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::Package)
+                                        .with_size(px(size::ICON))
+                                        .text_color(ink.focus),
+                                )
+                                .child(div().text_color(ink.text).child(t("mods.drop"))),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn mod_row(
+        &self,
+        index: usize,
+        total: usize,
+        installed: &InstalledMod,
+        ink: Ink,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selected = self.mod_selected.as_deref() == Some(installed.id.as_str());
+        let id = installed.id.clone();
+        div()
+            .id(("mod-row", index))
+            .debug_selector(move || format!("mod-row-{index}"))
+            .role(Role::ListBoxOption)
+            .aria_selected(selected)
+            .w_full()
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(ink.selected))
+            .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
+            .when(index + 1 < total, |row| {
+                row.border_b_1().border_color(ink.line)
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::FileArchive)
+                            .with_size(px(size::ICON_SMALL))
+                            .text_color(ink.quiet),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(installed.name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(72.))
+                    .truncate()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(if installed.version.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        installed.version.clone()
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(120.))
+                    .truncate()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(if installed.author.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        installed.author.clone()
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .text_right()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(installed.operations.len().to_string()),
+            )
+            .child(
+                div()
+                    .w(px(76.))
+                    .text_right()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .child(mod_size(installed_bytes(installed))),
+            )
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                shell.mod_selected = Some(id.clone());
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn mod_detail(&self, ink: Ink, cx: &Context<Self>) -> Option<Div> {
+        let selected = self.mod_selected.as_deref()?;
+        let index = self
+            .mods
+            .iter()
+            .position(|installed| installed.id == selected)?;
+        let installed = &self.mods[index];
+        let conflict = crate::mods::later_conflict(&self.mods, index);
+        let locked = self.prefs.edit_locked;
+        let busy = self.mods_busy.is_some();
+        let id = installed.id.clone();
+        let remove = action("mods-remove", t("mods.remove"), cx, move |shell, _, cx| {
+            shell.start_mod_remove(id.clone(), cx)
+        })
+        .small()
+        .danger()
+        .h(px(size::BUTTON))
+        .px(px(10.))
+        .disabled(locked || busy || conflict.is_some());
+        let time = chrono::DateTime::<chrono::Local>::from(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(installed.installed_unix),
+        )
+        .format("%Y-%m-%d %H:%M")
+        .to_string();
+        let mut meta = Vec::new();
+        if !installed.author.is_empty() {
+            meta.push(installed.author.clone());
+        }
+        meta.push(installed.target.clone());
+        meta.push(tf("mods.installed_at", &[("time", &time)]));
+        meta.push(installed.source_name.clone());
+        let mut detail = div()
+            .mt(px(20.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(ink.line)
+            .bg(ink.panel)
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(size::TITLE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(installed.name.clone()),
+                            )
+                            .when(!installed.version.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(size::META))
+                                        .text_color(ink.quiet)
+                                        .child(installed.version.clone()),
+                                )
+                            }),
+                    )
+                    .child(remove),
+            )
+            .child(
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.quiet)
+                    .whitespace_normal()
+                    .child(meta.join(" · ")),
+            );
+        if !installed.description.is_empty() {
+            detail = detail.child(
+                div()
+                    .text_color(ink.quiet)
+                    .whitespace_normal()
+                    .child(installed.description.clone()),
+            );
+        }
+        if let Some((name, path)) = conflict {
+            detail = detail.child(
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.warning)
+                    .whitespace_normal()
+                    .child(tf(
+                        "mods.remove_blocked",
+                        &[("name", &name), ("path", &path)],
+                    )),
+            );
+        }
+        if locked {
+            detail = detail.child(
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.warning)
+                    .child(t("mods.edit_locked")),
+            );
+        }
+        detail = detail.child(
+            div()
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(t("mods.col_files")),
+        );
+        let mut operations = div()
+            .id("mod-detail-operations")
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .max_h(px(220.))
+            .overflow_y_scroll();
+        for operation in &installed.operations {
+            let (key, color) = match operation.kind {
+                InstalledKind::Added => ("mods.added", ink.success),
+                InstalledKind::Replaced => ("mods.replaced", ink.warning),
+                InstalledKind::Deleted => ("mods.deleted", ink.error),
+            };
+            operations = operations.child(mod_op_row(
+                &t(key),
+                color,
+                operation.path.clone(),
+                operation.bytes,
+                None,
+                ink,
+            ));
+        }
+        detail.child(operations).into()
+    }
+
+    fn mod_review_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let review = self.mod_review.as_ref()?;
+        let preview = &review.preview;
+        let package = &preview.package;
+        let total = preview.operations.len();
+        let viewport = window.viewport_size();
+        let panel_width = (f32::from(viewport.width) - 48.).clamp(360., 600.);
+        let list_height = (total as f32 * 24.).clamp(48., 240.);
+        let locked = self.prefs.edit_locked;
+        let busy = self.mods_busy.is_some();
+        let mut meta = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_size(px(size::META))
+            .text_color(ink.quiet);
+        for (label, value) in [
+            (t("mods.col_version"), package.metadata.version.clone()),
+            (t("mods.col_author"), package.metadata.author.clone()),
+            (t("mods.col_target"), package.target.label().to_owned()),
+            (t("mods.col_source"), package.file_name.clone()),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            meta = meta.child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_none().w(px(64.)).child(label))
+                    .child(div().min_w_0().child(value)),
+            );
+        }
+        let counts = tf(
+            "mods.counts",
+            &[
+                ("added", &preview.added.to_string()),
+                ("replaced", &preview.replaced.to_string()),
+                ("deleted", &preview.deleted.to_string()),
+                ("size", &mod_size(preview.total_bytes)),
+            ],
+        );
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                Icon::new(gpui_kit::assets::IconName::Package)
+                    .with_size(px(size::ICON))
+                    .text_color(ink.quiet),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(size::TITLE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tf("mods.review_title", &[("name", &package.metadata.name)])),
+            );
+        let mut body = div().flex().flex_col().gap(px(10.)).child(header);
+        if !package.metadata.description.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(ink.quiet)
+                    .whitespace_normal()
+                    .child(package.metadata.description.clone()),
+            );
+        }
+        body = body.child(meta).child(
+            div()
+                .text_size(px(size::META))
+                .text_color(ink.text)
+                .child(counts),
+        );
+        if preview.conflicts > 0 {
+            body = body.child(
+                div()
+                    .text_size(px(size::META))
+                    .text_color(ink.warning)
+                    .whitespace_normal()
+                    .child(tf(
+                        "mods.conflicts",
+                        &[("count", &preview.conflicts.to_string())],
+                    )),
+            );
+        }
+        body = body.child(
+            div()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(ink.line)
+                .bg(ink.canvas)
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "mod-review-list",
+                        total,
+                        cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|index| shell.mod_review_row(index, ink, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&review.scroll)
+                    .w_full()
+                    .h(px(list_height)),
+                ),
+        );
+        let mut footer = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(ink.line);
+        if locked {
+            footer = footer
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(size::META))
+                        .text_color(ink.warning)
+                        .child(t("mods.edit_locked")),
+                )
+                .child(
+                    action(
+                        "mod-review-unlock",
+                        t("editmode.unlock"),
+                        cx,
+                        |shell, _, cx| shell.toggle_edit_lock(cx),
+                    )
+                    .small()
+                    .h(px(size::BUTTON))
+                    .px(px(10.)),
+                );
+        } else {
+            footer = footer.child(div().flex_1());
+        }
+        footer = footer
+            .child(
+                action(
+                    "mod-review-cancel",
+                    t("fileops.cancel"),
+                    cx,
+                    |shell, window, cx| shell.cancel_mod_review(window, cx),
+                )
+                .small()
+                .h(px(size::BUTTON))
+                .px(px(10.)),
+            )
+            .child(
+                action(
+                    "mod-review-install",
+                    t("mods.install"),
+                    cx,
+                    |shell, window, cx| shell.start_mod_install(window, cx),
+                )
+                .primary()
+                .small()
+                .h(px(size::BUTTON))
+                .px(px(12.))
+                .disabled(locked || busy),
+            );
+        body = body.child(footer);
+        Some(
+            div()
+                .id("mod-review-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.cancel_mod_review(window, cx)),
+                )
+                .child(crate::motion::reveal(
+                    "mod-review-window",
+                    div()
+                        .id("mod-review")
+                        .debug_selector(|| "mod-review".into())
+                        .track_focus(&self.mod_review_focus)
+                        .w(px(panel_width))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .p(px(16.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.cancel_mod_review(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_action(cx.listener(|shell, _: &Escape, window, cx| {
+                            shell.cancel_mod_review(window, cx)
+                        }))
+                        .child(body),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn mod_review_row(&self, index: usize, ink: Ink, _cx: &Context<Self>) -> Option<AnyElement> {
+        let operation = self.mod_review.as_ref()?.preview.operations.get(index)?;
+        let (key, color) = match operation.kind {
+            PreviewKind::Added => ("mods.added", ink.success),
+            PreviewKind::Replaced => ("mods.replaced", ink.warning),
+            PreviewKind::Deleted => ("mods.deleted", ink.error),
+        };
+        Some(
+            mod_op_row(
+                &t(key),
+                color,
+                operation.path.clone(),
+                operation.bytes,
+                operation.conflict.clone(),
+                ink,
+            )
+            .into_any_element(),
+        )
     }
 
     fn command_palette_window(
@@ -4096,6 +4890,13 @@ impl Render for Shell {
                 window,
                 cx,
             ),
+            Page::Mods => crate::motion::reveal(
+                "page-mods",
+                div().size_full().child(self.mods_page(ink, window, cx)),
+                crate::motion::RISE,
+                window,
+                cx,
+            ),
             Page::Projects | Page::Settings => {
                 let page = if self.page == Page::Projects {
                     self.projects(ink, cx)
@@ -4214,6 +5015,7 @@ impl Render for Shell {
             .children(self.error_banner(ink, window, cx))
             .child(self.status_bar(ink))
             .children(self.command_palette_window(ink, window, cx))
+            .children(self.mod_review_window(ink, window, cx))
             .children(self.sponsor_window(ink, window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))
