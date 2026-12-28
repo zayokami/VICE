@@ -59,6 +59,9 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   result like folder extraction.
 - `texture_add_many` appends up to 64 DDS textures to a WTD/YTD in one verified
   rewrite, with unique names and one `.vice.bak`.
+- `delete_entries` validates up to 100 project paths (manifest protection,
+  duplicates, existence) before recycling anything, then reports per-path
+  failures.
 - `texture_rename` and `texture_delete` now work for YTD as well as WTD; both
   rebuild the hash, pointer, struct, and name tables and keep the last texture.
   The YTD surface exposes Rename and Delete in its toolbar like WTD.

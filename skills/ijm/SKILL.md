@@ -50,7 +50,8 @@ operate only on the project currently open in VICE.
   keep the returned `sha256`. If the file changed after that read, read it again
   before writing.
 - Write tools are only available when the user enables IJM write access in
-  VICE for the current session. Every write requires `confirm: true`.
+  VICE for the current session. Every write requires `confirm: true`. For
+  cleanup, `delete_entries` validates the whole list before deleting anything.
 - After a write, report the backup path and SHA-256 and inspect the result.
   `list_changes` returns recent undoable writes and their backups.
 - To undo a write, read the current file and call `restore_backup`. The current

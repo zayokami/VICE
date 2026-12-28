@@ -92,6 +92,9 @@ disk; if anything changed after the read, read it again before writing.
 - `rename_entry` — rename a project file or folder.
 - `create_folder` — create a project folder.
 - `delete_entry` — delete a project file/folder to the Recycle Bin.
+- `delete_entries` — delete up to 100 project paths to the Recycle Bin after
+  validating every path before deleting anything. Duplicates and the manifest
+  are refused.
 
 Use `tools/list` as the source of truth for the connected build; do not call a
 tool that is not listed.

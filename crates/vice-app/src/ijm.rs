@@ -1743,6 +1743,58 @@ impl IjmServer {
     }
 
     #[tool(
+        description = "Delete up to 100 project files or folders to the Recycle Bin after explicit confirmation. All paths are validated before anything is deleted."
+    )]
+    async fn delete_entries(
+        &self,
+        Parameters(args): Parameters<DeleteEntriesArgs>,
+    ) -> Result<Json<DeleteBatchResult>, CallToolResult> {
+        self.require_write(args.confirm)?;
+        let Some(project) = self.project() else {
+            return Err(no_project());
+        };
+        if args.paths.is_empty() {
+            return Err(tool_error("no paths were given"));
+        }
+        if args.paths.len() > 100 {
+            return Err(tool_error("at most 100 paths can be deleted at once"));
+        }
+        let manifest_name = project.manifest_path.file_name();
+        let mut seen = HashSet::new();
+        let mut targets = Vec::with_capacity(args.paths.len());
+        for raw in &args.paths {
+            let path = safe_relative(raw)?;
+            if path
+                .parent()
+                .is_none_or(|parent| parent.as_os_str().is_empty())
+                && path.file_name() == manifest_name
+            {
+                return Err(tool_error("the project manifest cannot be deleted"));
+            }
+            if !seen.insert(slash_path(&path).to_ascii_lowercase()) {
+                return Err(tool_error(format!("duplicate path: {raw}")));
+            }
+            let target = project.entry_path(&path).map_err(io_tool_error)?;
+            targets.push((path, target));
+        }
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
+        for (path, target) in targets {
+            match crate::shell::recycle_entry(&target) {
+                Ok(()) => deleted.push(slash_path(&path)),
+                Err(error) => failed.push(DeleteFailure {
+                    path: slash_path(&path),
+                    error: error.to_string(),
+                }),
+            }
+        }
+        if !deleted.is_empty() {
+            self.mark_dirty();
+        }
+        Ok(Json(DeleteBatchResult { deleted, failed }))
+    }
+
+    #[tool(
         description = "Extract one archive entry to a new project-relative file. Never overwrites an existing file."
     )]
     async fn archive_extract(
@@ -2531,7 +2583,9 @@ impl ServerHandler for IjmServer {
                 | "drawable_info"
                 | "drawable_preview_png" => (true, false),
                 "write_text" | "restore_backup" | "archive_replace" | "archive_delete"
-                | "texture_replace" | "texture_delete" | "delete_entry" => (false, true),
+                | "texture_replace" | "texture_delete" | "delete_entry" | "delete_entries" => {
+                    (false, true)
+                }
                 _ => (false, false),
             };
             tool.annotations = Some(
@@ -2986,6 +3040,26 @@ struct RestoreBackupArgs {
     expected_sha256: Option<String>,
     /// Must be true after the user approves the restore.
     confirm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DeleteEntriesArgs {
+    /// Project-relative files or folders to delete; at most 100.
+    paths: Vec<String>,
+    /// Must be true after the user approves the batch.
+    confirm: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct DeleteBatchResult {
+    deleted: Vec<String>,
+    failed: Vec<DeleteFailure>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct DeleteFailure {
+    path: String,
+    error: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -4541,6 +4615,52 @@ mod tests {
         assert_eq!(dds_export_name("wall", 2, &mut used), "wall.dds");
         assert_eq!(dds_export_name("WALL", 3, &mut used), "WALL-2.dds");
         assert_eq!(dds_export_name("..", 4, &mut used), "texture_4.dds");
+    }
+
+    #[test]
+    fn deletes_batches_after_validating_every_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+        std::fs::write(project.root.join("a.txt"), "a").unwrap();
+        std::fs::write(project.root.join("b.txt"), "b").unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        for arguments in [
+            serde_json::json!({"paths": [], "confirm": true}),
+            serde_json::json!({"paths": ["a.txt", "A.TXT"], "confirm": true}),
+            serde_json::json!({"paths": ["project.VICEPF"], "confirm": true}),
+            serde_json::json!({"paths": ["a.txt", "missing.txt"], "confirm": true}),
+        ] {
+            let (status, value) = call(
+                &endpoint,
+                &token,
+                "tools/call",
+                Some("delete_entries"),
+                arguments,
+            );
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(value["result"]["isError"], true);
+        }
+        assert!(project.root.join("a.txt").is_file());
+        assert!(project.root.join("b.txt").is_file());
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("delete_entries"),
+            serde_json::json!({"paths": ["a.txt", "b.txt"], "confirm": true}),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        let result = &value["result"]["structuredContent"];
+        assert_eq!(result["deleted"], serde_json::json!(["a.txt", "b.txt"]));
+        assert_eq!(result["failed"], serde_json::json!([]));
+        assert!(!project.root.join("a.txt").exists());
+        assert!(!project.root.join("b.txt").exists());
     }
 
     #[test]
