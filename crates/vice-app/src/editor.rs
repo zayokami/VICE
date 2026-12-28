@@ -715,12 +715,6 @@ pub struct Editor {
     vertical_cursor: Option<VerticalCursorState>,
     selection_stack: Vec<std::ops::Range<usize>>,
     selection_expanded: Option<std::ops::Range<usize>>,
-    /// Selections created by VICE's own multi-cursor commands, so line
-    /// commands can act on all of them despite gpui-base exposing only the
-    /// active range.
-    tracked_selections: Vec<std::ops::Range<usize>>,
-    tracked_active: Option<std::ops::Range<usize>>,
-    tracked_text_hash: u64,
     undo_restore: Option<UndoRestore>,
 }
 
@@ -746,9 +740,6 @@ impl Editor {
             vertical_cursor: None,
             selection_stack: Vec::new(),
             selection_expanded: None,
-            tracked_selections: Vec::new(),
-            tracked_active: None,
-            tracked_text_hash: 0,
             undo_restore: None,
         }
     }
@@ -809,31 +800,30 @@ impl Editor {
         let Some(buffer) = self.editable_tab(window, cx) else {
             return;
         };
-        let (text, active) = {
+        let (text, selections, active) = {
             let state = buffer.read(cx);
-            (state.text().to_string(), state.selected_range())
+            (
+                state.text().to_string(),
+                state
+                    .selections()
+                    .into_iter()
+                    .map(|(range, _)| range)
+                    .collect::<Vec<_>>(),
+                state.selected_range(),
+            )
         };
         let hash = text_hash(&text);
-        let selections = if !self.tracked_selections.is_empty()
-            && self.tracked_text_hash == hash
-            && self.tracked_active.as_ref() == Some(&active)
-        {
-            self.tracked_selections.clone()
-        } else {
-            vec![active.clone()]
-        };
         let Some((new_text, new_selections)) = batch_line_edit(&text, &selections, &command) else {
             return;
         };
-        let new_hash = text_hash(&new_text);
         self.undo_restore = Some(UndoRestore {
             before_hash: hash,
-            after_hash: new_hash,
-            selections: selections.clone(),
-            active: active.clone(),
+            after_hash: text_hash(&new_text),
+            selections,
+            active,
         });
         let selections_for_update = new_selections.clone();
-        let active_after = buffer.update(cx, move |state, cx| {
+        buffer.update(cx, move |state, cx| {
             let len = state.text().len();
             state.set_selected_range(0..len, cx);
             state.replace(new_text, window, cx);
@@ -844,11 +834,7 @@ impl Editor {
                 }
             }
             state.focus(window, cx);
-            state.selected_range()
         });
-        self.tracked_selections = new_selections;
-        self.tracked_active = Some(active_after);
-        self.tracked_text_hash = new_hash;
     }
 
     fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1333,16 +1319,12 @@ impl Editor {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        let active = tab.buffer.update(cx, |state, cx| {
+        tab.buffer.update(cx, |state, cx| {
             state.set_selected_range(matches[0].clone(), cx);
             for range in &matches[1..] {
                 state.add_selection(range.clone(), cx);
             }
-            state.selected_range()
         });
-        self.tracked_active = Some(active);
-        self.tracked_text_hash = text_hash(&tab.buffer.read(cx).text().to_string());
-        self.tracked_selections = matches;
         window.focus(&tab.buffer.focus_handle(cx), cx);
         cx.notify();
     }
@@ -1394,14 +1376,8 @@ impl Editor {
             .position(|range| range == &seed || (range.start <= cursor && cursor < range.end))
             .unwrap_or(0);
         if selection.is_none() {
-            let seed_for_track = seed.clone();
-            let active = tab.buffer.update(cx, |state, cx| {
-                state.set_selected_range(seed, cx);
-                state.selected_range()
-            });
-            self.tracked_selections = vec![seed_for_track];
-            self.tracked_active = Some(active);
-            self.tracked_text_hash = text_hash(&text);
+            tab.buffer
+                .update(cx, |state, cx| state.set_selected_range(seed, cx));
             self.select_next = Some(SelectNextState {
                 word,
                 next: seed_index + 1,
@@ -1420,20 +1396,8 @@ impl Editor {
                 seed_index + 1
             };
             let occurrence = occurrences[next % occurrences.len()].clone();
-            let occurrence_for_track = occurrence.clone();
-            let hash = text_hash(&text);
-            if self.tracked_text_hash != hash || self.tracked_selections.is_empty() {
-                self.tracked_selections = vec![seed];
-            }
-            let active = tab.buffer.update(cx, |state, cx| {
-                state.add_selection(occurrence, cx);
-                state.selected_range()
-            });
-            if !self.tracked_selections.contains(&occurrence_for_track) {
-                self.tracked_selections.push(occurrence_for_track);
-            }
-            self.tracked_active = Some(active);
-            self.tracked_text_hash = hash;
+            tab.buffer
+                .update(cx, |state, cx| state.add_selection(occurrence, cx));
             self.select_next = Some(SelectNextState {
                 word,
                 next: next + 1,
@@ -1487,22 +1451,9 @@ impl Editor {
         let Some(offset) = line_column_offset(&text, line, column) else {
             return;
         };
-        let starting = self.vertical_cursor.is_none();
-        let hash = text_hash(&text);
-        let initial_active = buffer.read(cx).selected_range();
-        let active = buffer.update(cx, |state, cx| {
+        buffer.update(cx, |state, cx| {
             state.add_selection(offset..offset, cx);
-            state.selected_range()
         });
-        if starting || self.tracked_text_hash != hash || self.tracked_selections.is_empty() {
-            self.tracked_selections = vec![initial_active];
-        }
-        let cursor = offset..offset;
-        if !self.tracked_selections.contains(&cursor) {
-            self.tracked_selections.push(cursor);
-        }
-        self.tracked_active = Some(active);
-        self.tracked_text_hash = hash;
         self.vertical_cursor = Some(VerticalCursorState { line, column });
         window.focus(&buffer.focus_handle(cx), cx);
         cx.notify();
@@ -2350,12 +2301,6 @@ impl Editor {
         self.activate(index, window, cx);
     }
 
-    fn clear_tracked_selections(&mut self) {
-        self.tracked_selections.clear();
-        self.tracked_active = None;
-        self.tracked_text_hash = 0;
-    }
-
     /// Restores the pre-command cursor set when an edit brings the text back
     /// to the state a line command started from.
     fn maybe_restore_undo(
@@ -2388,32 +2333,18 @@ impl Editor {
         {
             return;
         }
-        let active = buffer.update(cx, |state, cx| {
-            let others = selections
-                .iter()
-                .filter(|range| **range != active_range)
-                .cloned()
-                .collect::<Vec<_>>();
-            if let Some(first) = others.first() {
-                state.set_selected_range(first.clone(), cx);
-                for range in &others[1..] {
-                    state.add_selection(range.clone(), cx);
-                }
-                if selections.contains(&active_range) {
-                    state.add_selection(active_range.clone(), cx);
-                }
-            } else {
-                state.set_selected_range(active_range.clone(), cx);
-            }
-            state.selected_range()
-        });
-        self.tracked_selections = selections;
-        self.tracked_active = Some(active);
-        self.tracked_text_hash = hash;
+        let ordered = std::iter::once((active_range.clone(), false))
+            .chain(
+                selections
+                    .into_iter()
+                    .filter(|range| *range != active_range)
+                    .map(|range| (range, false)),
+            )
+            .collect();
+        buffer.update(cx, |state, cx| state.set_selections(ordered, cx));
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_tracked_selections();
         self.undo_restore = None;
         self.select_next = None;
         self.vertical_cursor = None;
@@ -2627,15 +2558,6 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = div()
             .key_context("ViceEditor")
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
-                if event.keystroke.key == "escape" {
-                    this.clear_tracked_selections();
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.clear_tracked_selections()),
-            )
             .on_action(
                 cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(false, window, cx)),
             )
@@ -4047,12 +3969,15 @@ print(a)
         cx.read(|cx| {
             let editor = editor.read(cx);
             assert!(editor.vertical_cursor.is_some(), "vice vertical action ran");
-            assert_eq!(
-                editor.tracked_selections,
-                vec![0..0, 2..2, 4..4],
-                "tracked selections"
-            );
-            assert_eq!(editor.tracked_active, Some(0..0), "tracked active");
+            let mut selections = editor.tabs[0]
+                .buffer
+                .read(cx)
+                .selections()
+                .into_iter()
+                .map(|(range, _)| range)
+                .collect::<Vec<_>>();
+            selections.sort_by_key(|range| range.start);
+            assert_eq!(selections, vec![0..0, 2..2, 4..4], "engine selections");
         });
         view.update(|window, cx| window.press("ctrl-/", cx));
         cx.run_until_parked();
@@ -4101,13 +4026,46 @@ print(a)
         );
         cx.read(|cx| {
             let editor = editor.read(cx);
+            let state = editor.tabs[0].buffer.read(cx);
+            let mut selections = state
+                .selections()
+                .into_iter()
+                .map(|(range, _)| range)
+                .collect::<Vec<_>>();
+            selections.sort_by_key(|range| range.start);
             assert_eq!(
-                editor.tracked_selections,
+                selections,
                 vec![0..3, 8..11],
                 "undo restores the multi-cursor set"
             );
-            assert_eq!(editor.tracked_active, Some(8..11));
+            assert_eq!(state.selected_range(), 0..3);
         });
+    }
+
+    #[gpui_kit::test]
+    fn line_commands_include_selections_added_by_the_engine(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(&temp.path().join("demo")).unwrap();
+        let relative = Path::new("script.lua");
+        fs::write(project.root.join(relative), "foo\nbar\n").unwrap();
+        let (handle, editor) = open_editor(cx, &project, relative);
+        let mut view = VisualTestContext::from_window(handle, cx);
+        view.update(|window, cx| window.render_frame(cx));
+        let buffer = editor.read_with(cx, |editor, _| editor.tabs[0].buffer.clone());
+        buffer.update(cx, |state, cx| {
+            state.set_selected_range(0..1, cx);
+            state.add_selection(4..5, cx);
+        });
+        view.update(|window, cx| window.press("ctrl-/", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.tabs[0]
+                .buffer
+                .read(cx)
+                .text()
+                .to_string()),
+            "-- foo\n-- bar\n"
+        );
     }
 
     #[test]
