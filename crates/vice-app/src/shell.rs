@@ -1500,8 +1500,125 @@ fn ytd_error_text(error: YtdLoadError) -> String {
     }
 }
 
+/// The keyboard-driven command palette overlay.
+pub struct CommandPalette {
+    pub input: Entity<InputState>,
+    pub selected: usize,
+    pub scroll: UniformListScrollHandle,
+    _events: Subscription,
+}
+
+/// One action offered by the command palette in the current context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandId {
+    NewProject,
+    OpenProject,
+    CloseProject,
+    GoHome,
+    GoWorkspace,
+    GoProjects,
+    GoSettings,
+    SearchProject,
+    FindConflicts,
+    HashGenerator,
+    ToggleEditMode,
+    ToggleTheme,
+    ToggleFolders,
+    ToggleProperties,
+    Refresh,
+}
+
+impl CommandId {
+    const ALL: [Self; 15] = [
+        Self::NewProject,
+        Self::OpenProject,
+        Self::CloseProject,
+        Self::GoHome,
+        Self::GoWorkspace,
+        Self::GoProjects,
+        Self::GoSettings,
+        Self::SearchProject,
+        Self::FindConflicts,
+        Self::HashGenerator,
+        Self::ToggleEditMode,
+        Self::ToggleTheme,
+        Self::ToggleFolders,
+        Self::ToggleProperties,
+        Self::Refresh,
+    ];
+
+    fn enabled(self, shell: &Shell) -> bool {
+        let project = shell.project.is_some();
+        match self {
+            Self::NewProject
+            | Self::OpenProject
+            | Self::GoHome
+            | Self::GoProjects
+            | Self::GoSettings
+            | Self::ToggleTheme => true,
+            Self::GoWorkspace
+            | Self::CloseProject
+            | Self::SearchProject
+            | Self::FindConflicts
+            | Self::HashGenerator
+            | Self::ToggleEditMode
+            | Self::Refresh => project,
+            Self::ToggleFolders | Self::ToggleProperties => {
+                project && shell.page == Page::Workspace
+            }
+        }
+    }
+
+    pub(crate) fn label(self, shell: &Shell) -> String {
+        match self {
+            Self::NewProject => t("project.new"),
+            Self::OpenProject => t("project.open"),
+            Self::CloseProject => t("nav.close_project"),
+            Self::GoHome => t("nav.home"),
+            Self::GoWorkspace => t("nav.workspace"),
+            Self::GoProjects => t("nav.projects"),
+            Self::GoSettings => t("nav.settings"),
+            Self::SearchProject => t("command.search"),
+            Self::FindConflicts => t("conflicts.open"),
+            Self::HashGenerator => t("hashgen.title"),
+            Self::ToggleEditMode => t(if shell.prefs.edit_locked {
+                "editmode.unlock"
+            } else {
+                "editmode.lock"
+            }),
+            Self::ToggleTheme => t(if shell.prefs.dark {
+                "command.theme_light"
+            } else {
+                "command.theme_dark"
+            }),
+            Self::ToggleFolders => t(if shell.hide_tree {
+                "command.show_folders"
+            } else {
+                "pane.hide_folders"
+            }),
+            Self::ToggleProperties => t(if shell.hide_inspector {
+                "command.show_properties"
+            } else {
+                "pane.hide_properties"
+            }),
+            Self::Refresh => t("assets.refresh"),
+        }
+    }
+
+    pub(crate) fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::NewProject => Some("Ctrl+Shift+N"),
+            Self::OpenProject => Some("Ctrl+O"),
+            Self::SearchProject => Some("Ctrl+Shift+F"),
+            Self::HashGenerator => Some("Ctrl+Shift+H"),
+            _ => None,
+        }
+    }
+}
+
 pub struct Shell {
     pub page: Page,
+    pub command_palette: Option<CommandPalette>,
     /// Draw the red debug frame and label over the whole window.
     pub ui_debug: bool,
     pub debug_battleye: bool,
@@ -2986,6 +3103,7 @@ impl Shell {
         let scheduler = Scheduler::new(background_pool.spawner(), scheduler_config);
         let mut shell = Self {
             page: Page::Home,
+            command_palette: None,
             ui_debug: false,
             debug_battleye: false,
             debug_recovery: false,
@@ -4331,6 +4449,7 @@ impl Shell {
         self.archive_index = None;
         self.hashgen = None;
         self.debug_menu = false;
+        self.command_palette = None;
         self.debug_battleye = false;
         self.debug_recovery = false;
         self.debug_game_block = false;
@@ -5055,6 +5174,123 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("command.placeholder")));
+        let events = cx.subscribe_in(&input, window, |shell, _, event, _, cx| {
+            if let InputEvent::Change = event {
+                if let Some(palette) = shell.command_palette.as_mut() {
+                    palette.selected = 0;
+                    palette.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                cx.notify();
+            }
+        });
+        self.command_palette = Some(CommandPalette {
+            input: input.clone(),
+            selected: 0,
+            scroll: UniformListScrollHandle::new(),
+            _events: events,
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.take().is_none() {
+            return;
+        }
+        self.focus_main_surface(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn command_palette_actions(&self, cx: &Context<Self>) -> Vec<CommandId> {
+        let query = self
+            .command_palette
+            .as_ref()
+            .map(|palette| palette.input.read(cx).value().trim().to_lowercase())
+            .unwrap_or_default();
+        CommandId::ALL
+            .into_iter()
+            .filter(|action| action.enabled(self))
+            .filter(|action| query.is_empty() || action.label(self).to_lowercase().contains(&query))
+            .collect()
+    }
+
+    pub(crate) fn step_command(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.command_palette_actions(cx).len();
+        let Some(palette) = self.command_palette.as_mut() else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        palette.selected = if down {
+            (palette.selected + 1) % count
+        } else {
+            (palette.selected + count - 1) % count
+        };
+        let selected = palette.selected;
+        palette
+            .scroll
+            .scroll_to_item(selected, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    pub(crate) fn run_selected_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let actions = self.command_palette_actions(cx);
+        if actions.is_empty() {
+            return;
+        }
+        let selected = self
+            .command_palette
+            .as_ref()
+            .map(|palette| palette.selected)
+            .unwrap_or(0)
+            .min(actions.len() - 1);
+        self.run_command(actions[selected], window, cx);
+    }
+
+    pub(crate) fn run_command(
+        &mut self,
+        action: CommandId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_palette = None;
+        match action {
+            CommandId::NewProject => self.pick(true, window, cx),
+            CommandId::OpenProject => self.pick(false, window, cx),
+            CommandId::CloseProject => self.close(cx),
+            CommandId::GoHome => self.navigate_to(Page::Home, window, cx),
+            CommandId::GoWorkspace => self.show_assets(window, cx),
+            CommandId::GoProjects => self.navigate_to(Page::Projects, window, cx),
+            CommandId::GoSettings => self.navigate_to(Page::Settings, window, cx),
+            CommandId::SearchProject => self.open_search(window, cx),
+            CommandId::FindConflicts => self.open_conflicts(window, cx),
+            CommandId::HashGenerator => self.open_hash_generator(window, cx),
+            CommandId::ToggleEditMode => self.toggle_edit_lock(cx),
+            CommandId::ToggleTheme => {
+                let dark = !self.prefs.dark;
+                self.set_dark(dark, window, cx);
+            }
+            CommandId::ToggleFolders => {
+                self.hide_tree = !self.hide_tree;
+                self.compact_pane = CompactPane::Content;
+                self.focus_main_surface(window, cx);
+            }
+            CommandId::ToggleProperties => {
+                self.hide_inspector = !self.hide_inspector;
+                self.compact_pane = CompactPane::Content;
+                self.focus_main_surface(window, cx);
+            }
+            CommandId::Refresh => self.refresh(cx),
+        }
+        cx.notify();
+    }
+
     pub fn close_debug_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.debug_menu = false;
         self.focus_main_surface(window, cx);
@@ -5262,7 +5498,8 @@ impl Shell {
     /// A modal surface currently owns the window. Global shortcuts stay inert
     /// while one is visible so they cannot steal its focus or stack another.
     pub(crate) fn overlay_open(&self) -> bool {
-        self.about_open
+        self.command_palette.is_some()
+            || self.about_open
             || self.sponsor_open
             || self.eight_ball_open
             || self.archive_texture_large

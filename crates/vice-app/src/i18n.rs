@@ -271,9 +271,7 @@ mod tests {
 
     #[test]
     fn settings_rows_have_their_translated_keys() {
-        for key in ["settings.about", "settings.about_note"] {
-            assert!(ENGLISH.contains_key(key), "{key}");
-        }
+        assert!(ENGLISH.contains_key("settings.about"));
     }
 
     #[test]

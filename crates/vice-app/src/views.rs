@@ -1,8 +1,10 @@
 use crate::{
-    FilterAssets, HashGenerator, NewProject, OpenProject, SearchProject, ToggleDebugMenu,
-    ToggleUiDebug,
+    CommandPalette as CommandPaletteAction, FilterAssets, HashGenerator, NewProject, OpenProject,
+    SearchProject, ToggleDebugMenu, ToggleUiDebug,
     i18n::{self, Language, t, tf},
-    shell::{DebugTarget, DeleteTarget, Feedback, FilePromptKind, Page, Recovery, Shell},
+    shell::{
+        CommandId, DebugTarget, DeleteTarget, Feedback, FilePromptKind, Page, Recovery, Shell,
+    },
     sponsor,
     style::{Ink, meta_font, size, ui_font},
 };
@@ -201,7 +203,7 @@ impl Shell {
         page != Page::Workspace || self.selected_game.is_some()
     }
 
-    fn navigate_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_navigate_to(page) {
             return;
         }
@@ -373,6 +375,25 @@ impl Shell {
                         .on_click(cx.listener(|shell, _, _, cx| shell.toggle_edit_lock(cx))),
                 )
             })
+            .child(
+                Button::new("command-palette-open")
+                    .accessibility_label(t("command.open"))
+                    .tooltip(t("command.open"))
+                    .tab_stop(true)
+                    .ghost()
+                    .occlude()
+                    .icon(Icon::new(gpui_kit::assets::IconName::Command).with_size(px(size::ICON)))
+                    .size(px(size::ICON_BUTTON))
+                    .ml(px(8.))
+                    .text_color(if self.command_palette.is_some() {
+                        ink.text
+                    } else {
+                        ink.quiet
+                    })
+                    .on_click(
+                        cx.listener(|shell, _, window, cx| shell.open_command_palette(window, cx)),
+                    ),
+            )
             .child(
                 Button::new("Settings")
                     .accessibility_label(t("nav.settings"))
@@ -826,12 +847,6 @@ impl Shell {
             .pt(px(if width >= 760. { 40. } else { 24. }))
             .pb(px(32.))
             .child(page_title(&t("home.title"), ink).debug_selector(|| "home-title".into()))
-            .child(
-                div()
-                    .mt(px(8.))
-                    .text_color(ink.quiet)
-                    .child(t("home.intro")),
-            )
             .child(body)
     }
 
@@ -1079,22 +1094,18 @@ impl Shell {
                 ink,
             )
         };
-        let ijm_activity = self.ijm.as_ref().map(|host| {
+        let ijm_activity = self.ijm.as_ref().and_then(|host| {
             let entries = host.activity();
+            if entries.is_empty() {
+                return None;
+            }
             let mut list = div().flex().flex_col().gap(px(4.)).pt(px(8.)).child(
                 div()
                     .text_size(px(size::META))
                     .text_color(ink.quiet)
                     .child(t("settings.ijm_activity")),
             );
-            if entries.is_empty() {
-                list = list.child(
-                    div()
-                        .text_size(px(size::META))
-                        .text_color(ink.quiet)
-                        .child(t("settings.ijm_activity_empty")),
-                );
-            } else {
+            {
                 for (index, entry) in entries.into_iter().take(6).enumerate() {
                     let time = chrono::DateTime::<chrono::Local>::from(entry.at)
                         .format("%H:%M:%S")
@@ -1154,7 +1165,7 @@ impl Shell {
                     );
                 }
             }
-            list
+            Some(list)
         });
         div().child(page_title(&t("settings.title"), ink)).child(
             div()
@@ -1164,40 +1175,9 @@ impl Shell {
                         .mt(px(20.))
                         .child(section_title(&t("settings.section_general"))),
                 )
-                .child(
-                    preference_row(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(t("settings.language"))
-                            .child(
-                                div()
-                                    .text_size(px(size::META))
-                                    .text_color(ink.quiet)
-                                    .child(t("settings.language_note")),
-                            ),
-                        language,
-                        ink,
-                    )
-                    .border_t_0(),
-                )
+                .child(preference_row(t("settings.language"), language, ink).border_t_0())
                 .child(preference_row(t("settings.theme"), theme, ink))
-                .child(preference_row(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(t("settings.spacing"))
-                        .child(
-                            div()
-                                .text_size(px(size::META))
-                                .text_color(ink.quiet)
-                                .child(t("settings.spacing_note")),
-                        ),
-                    density,
-                    ink,
-                ))
+                .child(preference_row(t("settings.spacing"), density, ink))
                 .child(
                     div()
                         .mt(px(28.))
@@ -1206,7 +1186,7 @@ impl Shell {
                 .child(toggle_row(
                     "setting-soft-wrap",
                     t("settings.soft_wrap"),
-                    t("settings.soft_wrap_note"),
+                    None,
                     self.prefs.editor_soft_wrap,
                     ink,
                     cx,
@@ -1215,7 +1195,7 @@ impl Shell {
                 .child(toggle_row(
                     "setting-whitespace",
                     t("settings.whitespace"),
-                    t("settings.whitespace_note"),
+                    None,
                     self.prefs.editor_whitespace,
                     ink,
                     cx,
@@ -1224,7 +1204,7 @@ impl Shell {
                 .child(toggle_row(
                     "setting-edit-prompt",
                     t("settings.edit_prompt"),
-                    t("settings.edit_prompt_note"),
+                    None,
                     self.prefs.edit_lock_prompt,
                     ink,
                     cx,
@@ -1238,7 +1218,7 @@ impl Shell {
                 .child(toggle_row(
                     "setting-reopen-last",
                     t("settings.reopen"),
-                    t("settings.reopen_note"),
+                    None,
                     self.prefs.reopen_last_project,
                     ink,
                     cx,
@@ -1247,7 +1227,7 @@ impl Shell {
                 .child(toggle_row(
                     "setting-local-keys",
                     t("settings.local_keys"),
-                    t("settings.local_keys_note"),
+                    Some(t("settings.local_keys_note")),
                     self.prefs.use_local_archive_keys,
                     ink,
                     cx,
@@ -1261,25 +1241,14 @@ impl Shell {
                 .child(toggle_row(
                     "setting-background-activity",
                     t("settings.background_activity"),
-                    t("settings.background_activity_note"),
+                    None,
                     self.prefs.show_background_activity,
                     ink,
                     cx,
                     |shell, checked, _, cx| shell.set_show_background_activity(checked, cx),
                 ))
                 .child(preference_row(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(t("settings.background_jobs"))
-                        .child(
-                            div()
-                                .text_size(px(size::META))
-                                .text_color(ink.quiet)
-                                .whitespace_normal()
-                                .child(t("settings.background_jobs_note")),
-                        ),
+                    t("settings.background_jobs"),
                     background_jobs,
                     ink,
                 ))
@@ -1291,7 +1260,7 @@ impl Shell {
                 .child(toggle_row(
                     "setting-ijm",
                     t("settings.ijm"),
-                    t("settings.ijm_note"),
+                    None,
                     self.ijm.is_some(),
                     ink,
                     cx,
@@ -1302,7 +1271,7 @@ impl Shell {
                     settings.child(toggle_row(
                         "setting-ijm-writes",
                         t("settings.ijm_writes"),
-                        t("settings.ijm_writes_note"),
+                        None,
                         self.ijm.as_ref().is_some_and(|host| host.writes_enabled()),
                         ink,
                         cx,
@@ -1350,21 +1319,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(t("settings.star"))
-                                .child(
-                                    div()
-                                        .text_size(px(size::META))
-                                        .text_color(ink.quiet)
-                                        .child(t("settings.star_note")),
-                                ),
-                        )
+                        .child(div().flex_1().min_w_0().child(t("settings.star")))
                         .child({
                             let gold = crate::style::star_gold(self.prefs.dark);
                             div()
@@ -1410,21 +1365,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(t("settings.about"))
-                                .child(
-                                    div()
-                                        .text_size(px(size::META))
-                                        .text_color(ink.quiet)
-                                        .child(t("settings.about_note")),
-                                ),
-                        )
+                        .child(div().flex_1().min_w_0().child(t("settings.about")))
                         .child(
                             action("about-open", t("about.open"), cx, |shell, window, cx| {
                                 shell.open_about(window, cx)
@@ -3572,7 +3513,7 @@ impl Shell {
 fn toggle_row(
     id: &'static str,
     title: String,
-    note: String,
+    note: Option<String>,
     checked: bool,
     ink: Ink,
     cx: &Context<Shell>,
@@ -3585,12 +3526,14 @@ fn toggle_row(
             .flex_col()
             .gap(px(2.))
             .child(title.clone())
-            .child(
-                div()
-                    .text_size(px(size::META))
-                    .text_color(ink.quiet)
-                    .child(note),
-            ),
+            .when_some(note, |label, note| {
+                label.child(
+                    div()
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .child(note),
+                )
+            }),
         Switch::new(id)
             .checked(checked)
             .accessibility_label(title)
@@ -3778,6 +3721,176 @@ impl Shell {
                     .child("VICE")
                     .child(size),
             )
+    }
+
+    fn command_palette_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let palette = self.command_palette.as_ref()?;
+        let count = self.command_palette_actions(cx).len();
+        let viewport = window.viewport_size();
+        let panel_width = (f32::from(viewport.width) - 48.).clamp(320., 560.);
+        let list_height =
+            (count as f32 * 32.).clamp(0., (f32::from(viewport.height) - 220.).clamp(120., 380.));
+        let body = if count == 0 {
+            div()
+                .id("command-palette-empty")
+                .debug_selector(|| "command-palette-empty".into())
+                .px(px(12.))
+                .py(px(14.))
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(t("command.empty"))
+                .into_any_element()
+        } else {
+            uniform_list(
+                "command-palette-list",
+                count,
+                cx.processor(move |shell, range: std::ops::Range<usize>, _, cx| {
+                    let actions = shell.command_palette_actions(cx);
+                    range
+                        .filter_map(|index| {
+                            actions
+                                .get(index)
+                                .copied()
+                                .map(|action| shell.command_palette_row(index, action, ink, cx))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&palette.scroll)
+            .w_full()
+            .h(px(list_height))
+            .into_any_element()
+        };
+        Some(
+            div()
+                .id("command-palette-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(88.))
+                .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.close_command_palette(window, cx)),
+                )
+                .child(crate::motion::reveal(
+                    "command-palette-window",
+                    div()
+                        .id("command-palette")
+                        .debug_selector(|| "command-palette".into())
+                        .w(px(panel_width))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            match event.keystroke.key.as_str() {
+                                "up" | "down" => {
+                                    shell.step_command(event.keystroke.key == "down", cx);
+                                    cx.stop_propagation();
+                                }
+                                "enter" => {
+                                    shell.run_selected_command(window, cx);
+                                    cx.stop_propagation();
+                                }
+                                "escape" => {
+                                    shell.close_command_palette(window, cx);
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
+                            }
+                        }))
+                        .on_action(cx.listener(|shell, _: &Escape, window, cx| {
+                            shell.close_command_palette(window, cx)
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .border_b_1()
+                                .border_color(ink.line)
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::Command)
+                                        .with_size(px(size::ICON))
+                                        .text_color(ink.quiet),
+                                )
+                                .child(
+                                    Input::new(&palette.input)
+                                        .id("command-palette-input")
+                                        .aria_label(t("command.label"))
+                                        .appearance(false)
+                                        .small()
+                                        .flex_1()
+                                        .min_w_0(),
+                                ),
+                        )
+                        .child(body),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn command_palette_row(
+        &self,
+        index: usize,
+        action: CommandId,
+        ink: Ink,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selected = self
+            .command_palette
+            .as_ref()
+            .is_some_and(|palette| palette.selected == index);
+        let label = action.label(self);
+        div()
+            .id(("command-palette-row", index))
+            .test_support()
+            .role(Role::ListBoxOption)
+            .aria_selected(selected)
+            .w_full()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(ink.selected))
+            .when(!selected, |row| row.hover(move |row| row.bg(ink.hover)))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .when_some(action.shortcut(), |row, shortcut| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .font(meta_font())
+                        .text_size(px(size::META))
+                        .text_color(ink.quiet)
+                        .child(shortcut),
+                )
+            })
+            .on_click(
+                cx.listener(move |shell, _, window, cx| shell.run_command(action, window, cx)),
+            )
+            .into_any_element()
     }
 
     fn debug_menu_window(
@@ -4028,6 +4141,13 @@ impl Render for Shell {
             .on_key_up(cx.listener(|shell, event: &KeyUpEvent, _, _| {
                 shell.eight_ball_key_up(event);
             }))
+            .on_action(cx.listener(|shell, _: &CommandPaletteAction, window, cx| {
+                if shell.command_palette.is_some() {
+                    shell.close_command_palette(window, cx);
+                } else if !shell.overlay_open() {
+                    shell.open_command_palette(window, cx);
+                }
+            }))
             .on_action(cx.listener(|shell, _: &FilterAssets, window, cx| {
                 if shell.overlay_open() {
                     return;
@@ -4100,6 +4220,7 @@ impl Render for Shell {
             )
             .children(self.error_banner(ink, window, cx))
             .child(self.status_bar(ink))
+            .children(self.command_palette_window(ink, window, cx))
             .children(self.sponsor_window(ink, window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))

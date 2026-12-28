@@ -1751,11 +1751,7 @@ impl Shell {
             );
         let loading = files_loading || archives_loading || contents_loading;
         let summary_text = if query_empty {
-            if scope.includes_contents() {
-                t("search.contents_hint")
-            } else {
-                t("search.hint")
-            }
+            String::new()
         } else if count == 0 && loading {
             t("search.searching")
         } else if count == 0 {
@@ -2165,12 +2161,6 @@ impl Shell {
                             |shell, _, cx| shell.copy_hashgen(cx),
                         ))
                     }),
-            )
-            .child(
-                div()
-                    .text_size(px(size::META))
-                    .text_color(ink.quiet)
-                    .child(t("hashgen.hint")),
             );
         panel(ink)
             .bg(ink.canvas)
@@ -6238,12 +6228,6 @@ impl Shell {
                         .text_color(ink.quiet)
                         .child(note)
                 }))
-                .child(
-                    div()
-                        .mt(px(12.))
-                        .text_color(ink.quiet)
-                        .child(t("home.game_intro")),
-                )
                 .child(div().mt(px(16.)).child(self.project_actions(cx)))
                 .into_any_element();
         }

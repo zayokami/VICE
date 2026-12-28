@@ -54,6 +54,7 @@ gpui_kit::actions!(
         FilterAssets,
         SearchProject,
         HashGenerator,
+        CommandPalette,
         ToggleUiDebug,
         ToggleDebugMenu
     ]
@@ -66,6 +67,7 @@ fn bind_project_keys(cx: &mut App) {
         KeyBinding::new("ctrl-f", FilterAssets, Some("AssetBrowser")),
         KeyBinding::new("ctrl-shift-f", SearchProject, Some("Vice")),
         KeyBinding::new("ctrl-shift-h", HashGenerator, Some("Vice")),
+        KeyBinding::new("ctrl-shift-p", CommandPalette, Some("Vice")),
         KeyBinding::new("ctrl-shift-d", ToggleUiDebug, Some("Vice")),
         KeyBinding::new("ctrl-shift-m", ToggleDebugMenu, Some("Vice")),
     ]);

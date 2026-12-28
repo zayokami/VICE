@@ -519,6 +519,47 @@ fn settings_opens_an_about_window_with_license_notices(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn command_palette_filters_and_runs_commands(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("command-palette-open", cx);
+        window.render_frame(cx);
+    });
+    assert!(cx.read(|cx| shell.read(cx).command_palette.is_some()));
+    assert!(view.debug_bounds("command-palette").is_some());
+    view.update(|window, cx| {
+        window.press("down", cx);
+        window.press("escape", cx);
+    });
+    assert!(cx.read(|cx| shell.read(cx).command_palette.is_none()));
+
+    view.update(|window, cx| window.press("ctrl-shift-p", cx));
+    assert!(cx.read(|cx| shell.read(cx).command_palette.is_some()));
+    view.update(|window, cx| {
+        window.input("zzzz", cx);
+        window.render_frame(cx);
+    });
+    assert!(view.debug_bounds("command-palette-empty").is_some());
+    view.update(|window, cx| {
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        for _ in 0..4 {
+            window.press("down", cx);
+        }
+        window.press("enter", cx);
+    });
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.page == Page::Settings);
+        assert!(shell.command_palette.is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn global_shortcuts_stay_inert_while_a_modal_is_open(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_shell(cx, temp.path());

@@ -33,6 +33,7 @@ The game you pick is saved in the project manifest. Every game gets the same wor
 - **Edit.** Open UTF-8 text and config files in tabs, with JSON, TOML, and Lua highlighting. Save with conflict detection, find and replace in the active file, and line commands. Unsaved drafts are checkpointed every five seconds and offered for restoration after an unexpected close.
 - **Preview textures.** Select a DDS file to see its dimensions, format, mip count, depth, layers, and cubemap flag, then open it in an explicit preview surface. GTA V Legacy `.ytd` and GTA IV `.wtd` texture dictionaries open as a browsable list with a preview of each texture.
 - **Hash names.** The **Hash Generator** computes the 32-bit Joaat hash RAGE uses for vehicles, weapons, and archive entries, with case-sensitive and case-insensitive forms and hex, unsigned, or signed output.
+- **Command palette.** Press Ctrl+Shift+P or use the title-bar command button to filter and run navigation, project, and view commands with the keyboard. Shortcuts are shown inline.
 - **Responsive.** File reads, archive and key scans, texture previews, checksums, and extraction share one priority scheduler. Opening an archive or starting a preview can cancel lower-priority hashing instead of waiting behind it, and repeated requests replace superseded work.
 - **Desktop-native.** Full keyboard control, dark and light themes, and Chinese and mixed-language paths.
 - **Multilingual.** The interface comes in English, Simplified Chinese, Traditional Chinese, and Russian.
