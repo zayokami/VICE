@@ -8321,6 +8321,58 @@ impl Shell {
         cx.notify();
     }
 
+    pub fn rename_ytd_texture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(surface) = self.ytd.as_ref() else {
+            return;
+        };
+        let Some(dictionary) = surface.dictionary.as_ref() else {
+            return;
+        };
+        let Some(index) = surface.selected else {
+            return;
+        };
+        let Some(texture) = dictionary.textures.get(index) else {
+            return;
+        };
+        let path = surface.path.clone();
+        let id = surface.id;
+        let old_name = texture.name.clone();
+        self.open_texture_rename_prompt(path, id, index, old_name, window, cx);
+    }
+
+    pub fn delete_ytd_texture(&mut self, cx: &mut Context<Self>) {
+        let Some(surface) = self.ytd.as_ref() else {
+            return;
+        };
+        let Some(dictionary) = surface.dictionary.as_ref() else {
+            return;
+        };
+        let Some(index) = surface.selected else {
+            return;
+        };
+        let Some(texture) = dictionary.textures.get(index) else {
+            return;
+        };
+        if dictionary.textures.len() <= 1 {
+            self.feedback = Feedback::error(t("texture.last_texture"));
+            cx.notify();
+            return;
+        }
+        let target = DeleteTarget::Texture {
+            path: surface.path.clone(),
+            id: surface.id,
+            index,
+            name: texture.name.clone(),
+        };
+        self.delete_prompt = Some(DeleteEntryPrompt {
+            target,
+            name: texture.name.clone(),
+            is_dir: false,
+        });
+        self.delete_focus_pending = true;
+        cx.notify();
+    }
+
     fn open_texture_rename_prompt(
         &mut self,
         path: PathBuf,
@@ -8396,7 +8448,21 @@ impl Shell {
                     .any(|(index, texture)| {
                         index != pending.index && texture.name.eq_ignore_ascii_case(&name)
                     })
-            });
+            })
+            || self
+                .ytd
+                .as_ref()
+                .filter(|surface| surface.id == pending.id)
+                .and_then(|surface| surface.dictionary.as_ref())
+                .is_some_and(|dictionary| {
+                    dictionary
+                        .textures
+                        .iter()
+                        .enumerate()
+                        .any(|(index, texture)| {
+                            index != pending.index && texture.name.eq_ignore_ascii_case(&name)
+                        })
+                });
         if duplicate {
             if let Some(prompt) = &mut self.file_prompt {
                 prompt.error = Some(t("texture.name_exists"));
@@ -8408,7 +8474,9 @@ impl Shell {
             return;
         };
         self.file_prompt = None;
-        if let Some(surface) = self.wtd.as_ref() {
+        if let Some(surface) = self.wtd.as_ref().filter(|surface| surface.id == pending.id) {
+            window.focus(&surface.focus, cx);
+        } else if let Some(surface) = self.ytd.as_ref().filter(|surface| surface.id == pending.id) {
             window.focus(&surface.focus, cx);
         } else {
             window.focus(&self.list_focus, cx);
@@ -8431,7 +8499,7 @@ impl Shell {
                     let probe = job_project
                         .read_asset_range(&job_path, 0, 0)
                         .map_err(|error| error.to_string())?;
-                    if probe.len > wtd::MAX_WTD_BYTES {
+                    if probe.len > ytd::MAX_YTD_BYTES.max(wtd::MAX_WTD_BYTES) {
                         return Err("the dictionary is too large".into());
                     }
                     let range = job_project
@@ -8440,18 +8508,39 @@ impl Shell {
                     if range.bytes.len() as u64 != probe.len {
                         return Err("the dictionary changed while replacing".into());
                     }
-                    let dictionary = wtd::parse(&range.bytes).map_err(|error| error.to_string())?;
-                    if dictionary
-                        .textures
-                        .get(index)
-                        .map(|texture| texture.name.as_str())
-                        != Some(old_name.as_str())
-                    {
-                        return Err("the dictionary changed while replacing".into());
-                    }
-                    let rebuilt = dictionary.rename_texture(index, &job_name)?;
-                    wtd::parse(&rebuilt).map_err(|error| error.to_string())?;
-                    write_dictionary_file(&job_project, &job_path, &rebuilt, true)?;
+                    let is_ytd = job_path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("ytd"));
+                    let (rebuilt, is_wtd) = if is_ytd {
+                        let dictionary =
+                            ytd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                        if dictionary
+                            .textures
+                            .get(index)
+                            .map(|texture| texture.name.as_str())
+                            != Some(old_name.as_str())
+                        {
+                            return Err("the dictionary changed while replacing".into());
+                        }
+                        let rebuilt = dictionary.rename_texture(index, &job_name)?;
+                        ytd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                        (rebuilt, false)
+                    } else {
+                        let dictionary =
+                            wtd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                        if dictionary
+                            .textures
+                            .get(index)
+                            .map(|texture| texture.name.as_str())
+                            != Some(old_name.as_str())
+                        {
+                            return Err("the dictionary changed while replacing".into());
+                        }
+                        let rebuilt = dictionary.rename_texture(index, &job_name)?;
+                        wtd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                        (rebuilt, true)
+                    };
+                    write_dictionary_file(&job_project, &job_path, &rebuilt, is_wtd)?;
                     Ok(())
                 },
             );
@@ -8468,6 +8557,12 @@ impl Shell {
                         .is_some_and(|surface| surface.id == prompt_id)
                     {
                         shell.start_wtd(project, path, window, cx);
+                    } else if shell
+                        .ytd
+                        .as_ref()
+                        .is_some_and(|surface| surface.id == prompt_id)
+                    {
+                        shell.start_ytd(project, path, window, cx);
                     } else {
                         cx.notify();
                     }
@@ -8507,7 +8602,7 @@ impl Shell {
                     let probe = job_project
                         .read_asset_range(&job_path, 0, 0)
                         .map_err(|error| error.to_string())?;
-                    if probe.len > wtd::MAX_WTD_BYTES {
+                    if probe.len > ytd::MAX_YTD_BYTES.max(wtd::MAX_WTD_BYTES) {
                         return Err("the dictionary is too large".into());
                     }
                     let range = job_project
@@ -8516,18 +8611,39 @@ impl Shell {
                     if range.bytes.len() as u64 != probe.len {
                         return Err("the dictionary changed while replacing".into());
                     }
-                    let dictionary = wtd::parse(&range.bytes).map_err(|error| error.to_string())?;
-                    if dictionary
-                        .textures
-                        .get(index)
-                        .map(|texture| texture.name.as_str())
-                        != Some(job_name.as_str())
-                    {
-                        return Err("the dictionary changed while replacing".into());
-                    }
-                    let rebuilt = dictionary.delete_texture(index)?;
-                    wtd::parse(&rebuilt).map_err(|error| error.to_string())?;
-                    write_dictionary_file(&job_project, &job_path, &rebuilt, true)?;
+                    let is_ytd = job_path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("ytd"));
+                    let (rebuilt, is_wtd) = if is_ytd {
+                        let dictionary =
+                            ytd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                        if dictionary
+                            .textures
+                            .get(index)
+                            .map(|texture| texture.name.as_str())
+                            != Some(job_name.as_str())
+                        {
+                            return Err("the dictionary changed while replacing".into());
+                        }
+                        let rebuilt = dictionary.delete_texture(index)?;
+                        ytd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                        (rebuilt, false)
+                    } else {
+                        let dictionary =
+                            wtd::parse(&range.bytes).map_err(|error| error.to_string())?;
+                        if dictionary
+                            .textures
+                            .get(index)
+                            .map(|texture| texture.name.as_str())
+                            != Some(job_name.as_str())
+                        {
+                            return Err("the dictionary changed while replacing".into());
+                        }
+                        let rebuilt = dictionary.delete_texture(index)?;
+                        wtd::parse(&rebuilt).map_err(|error| error.to_string())?;
+                        (rebuilt, true)
+                    };
+                    write_dictionary_file(&job_project, &job_path, &rebuilt, is_wtd)?;
                     Ok(())
                 },
             );
@@ -8540,6 +8656,8 @@ impl Shell {
                     shell.feedback = Feedback::Text(tf("texture.deleted", &[("name", &name)]));
                     if shell.wtd.as_ref().is_some_and(|surface| surface.id == id) {
                         shell.start_wtd(project, path, window, cx);
+                    } else if shell.ytd.as_ref().is_some_and(|surface| surface.id == id) {
+                        shell.start_ytd(project, path, window, cx);
                     } else {
                         cx.notify();
                     }

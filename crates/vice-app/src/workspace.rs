@@ -4022,6 +4022,32 @@ impl Shell {
                     )
                     .child(
                         utility(
+                            "ytd-rename",
+                            IconName::Replace,
+                            t("texture.rename"),
+                            cx,
+                            |shell, window, cx| shell.rename_ytd_texture(window, cx),
+                        )
+                        .disabled(surface.selected.is_none()),
+                    )
+                    .child(
+                        utility(
+                            "ytd-delete",
+                            IconName::Delete,
+                            t("texture.delete"),
+                            cx,
+                            |shell, _, cx| shell.delete_ytd_texture(cx),
+                        )
+                        .disabled(
+                            surface.selected.is_none()
+                                || surface
+                                    .dictionary
+                                    .as_ref()
+                                    .is_none_or(|dictionary| dictionary.textures.len() <= 1),
+                        ),
+                    )
+                    .child(
+                        utility(
                             "ytd-export",
                             IconName::Download,
                             t("texture.export"),

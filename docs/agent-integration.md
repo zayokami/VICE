@@ -58,6 +58,7 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   rewrite, with unique names and one `.vice.bak`.
 - `texture_rename` and `texture_delete` now work for YTD as well as WTD; both
   rebuild the hash, pointer, struct, and name tables and keep the last texture.
+  The YTD surface exposes Rename and Delete in its toolbar like WTD.
 - CI packages the Release executable with `locales/`, `skills/`, and the
   license/notice files as the `vice-windows` artifact.
 - Still pending: rate limits beyond the request cap and more batch operations.
