@@ -197,10 +197,12 @@ mod tests {
     ) -> (AnyWindowHandle, Entity<Editor>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let project = Project::create(&dir.path().join("mod")).unwrap();
-        let (handle, editor) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             crate::editor::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        });
+        let (handle, editor) =
+            crate::test_window::open_test_window(cx, WindowOptions::default(), |window, cx| {
                 let view = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
                 view.update(cx, |editor, cx| {
                     for name in names {
@@ -209,9 +211,7 @@ mod tests {
                     }
                 });
                 view
-            })
-            .unwrap()
-        });
+            });
         (handle, editor, dir)
     }
 

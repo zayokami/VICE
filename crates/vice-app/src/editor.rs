@@ -2973,14 +2973,13 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             super::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let view = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
-                view.update(cx, |editor, cx| {
-                    editor.open(project.open_text(relative).unwrap(), window, cx);
-                });
-                view
-            })
-            .unwrap()
+        });
+        crate::test_window::open_test_window(cx, WindowOptions::default(), |window, cx| {
+            let view = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
+            view.update(cx, |editor, cx| {
+                editor.open(project.open_text(relative).unwrap(), window, cx);
+            });
+            view
         })
     }
 
@@ -3758,10 +3757,12 @@ print(a)
         for path in paths {
             fs::write(project.root.join(path), "a").unwrap();
         }
-        let (handle, _editor) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             super::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        });
+        let (handle, _editor) =
+            crate::test_window::open_test_window(cx, WindowOptions::default(), |window, cx| {
                 let editor = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
                 editor.update(cx, |editor, cx| {
                     for path in paths {
@@ -3769,9 +3770,7 @@ print(a)
                     }
                 });
                 editor
-            })
-            .unwrap()
-        });
+            });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.press("end", cx);
@@ -3807,10 +3806,12 @@ print(a)
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, "original").unwrap();
         }
-        let (handle, editor) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             super::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        });
+        let (handle, editor) =
+            crate::test_window::open_test_window(cx, WindowOptions::default(), |window, cx| {
                 let editor = cx.new(|cx| Editor::new(project.clone(), Default::default(), cx));
                 editor.update(cx, |editor, cx| {
                     editor.open(project.open_text(paths[0]).unwrap(), window, cx);
@@ -3820,9 +3821,7 @@ print(a)
                     }
                 });
                 editor
-            })
-            .unwrap()
-        });
+            });
         cx.update_window(handle, |_, window, cx| {
             assert_eq!(
                 editor.read(cx).tab_titles(),

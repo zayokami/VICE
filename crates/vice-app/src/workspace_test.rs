@@ -16,31 +16,28 @@ fn open_shell(cx: &mut TestAppContext, directory: &Path) -> (AnyWindowHandle, En
         crate::editor::init(cx);
         crate::bind_project_keys(cx);
     });
-    cx.update(|cx| {
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Point::default(),
-                size(px(1100.), px(680.)),
-            ))),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| {
-                let mut shell = Shell::new(SettingsStore(directory.join("settings")), cx);
-                // Most tests exercise editing, so they start with Edit Mode on.
-                // The lock itself is covered by its own tests below.
-                shell.prefs.edit_locked = false;
-                let owner = cx.weak_entity();
-                window.on_window_should_close(cx, move |window, cx| {
-                    owner
-                        .update(cx, |shell, cx| shell.confirm_window_close(window, cx))
-                        .unwrap_or(true)
-                });
-                window.focus(&shell.focus, cx);
-                shell
-            })
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Point::default(),
+            size(px(1100.), px(680.)),
+        ))),
+        ..Default::default()
+    };
+    crate::test_window::open_test_window(cx, options, |window, cx| {
+        cx.new(|cx| {
+            let mut shell = Shell::new(SettingsStore(directory.join("settings")), cx);
+            // Most tests exercise editing, so they start with Edit Mode on.
+            // The lock itself is covered by its own tests below.
+            shell.prefs.edit_locked = false;
+            let owner = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                owner
+                    .update(cx, |shell, cx| shell.confirm_window_close(window, cx))
+                    .unwrap_or(true)
+            });
+            window.focus(&shell.focus, cx);
+            shell
         })
-        .unwrap()
     })
 }
 

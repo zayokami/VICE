@@ -27,6 +27,8 @@ mod search;
 mod shell;
 mod sponsor;
 mod style;
+#[cfg(test)]
+mod test_window;
 mod texture;
 mod views;
 mod wdr;
@@ -178,7 +180,7 @@ fn main() -> ExitCode {
             window_min_size: Some(size(px(660.), px(440.))),
             ..TitleBar::window_options()
         };
-        if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             let shell = cx.new(|cx| {
                 let mut shell = Shell::new(SettingsStore(data.join("VICE")), cx);
                 shell.ui_debug = ui_debug;
@@ -208,14 +210,19 @@ fn main() -> ExitCode {
             })
             .detach();
             shell
-        }) {
-            window_failure.set(Some(format!(
-                "VICE could not open its main window.\n\n{error:#}"
-            )));
-            cx.quit();
-            return;
-        }
-        cx.activate(true);
+        });
+        cx.spawn(async move |cx| match opening.await {
+            Ok(_) => {
+                cx.update(|cx| cx.activate(true));
+            }
+            Err(error) => {
+                window_failure.set(Some(format!(
+                    "VICE could not open its main window.\n\n{error:#}"
+                )));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
     match startup_failure.take() {
         Some(message) => startup_error(&message),

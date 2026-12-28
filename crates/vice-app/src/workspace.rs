@@ -6449,28 +6449,25 @@ mod tree_tests {
         let entries = project.entries(root).unwrap();
         let index = entries.iter().position(|e| e.relative == relative).unwrap();
         cx.update(gpui_kit::init);
-        let (handle, shell) = cx.update(|cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Point::default(),
-                    size(px(660.), px(440.)),
-                ))),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |_, cx| {
-                cx.new(|cx| {
-                    let mut shell = Shell::new(SettingsStore(temp.path().join("settings")), cx);
-                    shell.page = Page::Workspace;
-                    shell.selected_game = Some(project.game);
-                    shell.project = Some(project);
-                    shell
-                        .browser
-                        .set_directory(root.into(), Directory::Ready(entries));
-                    shell.browser.select(index, relative.clone());
-                    shell
-                })
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(660.), px(440.)),
+            ))),
+            ..Default::default()
+        };
+        let (handle, shell) = crate::test_window::open_test_window(cx, options, |_, cx| {
+            cx.new(|cx| {
+                let mut shell = Shell::new(SettingsStore(temp.path().join("settings")), cx);
+                shell.page = Page::Workspace;
+                shell.selected_game = Some(project.game);
+                shell.project = Some(project);
+                shell
+                    .browser
+                    .set_directory(root.into(), Directory::Ready(entries));
+                shell.browser.select(index, relative.clone());
+                shell
             })
-            .unwrap()
         });
         let mut view = gpui_kit::VisualTestContext::from_window(handle, cx);
         view.update(|window, cx| {
@@ -6508,28 +6505,25 @@ mod tree_tests {
         // The cached root lists a folder which disappears before its first expansion.
         fs::remove_dir(&assets).unwrap();
         cx.update(gpui_kit::init);
-        let (handle, shell) = cx.update(|cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Point::default(),
-                    size(px(1050.), px(480.)),
-                ))),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |_, cx| {
-                cx.new(|cx| {
-                    let mut shell = Shell::new(SettingsStore(temp.path().join("settings")), cx);
-                    shell.page = Page::Workspace;
-                    shell.selected_game = Some(project.game);
-                    shell.project = Some(project);
-                    shell.browser.set_expanded(root, true);
-                    shell
-                        .browser
-                        .set_directory(root.into(), Directory::Ready(entries));
-                    shell
-                })
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(1050.), px(480.)),
+            ))),
+            ..Default::default()
+        };
+        let (handle, shell) = crate::test_window::open_test_window(cx, options, |_, cx| {
+            cx.new(|cx| {
+                let mut shell = Shell::new(SettingsStore(temp.path().join("settings")), cx);
+                shell.page = Page::Workspace;
+                shell.selected_game = Some(project.game);
+                shell.project = Some(project);
+                shell.browser.set_expanded(root, true);
+                shell
+                    .browser
+                    .set_directory(root.into(), Directory::Ready(entries));
+                shell
             })
-            .unwrap()
         });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);

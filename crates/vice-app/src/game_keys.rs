@@ -2,8 +2,7 @@
 //! memory for one archive read; it is never written, logged, shown, or sent.
 
 use aes::Aes256;
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 
 pub(crate) const KEY_BYTES: usize = 32;
 
@@ -43,11 +42,12 @@ fn decrypt_aes(data: &mut [u8], key: &[u8; KEY_BYTES], rounds: usize) {
     if data.len() < 16 {
         return;
     }
-    let cipher = Aes256::new_from_slice(key).expect("a 32-byte AES key");
+    let cipher = Aes256::new(&Array::from(*key));
     let full = data.len() & !15;
     for _ in 0..rounds {
         for block in data[..full].as_chunks_mut::<16>().0 {
-            cipher.decrypt_block(GenericArray::from_mut_slice(&mut block[..]));
+            let block = <&mut aes::Block>::try_from(&mut block[..]).expect("a 16-byte AES block");
+            cipher.decrypt_block(block);
         }
     }
 }
@@ -136,11 +136,12 @@ fn plausible_root(layout: KeyLayout, plain: &[u8; 32], entries: u32) -> bool {
 
 /// Encrypts the way the games do.
 pub(crate) fn encrypt_aes(data: &mut [u8], key: &[u8; KEY_BYTES], rounds: usize) {
-    let cipher = Aes256::new_from_slice(key).expect("a 32-byte AES key");
+    let cipher = Aes256::new(&Array::from(*key));
     let full = data.len() & !15;
     for _ in 0..rounds {
         for block in data[..full].as_chunks_mut::<16>().0 {
-            cipher.encrypt_block(GenericArray::from_mut_slice(&mut block[..]));
+            let block = <&mut aes::Block>::try_from(&mut block[..]).expect("a 16-byte AES block");
+            cipher.encrypt_block(block);
         }
     }
 }

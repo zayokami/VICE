@@ -7,13 +7,13 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-aes = "0.8"
+aes = "0.9"
 anyhow = "1"
 axum = "0.8.9"
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1"
-gpui-kit = { version = "=0.11.0", features = ["tree-sitter-html", "tree-sitter-lua", "tree-sitter-toml", "tree-sitter-yaml"] }
+gpui-kit = { version = "=0.13.0", features = ["tree-sitter-html", "tree-sitter-lua", "tree-sitter-toml", "tree-sitter-yaml"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }
 lsp-types = "0.97"
@@ -32,10 +32,10 @@ uuid = "1"
 vice-core = { path = "../vice-core" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
 
 [dev-dependencies]
-gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }
