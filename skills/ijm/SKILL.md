@@ -65,7 +65,8 @@ operate only on the project currently open in VICE.
 - Do not guess a filename or format. Report the tool error and ask for the
   missing information.
 - If VICE is not connected or IJM reports a protocol/auth error, stop and ask
-  the user to enable IJM or refresh the token in Settings.
+  the user to enable IJM or refresh the token in Settings. If a call reports
+  the rate limit, wait briefly and retry.
 
 ## Additional resources
 

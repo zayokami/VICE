@@ -61,6 +61,8 @@ const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FOLDER_LIST: usize = 100;
 const MAX_CONCURRENT_CALLS: usize = 4;
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const RATE_BURST: u32 = 60;
+const RATE_PER_SECOND: f64 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IjmPreviewKind {
@@ -132,6 +134,7 @@ impl IjmHost {
             reveal: Mutex::new(None),
             started: Instant::now(),
             calls: tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLS),
+            rate: Mutex::new(RateLimiter::new(Instant::now())),
         });
         let skills_root =
             skills_root().ok_or_else(|| "the bundled IJM skill folder was not found".to_owned())?;
@@ -307,6 +310,34 @@ struct IjmState {
     started: Instant,
     /// Limits how many blocking tool handlers run at once.
     calls: tokio::sync::Semaphore,
+    rate: Mutex<RateLimiter>,
+}
+
+/// Simple token bucket for tool calls: a burst of 60, refilled at 20/second.
+struct RateLimiter {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: f64::from(RATE_BURST),
+            last: now,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * RATE_PER_SECOND).min(f64::from(RATE_BURST));
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct ArchiveWriteGuard {
@@ -2607,6 +2638,17 @@ impl ServerHandler for IjmServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let allowed = self
+            .state
+            .rate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .allow(Instant::now());
+        if !allowed {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("rate limit exceeded; wait briefly and retry"),
+            ])));
+        }
         let Ok(_permit) = self.state.calls.acquire().await else {
             return Err(ErrorData::internal_error("IJM is shutting down", None));
         };
@@ -5452,6 +5494,21 @@ mod tests {
             serde_json::json!({}),
         );
         assert_eq!(status, 200, "{value}");
+    }
+
+    #[test]
+    fn rate_limiter_bursts_and_refills() {
+        let start = Instant::now();
+        let mut limiter = RateLimiter::new(start);
+        for _ in 0..RATE_BURST {
+            assert!(limiter.allow(start));
+        }
+        assert!(!limiter.allow(start));
+        let refill = start + Duration::from_millis(100);
+        assert!(limiter.allow(refill));
+        assert!(limiter.allow(refill));
+        assert!(!limiter.allow(refill));
+        assert!(limiter.allow(start + Duration::from_secs(1)));
     }
 
     #[test]

@@ -67,7 +67,7 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   The YTD surface exposes Rename and Delete in its toolbar like WTD.
 - CI packages the Release executable with `locales/`, `skills/`, and the
   license/notice files as the `vice-windows` artifact.
-- Still pending: rate limits beyond the request cap and more batch operations.
+- Still pending: additional batch operations and deeper preview surfaces.
 - Clean production coverage after the IJM handlers landed is 82.25% lines,
   76.60% functions, and 81.17% regions; the CI floors remain 80% / 75% / 78%.
 
@@ -491,6 +491,8 @@ come directly from those failure modes:
   timeout and result cap.
 - HTTP request bodies are capped at 4 MiB, and at most four tool calls run at
   once. Excess calls wait instead of starting more blocking file work.
+- Tool calls use a token bucket: a burst of 60, refilled at 20 per second.
+  Excess calls return a normal tool error asking the agent to retry shortly.
 - The IJM skill states that a write must be preceded by inspection and explicit
   approval; the server separately enforces the session write toggle and
   `confirm: true`.
