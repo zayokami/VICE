@@ -218,10 +218,11 @@ See [PRODUCT.md](PRODUCT.md) for product scope and [DESIGN.md](DESIGN.md) for th
 
 ## Sponsor
 
-VICE is free and open source. If it saves you time, you can support its development with crypto. Each code below holds only a receiving address; scan it with a wallet for that network.
+VICE is free and open source. If it saves you time, you can support its development with crypto. Each code below holds only a receiving address; scan it with a wallet for that network. ETH also accepts USDT and USDC on Ethereum (ERC-20); SOL also accepts USDT and USDC on Solana (SPL).
 
-| BTC | ETH | SOL |
+| BTC | ETH · USDT · USDC | SOL · USDT · USDC |
 |---|---|---|
+| Bitcoin | Ethereum (ERC-20) | Solana (SPL) |
 | ![BTC QR code](assets/sponsor-btc.svg) | ![ETH QR code](assets/sponsor-eth.svg) | ![SOL QR code](assets/sponsor-sol.svg) |
 
 ## Contact
