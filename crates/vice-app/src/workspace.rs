@@ -3617,6 +3617,20 @@ impl Shell {
                                     .is_none_or(|dictionary| dictionary.textures.len() <= 1),
                         ),
                     )
+                    .when(
+                        self.project.as_ref().is_some_and(|project| {
+                            archive_has_backup(&project.root.join(&surface.path))
+                        }),
+                        |bar| {
+                            bar.child(utility(
+                                "wtd-restore-backup",
+                                IconName::RotateCcw,
+                                t("texture.restore_backup"),
+                                cx,
+                                |shell, window, cx| shell.restore_wtd_backup(window, cx),
+                            ))
+                        },
+                    )
                     .child(
                         utility(
                             "wtd-batch-replace",
@@ -4035,6 +4049,20 @@ impl Shell {
                                     .as_ref()
                                     .is_none_or(|dictionary| dictionary.textures.len() <= 1),
                         ),
+                    )
+                    .when(
+                        self.project.as_ref().is_some_and(|project| {
+                            archive_has_backup(&project.root.join(&surface.path))
+                        }),
+                        |bar| {
+                            bar.child(utility(
+                                "ytd-restore-backup",
+                                IconName::RotateCcw,
+                                t("texture.restore_backup"),
+                                cx,
+                                |shell, window, cx| shell.restore_ytd_backup(window, cx),
+                            ))
+                        },
                     )
                     .child(
                         utility(

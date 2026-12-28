@@ -903,5 +903,8 @@
   "command.show_folders": "显示文件夹",
   "command.show_properties": "显示属性",
   "editmode.lock": "锁定编辑模式",
-  "editmode.unlock": "解锁编辑模式"
+  "editmode.unlock": "解锁编辑模式",
+  "texture.restore_backup": "恢复备份",
+  "texture.restore_done": "已恢复 {path}。",
+  "texture.restore_failed": "无法恢复备份。{reason}"
 }

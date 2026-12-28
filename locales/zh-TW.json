@@ -903,5 +903,8 @@
   "command.show_folders": "顯示資料夾",
   "command.show_properties": "顯示屬性",
   "editmode.lock": "鎖定編輯模式",
-  "editmode.unlock": "解除鎖定編輯模式"
+  "editmode.unlock": "解除鎖定編輯模式",
+  "texture.restore_backup": "還原備份",
+  "texture.restore_done": "已還原 {path}。",
+  "texture.restore_failed": "無法還原備份。{reason}"
 }

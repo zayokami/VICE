@@ -1351,6 +1351,47 @@ fn deletes_a_wtd_texture_after_confirmation(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn restores_a_wtd_backup_from_the_surface(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let base = crate::wtd::parse(&crate::wtd::tests::sample_wtd()).unwrap();
+    let dds = crate::texture::parse_dds_texture(&crate::texture::sample_dxt1()).unwrap();
+    let two = base
+        .add_textures_from_dds(&[("brick".into(), dds)])
+        .unwrap();
+    fs::write(temp.path().join("demo/assets/wall.wtd"), two).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/wall.wtd").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.open_wtd(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("wtd-delete", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("delete-confirm", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.update(|window, _| window.find("wtd-restore-backup").visible()));
+    view.update(|window, cx| window.click("wtd-restore-backup", cx));
+    cx.run_until_parked();
+
+    let path = temp.path().join("demo/assets/wall.wtd");
+    let dictionary = crate::wtd::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(dictionary.textures.len(), 2);
+}
+
+#[gpui_kit::test]
 fn selecting_a_wdd_shows_its_drawable_dictionary(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let (handle, shell) = open_assets(cx, temp.path(), 1);

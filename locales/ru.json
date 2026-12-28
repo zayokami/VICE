@@ -903,5 +903,8 @@
   "command.show_folders": "Показать папки",
   "command.show_properties": "Показать свойства",
   "editmode.lock": "Заблокировать режим правки",
-  "editmode.unlock": "Разблокировать режим правки"
+  "editmode.unlock": "Разблокировать режим правки",
+  "texture.restore_backup": "Восстановить резервную копию",
+  "texture.restore_done": "Восстановлено: {path}.",
+  "texture.restore_failed": "Не удалось восстановить резервную копию. {reason}"
 }

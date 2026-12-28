@@ -11284,6 +11284,110 @@ impl Shell {
         }
     }
 
+    pub fn restore_wtd_backup(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_dictionary_backup(DictionaryKind::Wtd, cx);
+    }
+
+    pub fn restore_ytd_backup(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_dictionary_backup(DictionaryKind::Ytd, cx);
+    }
+
+    /// Swaps a dictionary with its `.vice.bak` and recycles the rewritten copy.
+    fn restore_dictionary_backup(&mut self, kind: DictionaryKind, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let (path, id) = match kind {
+            DictionaryKind::Wtd => self
+                .wtd
+                .as_ref()
+                .map(|surface| (surface.path.clone(), surface.id)),
+            DictionaryKind::Ytd => self
+                .ytd
+                .as_ref()
+                .map(|surface| (surface.path.clone(), surface.id)),
+        }
+        .unwrap_or_else(|| (PathBuf::new(), 0));
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let disk = project.root.join(&path);
+        let backup = archive_backup_path(&disk);
+        if !backup.is_file() {
+            return;
+        }
+        let scheduler = self.scheduler.clone();
+        let job_path = path.clone();
+        let job_project = project.clone();
+        cx.spawn(async move |this, cx| {
+            let job = scheduler.submit(
+                Priority::Normal,
+                Some("dictionary-restore".into()),
+                move |_| {
+                    let backup = archive_backup_path(&job_project.root.join(&job_path));
+                    let disk = job_project.root.join(&job_path);
+                    let bytes = std::fs::read(&backup).map_err(|error| error.to_string())?;
+                    let valid = match kind {
+                        DictionaryKind::Wtd => wtd::parse(&bytes).is_ok(),
+                        DictionaryKind::Ytd => ytd::parse(&bytes).is_ok(),
+                    };
+                    if !valid {
+                        return Err("the backup file is not a VICE dictionary backup".to_owned());
+                    }
+                    let parent = disk
+                        .parent()
+                        .ok_or_else(|| "the dictionary has no parent folder".to_owned())?;
+                    let displaced =
+                        parent.join(format!(".vice-restore-{}.bak", uuid::Uuid::new_v4()));
+                    std::fs::rename(&disk, &displaced).map_err(|error| error.to_string())?;
+                    match std::fs::rename(&backup, &disk) {
+                        Ok(()) => {
+                            let _ = recycle_entry(&displaced);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            let _ = std::fs::rename(&displaced, &disk);
+                            Err(error.to_string())
+                        }
+                    }
+                },
+            );
+            let result = match job.await {
+                Ok(result) => result,
+                Err(_) => Err("cancelled".to_owned()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(()) => {
+                    shell.feedback = Feedback::Text(tf(
+                        "texture.restore_done",
+                        &[("path", &path.display().to_string())],
+                    ));
+                    match kind {
+                        DictionaryKind::Wtd
+                            if shell.wtd.as_ref().is_some_and(|surface| surface.id == id) =>
+                        {
+                            shell.start_wtd(project, path, window, cx);
+                        }
+                        DictionaryKind::Ytd
+                            if shell.ytd.as_ref().is_some_and(|surface| surface.id == id) =>
+                        {
+                            shell.start_ytd(project, path, window, cx);
+                        }
+                        _ => cx.notify(),
+                    }
+                }
+                Err(reason) => {
+                    shell.feedback = Feedback::error(tf(
+                        "texture.restore_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Opens the selected `.wtd` as a GTA IV texture dictionary.
     pub fn open_wtd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self

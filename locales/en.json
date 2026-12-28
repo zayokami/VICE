@@ -903,5 +903,8 @@
   "command.show_folders": "Show Folders",
   "command.show_properties": "Show Properties",
   "editmode.lock": "Lock Edit Mode",
-  "editmode.unlock": "Unlock Edit Mode"
+  "editmode.unlock": "Unlock Edit Mode",
+  "texture.restore_backup": "Restore Backup",
+  "texture.restore_done": "Restored {path}.",
+  "texture.restore_failed": "Couldn’t restore the backup. {reason}"
 }
