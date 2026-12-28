@@ -2141,7 +2141,7 @@ impl Shell {
         let dependencies: [&[(&str, &str)]; 4] = [
             &[
                 (
-                    "gpui-kit, gpui-base, gpui-component, gpui-pre, gpui-fast",
+                    "gpui-kit, gpui-base, gpui-component, gpui, gpui-fast",
                     "Apache-2.0",
                 ),
                 ("gpui-kit-assets", "Apache-2.0"),

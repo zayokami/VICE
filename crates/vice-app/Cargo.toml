@@ -13,12 +13,12 @@ axum = "0.8.9"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1"
-gpui-kit = { version = "=0.13.0", features = ["tree-sitter-html", "tree-sitter-lua", "tree-sitter-toml", "tree-sitter-yaml"] }
+gpui-kit = { version = "=1.2.0", features = ["tree-sitter-html", "tree-sitter-lua", "tree-sitter-toml", "tree-sitter-yaml"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }
 lsp-types = "0.97"
 regex = "1"
-rmcp = { version = "=3.12.1", features = ["server", "macros", "schemars", "transport-streamable-http-server", "skills-fs"] }
+rmcp = { version = "=3.17.0", features = ["server", "macros", "schemars", "transport-streamable-http-server", "skills-fs"] }
 ruzstd = "0.9"
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
@@ -38,4 +38,4 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Global
 embed-resource = "3.0"
 
 [dev-dependencies]
-gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+gpui-kit = { version = "=1.2.0", features = ["test-support"] }
