@@ -1526,10 +1526,16 @@ pub(crate) enum CommandId {
     ToggleFolders,
     ToggleProperties,
     Refresh,
+    OpenText,
+    OpenHex,
+    Rename,
+    Delete,
+    PreviewModel,
+    PreviewTexture,
 }
 
 impl CommandId {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 21] = [
         Self::NewProject,
         Self::OpenProject,
         Self::CloseProject,
@@ -1545,6 +1551,12 @@ impl CommandId {
         Self::ToggleFolders,
         Self::ToggleProperties,
         Self::Refresh,
+        Self::OpenText,
+        Self::OpenHex,
+        Self::Rename,
+        Self::Delete,
+        Self::PreviewModel,
+        Self::PreviewTexture,
     ];
 
     fn enabled(self, shell: &Shell) -> bool {
@@ -1565,6 +1577,21 @@ impl CommandId {
             | Self::Refresh => project,
             Self::ToggleFolders | Self::ToggleProperties => {
                 project && shell.page == Page::Workspace
+            }
+            Self::OpenText | Self::OpenHex => {
+                project && shell.page == Page::Workspace && selected_file(shell).is_some()
+            }
+            Self::Rename | Self::Delete => {
+                project
+                    && shell.page == Page::Workspace
+                    && shell.browser.selection().is_some()
+                    && shell.browser.selected_count() == 1
+            }
+            Self::PreviewModel => {
+                project && shell.page == Page::Workspace && selected_extension(shell, "wdr")
+            }
+            Self::PreviewTexture => {
+                project && shell.page == Page::Workspace && selected_extension(shell, "dds")
             }
         }
     }
@@ -1602,6 +1629,12 @@ impl CommandId {
                 "pane.hide_properties"
             }),
             Self::Refresh => t("assets.refresh"),
+            Self::OpenText => t("assets.open_text"),
+            Self::OpenHex => t("hex.open"),
+            Self::Rename => t("fileops.rename"),
+            Self::Delete => t("fileops.delete"),
+            Self::PreviewModel => t("rpf.preview_model"),
+            Self::PreviewTexture => t("props.texture_preview"),
         }
     }
 
@@ -1611,6 +1644,8 @@ impl CommandId {
             Self::OpenProject => Some("Ctrl+O"),
             Self::SearchProject => Some("Ctrl+Shift+F"),
             Self::HashGenerator => Some("Ctrl+Shift+H"),
+            Self::Rename => Some("F2"),
+            Self::Delete => Some("Delete"),
             _ => None,
         }
     }
@@ -5287,6 +5322,12 @@ impl Shell {
                 self.focus_main_surface(window, cx);
             }
             CommandId::Refresh => self.refresh(cx),
+            CommandId::OpenText => self.open_selected_text(window, cx),
+            CommandId::OpenHex => self.open_selected_hex(window, cx),
+            CommandId::Rename => self.open_rename_prompt(window, cx),
+            CommandId::Delete => self.open_delete_prompt(cx),
+            CommandId::PreviewModel => self.open_model_preview(window, cx),
+            CommandId::PreviewTexture => self.open_texture_preview(window, cx),
         }
         cx.notify();
     }

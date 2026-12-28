@@ -1085,14 +1085,7 @@ impl Shell {
                 ink,
             )
         } else {
-            preference_row(
-                t("settings.ijm_status"),
-                div()
-                    .text_size(px(size::META))
-                    .text_color(ink.quiet)
-                    .child(t("settings.ijm_off")),
-                ink,
-            )
+            div()
         };
         let ijm_activity = self.ijm.as_ref().and_then(|host| {
             let entries = host.activity();
