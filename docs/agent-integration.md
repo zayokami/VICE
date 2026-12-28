@@ -54,6 +54,9 @@ section. MCP tool names therefore become `mcp__ijm__<tool>`.
   are read through the scheduler with the same cancellation and size limits.
 - `texture_export_dds` writes a dictionary texture, or copies a DDS file, to a
   new project `.dds`; it refuses existing destinations.
+- `texture_export_all` exports every texture of a WTD/YTD to an existing project
+  folder with sanitized unique names, skipping existing files and bounding the
+  result like folder extraction.
 - `texture_add_many` appends up to 64 DDS textures to a WTD/YTD in one verified
   rewrite, with unique names and one `.vice.bak`.
 - `texture_rename` and `texture_delete` now work for YTD as well as WTD; both

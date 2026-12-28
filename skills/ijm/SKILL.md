@@ -36,8 +36,9 @@ operate only on the project currently open in VICE.
 - Inspect dictionaries and drawables: `dictionary_textures`,
   `texture_preview_png`, `drawable_info`, `drawable_preview_png`.
 - Export a texture for external editing with `texture_export_dds`; it writes a
-  new `.dds` file and never overwrites an existing one. Add several textures at
-  once with `texture_add_many` so the dictionary is rewritten only once.
+  new `.dds` file and never overwrites an existing one. Use `texture_export_all`
+  for a whole dictionary, and `texture_add_many` to append several textures in
+  one rewrite.
 - Verify: `checksum` for one file, then report the exact digest and path.
 - To show the user something, call `reveal_in_vice`; it queues the selection or
   archive view in the running VICE window without changing project files. Use

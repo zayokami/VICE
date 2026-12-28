@@ -1378,6 +1378,70 @@ impl IjmServer {
         Ok(Json(write_info(&project, &destination, None)?))
     }
 
+    #[tool(
+        description = "Export every texture in a WTD/YTD dictionary to new DDS files in an existing project folder. Never overwrites. Bounded by max_textures."
+    )]
+    async fn texture_export_all(
+        &self,
+        Parameters(args): Parameters<TextureExportAllArgs>,
+    ) -> Result<Json<TextureExportSummary>, CallToolResult> {
+        self.require_write(args.confirm)?;
+        let Some(project) = self.project() else {
+            return Err(no_project());
+        };
+        let destination = safe_relative_allow_root(&args.destination)?;
+        let destination_dir = if destination.as_os_str().is_empty() {
+            project.root.clone()
+        } else {
+            project.entry_path(&destination).map_err(io_tool_error)?
+        };
+        if !destination_dir.is_dir() {
+            return Err(tool_error(
+                "the destination must be an existing project folder",
+            ));
+        }
+        let max_textures = args.max_textures.unwrap_or(200).clamp(1, MAX_FOLDER_FILES) as usize;
+        let (bytes, name) = self.read_asset(
+            &project,
+            &AssetArgs {
+                path: args.path.clone(),
+                inner_path: args.inner_path.clone(),
+            },
+        )?;
+        if name.to_ascii_lowercase().ends_with(".dds") {
+            return Err(tool_error(
+                "the source is a single DDS file, not a dictionary",
+            ));
+        }
+        let dictionary = parse_dictionary(&bytes, &name)?;
+        let summary = match dictionary {
+            ParsedDictionary::Wtd(dictionary) => {
+                let names = dictionary
+                    .textures
+                    .iter()
+                    .map(|texture| texture.name.clone())
+                    .collect::<Vec<_>>();
+                export_dictionary_textures(&project, &destination, max_textures, &names, |index| {
+                    dictionary.to_dds(index)
+                })?
+            }
+            ParsedDictionary::Ytd(dictionary) => {
+                let names = dictionary
+                    .textures
+                    .iter()
+                    .map(|texture| texture.name.clone())
+                    .collect::<Vec<_>>();
+                export_dictionary_textures(&project, &destination, max_textures, &names, |index| {
+                    dictionary.to_dds(index)
+                })?
+            }
+        };
+        if summary.written > 0 {
+            self.mark_dirty();
+        }
+        Ok(Json(summary))
+    }
+
     #[tool(description = "Read WDR/WDD drawable metadata from a project file or archive entry.")]
     async fn drawable_info(
         &self,
@@ -2859,6 +2923,34 @@ struct TextureAddInfo {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct TextureExportAllArgs {
+    /// Project file or archive path holding a WTD/YTD dictionary.
+    path: String,
+    /// Entry path when `path` is an archive.
+    inner_path: Option<String>,
+    /// Existing project folder; empty means the project root.
+    destination: String,
+    /// Maximum textures to export; default 200, capped at 1000.
+    max_textures: Option<u32>,
+    /// Must be true after the user approves the export.
+    confirm: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct TextureExportSummary {
+    destination: String,
+    written: u32,
+    skipped: u32,
+    failed: u32,
+    bytes: u64,
+    /// The first 100 written paths; `files_truncated` marks a longer list.
+    files: Vec<String>,
+    files_truncated: bool,
+    /// The export stopped at `max_textures` or the total byte cap.
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct TextureExportDdsArgs {
     /// Project file or archive path holding a WTD/YTD dictionary or DDS file.
     path: String,
@@ -3288,6 +3380,112 @@ fn ensure_project_folders(project: &Project, relative: &Path) -> Result<(), Call
     }
     project.entry_path(relative).map_err(io_tool_error)?;
     Ok(())
+}
+
+/// Builds a safe, unique `.dds` file name for a texture.
+fn dds_export_name(name: &str, index: usize, used: &mut HashSet<String>) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut base = String::new();
+    for ch in sanitized.trim().chars() {
+        if base.len() + ch.len_utf8() > 240 {
+            break;
+        }
+        base.push(ch);
+    }
+    while base.ends_with('.') || base.ends_with(' ') {
+        base.pop();
+    }
+    if base.is_empty() || base == "." || base == ".." {
+        base = format!("texture_{index}");
+    }
+    let upper = base.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
+    if reserved {
+        base = format!("texture_{index}");
+    }
+    let mut candidate = format!("{base}.dds");
+    let mut suffix = 2;
+    while !used.insert(candidate.to_ascii_lowercase()) {
+        candidate = format!("{base}-{suffix}.dds");
+        suffix += 1;
+    }
+    candidate
+}
+
+fn export_dictionary_textures(
+    project: &Project,
+    destination: &Path,
+    max_textures: usize,
+    names: &[String],
+    mut to_dds: impl FnMut(usize) -> Result<Vec<u8>, String>,
+) -> Result<TextureExportSummary, CallToolResult> {
+    let mut summary = TextureExportSummary {
+        destination: slash_path(destination),
+        written: 0,
+        skipped: 0,
+        failed: 0,
+        bytes: 0,
+        files: Vec::new(),
+        files_truncated: false,
+        truncated: false,
+    };
+    let mut used = HashSet::new();
+    for (index, name) in names.iter().enumerate() {
+        if summary.written as usize + summary.failed as usize >= max_textures {
+            summary.truncated = true;
+            break;
+        }
+        let bytes = match to_dds(index) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                summary.failed += 1;
+                continue;
+            }
+        };
+        if summary.bytes + bytes.len() as u64 > MAX_FOLDER_BYTES {
+            summary.truncated = true;
+            break;
+        }
+        let target = destination.join(dds_export_name(name, index, &mut used));
+        let Ok(target) = safe_relative(&slash_path(&target)) else {
+            summary.failed += 1;
+            continue;
+        };
+        if project.root.join(&target).symlink_metadata().is_ok() {
+            summary.skipped += 1;
+            continue;
+        }
+        match crate::shell::write_new_project_file(project, &target, &bytes) {
+            Ok(()) => {
+                summary.written += 1;
+                summary.bytes += bytes.len() as u64;
+                if summary.files.len() < MAX_FOLDER_LIST {
+                    summary.files.push(slash_path(&target));
+                } else {
+                    summary.files_truncated = true;
+                }
+            }
+            Err(_) if project.root.join(&target).symlink_metadata().is_ok() => {
+                summary.skipped += 1;
+            }
+            Err(_) => summary.failed += 1,
+        }
+    }
+    Ok(summary)
 }
 
 fn read_project_file(project: &Project, path: &Path) -> Result<Vec<u8>, CallToolResult> {
@@ -4239,6 +4437,110 @@ mod tests {
                 .unwrap()
                 .contains("duplicate texture name")
         );
+    }
+
+    #[test]
+    fn exports_all_dictionary_textures_without_overwriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let project =
+            Project::create_for_game(&temp.path().join("demo"), Game::GtaVLegacy).unwrap();
+        std::fs::write(
+            project.root.join("wall.wtd"),
+            crate::wtd::tests::sample_wtd(),
+        )
+        .unwrap();
+        std::fs::write(
+            project.root.join("dict.ytd"),
+            crate::ytd::tests::sample_ytd_two_textures(),
+        )
+        .unwrap();
+        std::fs::write(project.root.join("one.dds"), crate::texture::sample_dxt1()).unwrap();
+        std::fs::create_dir(project.root.join("out")).unwrap();
+        let host = IjmHost::start(0, Some(project.clone())).expect("start IJM");
+        host.set_writes_enabled(true);
+        let token = host.token().to_owned();
+        let endpoint = host.endpoint().to_owned();
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_export_all"),
+            serde_json::json!({
+                "path": "wall.wtd",
+                "destination": "out",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["isError"], false);
+        assert_eq!(value["result"]["structuredContent"]["written"], 1);
+        let exported = std::fs::read(project.root.join("out").join("wall.dds")).unwrap();
+        assert_eq!(&exported[..4], b"DDS ");
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_export_all"),
+            serde_json::json!({
+                "path": "wall.wtd",
+                "destination": "out",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["structuredContent"]["written"], 0);
+        assert_eq!(value["result"]["structuredContent"]["skipped"], 1);
+
+        let (status, value) = call(
+            &endpoint,
+            &token,
+            "tools/call",
+            Some("texture_export_all"),
+            serde_json::json!({
+                "path": "dict.ytd",
+                "destination": "out",
+                "confirm": true
+            }),
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["structuredContent"]["written"], 1);
+        assert_eq!(value["result"]["structuredContent"]["skipped"], 1);
+        assert!(project.root.join("out").join("floor.dds").is_file());
+
+        for arguments in [
+            serde_json::json!({
+                "path": "dict.ytd",
+                "destination": "missing",
+                "confirm": true
+            }),
+            serde_json::json!({
+                "path": "one.dds",
+                "destination": "out",
+                "confirm": true
+            }),
+        ] {
+            let (status, value) = call(
+                &endpoint,
+                &token,
+                "tools/call",
+                Some("texture_export_all"),
+                arguments,
+            );
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(value["result"]["isError"], true);
+        }
+    }
+
+    #[test]
+    fn dds_export_names_sanitize_and_unique() {
+        let mut used = HashSet::new();
+        assert_eq!(dds_export_name("a/b", 0, &mut used), "a_b.dds");
+        assert_eq!(dds_export_name("CON", 1, &mut used), "texture_1.dds");
+        assert_eq!(dds_export_name("wall", 2, &mut used), "wall.dds");
+        assert_eq!(dds_export_name("WALL", 3, &mut used), "WALL-2.dds");
+        assert_eq!(dds_export_name("..", 4, &mut used), "texture_4.dds");
     }
 
     #[test]

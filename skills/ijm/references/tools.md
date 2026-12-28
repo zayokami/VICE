@@ -79,6 +79,10 @@ disk; if anything changed after the read, read it again before writing.
 - `archive_delete` — delete an archive file/folder subtree.
 - `texture_export_dds` — export a WTD/YTD texture (or copy an existing DDS) to
   a new project `.dds` file. Never overwrites.
+- `texture_export_all` — export every texture in a WTD/YTD to an existing
+  project folder as `.dds` files. Names are sanitized and made unique; existing
+  files are skipped. Bounded by `max_textures` (200 default, 1000 cap) and the
+  same 2 GiB / 100-path result caps as folder extraction.
 - `texture_replace` — replace a WTD/YTD texture from a project DDS.
 - `texture_add` — append a WTD/YTD texture from a project DDS.
 - `texture_add_many` — append up to 64 DDS textures in one rewrite. Names
