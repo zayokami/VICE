@@ -945,5 +945,8 @@
   "mods.added": "新增",
   "mods.replaced": "覆蓋",
   "mods.deleted": "刪除",
-  "mods.remove_blocked": "請先移除 {name}：它也修改了 {path}。"
+  "mods.remove_blocked": "請先移除 {name}：它也修改了 {path}。",
+  "mods.no_target": "尚未選擇目標資料夾。",
+  "mods.choose_folder": "選擇資料夾…",
+  "mods.pick_folder": "選擇要安裝 MOD 的遊戲資料夾"
 }

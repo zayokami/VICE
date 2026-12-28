@@ -945,5 +945,8 @@
   "mods.added": "Add",
   "mods.replaced": "Replace",
   "mods.deleted": "Delete",
-  "mods.remove_blocked": "Remove {name} first: it also changes {path}."
+  "mods.remove_blocked": "Remove {name} first: it also changes {path}.",
+  "mods.no_target": "No target folder selected.",
+  "mods.choose_folder": "Choose Folder…",
+  "mods.pick_folder": "Choose the game folder for MODs"
 }

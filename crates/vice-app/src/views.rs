@@ -204,7 +204,6 @@ impl Shell {
     fn can_navigate_to(&self, page: Page) -> bool {
         match page {
             Page::Workspace => self.selected_game.is_some(),
-            Page::Mods => self.project.is_some(),
             _ => true,
         }
     }
@@ -216,6 +215,9 @@ impl Shell {
         self.page = page;
         self.navigation_epoch += 1;
         self.eight_ball_sequence.reset();
+        if page == Page::Mods {
+            self.reload_mods(cx);
+        }
         self.focus_workspace(window, cx);
         cx.notify();
     }
@@ -3821,19 +3823,38 @@ impl Shell {
             .flex()
             .flex_col()
             .child(page_title(&t("nav.mods"), ink));
-        if self.project.is_none() {
-            return div()
-                .size_full()
-                .child(
-                    inner.child(
-                        div()
-                            .mt(px(16.))
-                            .text_color(ink.quiet)
-                            .child(t("status.no_project")),
-                    ),
+        let target_root = self.mods_target_root();
+        inner = inner.child(
+            div()
+                .mt(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(size::META))
+                .text_color(ink.quiet)
+                .child(t("mods.col_target"))
+                .when_some(
+                    target_root.as_ref().map(|path| path.display().to_string()),
+                    |row, path| row.child(div().min_w_0().truncate().child(path)),
                 )
-                .into_any_element();
-        }
+                .when(target_root.is_none(), |row| {
+                    row.child(div().text_color(ink.warning).child(t("mods.no_target")))
+                })
+                .when(self.project.is_none(), |row| {
+                    row.child(
+                        action(
+                            "mods-choose-folder",
+                            t("mods.choose_folder"),
+                            cx,
+                            |shell, _, cx| shell.pick_mods_folder(cx),
+                        )
+                        .small()
+                        .h(px(size::BUTTON))
+                        .px(px(8.))
+                        .disabled(busy.is_some()),
+                    )
+                }),
+        );
         let drop_zone = div()
             .flex_1()
             .min_w_0()
@@ -3986,6 +4007,7 @@ impl Shell {
         }
         div()
             .id("mods-page")
+            .debug_selector(|| "mods-page".into())
             .size_full()
             .relative()
             .on_drop(cx.listener(|shell, paths: &ExternalPaths, _, cx| {

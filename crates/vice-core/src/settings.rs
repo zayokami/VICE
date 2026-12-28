@@ -55,6 +55,9 @@ pub struct Preferences {
     /// Loopback port for IJM. The server is not bound while the toggle is off.
     #[serde(default = "default_ijm_port")]
     pub ijm_port: u16,
+    /// Last target folder chosen on the MOD tab without an open project.
+    #[serde(default)]
+    pub mods_directory: Option<PathBuf>,
 }
 
 impl Default for Preferences {
@@ -77,6 +80,7 @@ impl Default for Preferences {
             use_local_archive_keys: true,
             background_jobs: None,
             ijm_port: default_ijm_port(),
+            mods_directory: None,
         }
     }
 }

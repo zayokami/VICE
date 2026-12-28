@@ -1,6 +1,13 @@
 # MOD manager
 
-The **MOD** tab manages OpenIV `.oiv` packages installed into the project currently open in VICE. It is available only while a project is open and requires Edit Mode to change files.
+The **MOD** tab manages OpenIV `.oiv` packages installed into the project currently open in VICE, or into a game folder chosen on the MOD tab when no project is open. It is always available and requires Edit Mode to change files.
+
+## Target folder
+
+- When a project is open, files are installed into the project root and the project's game is checked against the package target.
+- When no project is open, use **Choose Folder…** on the MOD page to pick the game folder. The choice is saved in preferences (`mods_directory`) and restored the next time VICE starts.
+- Dropping or picking `.oiv` files before a folder is chosen opens the folder picker first.
+- The same transactional install, backup, and removal rules apply to both targets.
 
 ## Installing
 
@@ -21,7 +28,7 @@ Packages fail closed when they contain unsupported elements or operations (inclu
 
 ## Storage and recovery
 
-Everything mod-related lives in the hidden project folder `.vice/`, which is excluded from project listings, search, and IJM paths:
+Everything mod-related lives in the hidden `.vice/` folder inside the target root, which is excluded from project listings, search, and IJM paths:
 
 ```text
 .vice/mods/
@@ -48,5 +55,5 @@ Removal uses the same pending transaction and rollback path as installation.
 ## Validation
 
 - `oiv.rs`: parser and path-safety tests using synthetic `.oiv` archives.
-- `mods.rs`: install/remove round trips, conflict detection, reserved destinations, target mismatch, and crash-recovery tests for both install and remove.
-- `workspace_test.rs`: MOD tab install/review/remove flow, locked Edit Mode refusal, and file-drop event handling.
+- `mods.rs`: install/remove round trips for project and standalone folder targets, conflict detection, reserved destinations, target mismatch, and crash-recovery tests for both install and remove.
+- `workspace_test.rs`: MOD tab install/review/remove flow with and without a project, chosen folder persistence, locked Edit Mode refusal, and file-drop event handling.

@@ -184,7 +184,7 @@ pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
 
 /// A path-aware link check. Cloud placeholders and WOF-compressed files are
 /// reparse points that carry data, not redirects, so they stay regular files.
-pub(crate) fn is_link_path(path: &Path, metadata: &fs::Metadata) -> bool {
+pub fn is_link_path(path: &Path, metadata: &fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }

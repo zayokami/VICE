@@ -945,5 +945,8 @@
   "mods.added": "Добавление",
   "mods.replaced": "Замена",
   "mods.deleted": "Удаление",
-  "mods.remove_blocked": "Сначала удалите {name}: он также изменяет {path}."
+  "mods.remove_blocked": "Сначала удалите {name}: он также изменяет {path}.",
+  "mods.no_target": "Папка назначения не выбрана.",
+  "mods.choose_folder": "Выбрать папку…",
+  "mods.pick_folder": "Выберите папку игры для модов"
 }

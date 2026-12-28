@@ -1675,6 +1675,85 @@ pub struct ModsBusy {
     pub name: String,
 }
 
+#[derive(Clone)]
+enum ModTargetSource {
+    Project(Project),
+    Folder(PathBuf),
+}
+
+impl ModTargetSource {
+    fn root(&self) -> PathBuf {
+        match self {
+            Self::Project(project) => project.root.clone(),
+            Self::Folder(root) => root.clone(),
+        }
+    }
+
+    fn load_mods(&self) -> Result<crate::mods::LoadedMods, String> {
+        match self {
+            Self::Project(project) => crate::mods::load_mods(project),
+            Self::Folder(root) => {
+                let folder = crate::mods::ModFolder::new(root.clone())?;
+                crate::mods::load_mods(&folder)
+            }
+        }
+    }
+
+    fn preview(
+        &self,
+        package: &crate::oiv::OivPackage,
+        mods: &[crate::mods::InstalledMod],
+    ) -> Result<crate::mods::ModPreview, String> {
+        match self {
+            Self::Project(project) => crate::mods::preview(project, package, mods),
+            Self::Folder(root) => {
+                let folder = crate::mods::ModFolder::new(root.clone())?;
+                crate::mods::preview(&folder, package, mods)
+            }
+        }
+    }
+
+    fn install(
+        &self,
+        package: &crate::oiv::OivPackage,
+        cancel: &CancelToken,
+    ) -> Result<(crate::mods::InstalledMod, Vec<crate::mods::InstalledMod>), String> {
+        let mut no_progress = |_done: usize, _total: usize| {};
+        match self {
+            Self::Project(project) => {
+                let installed = crate::mods::install(project, package, cancel, &mut no_progress)?;
+                let loaded = crate::mods::load_mods(project)?;
+                Ok((installed, loaded.mods))
+            }
+            Self::Folder(root) => {
+                let folder = crate::mods::ModFolder::new(root.clone())?;
+                let installed = crate::mods::install(&folder, package, cancel, &mut no_progress)?;
+                let loaded = crate::mods::load_mods(&folder)?;
+                Ok((installed, loaded.mods))
+            }
+        }
+    }
+
+    fn remove(
+        &self,
+        mod_id: &str,
+    ) -> Result<(crate::mods::InstalledMod, Vec<crate::mods::InstalledMod>), String> {
+        match self {
+            Self::Project(project) => {
+                let removed = crate::mods::remove(project, mod_id)?;
+                let loaded = crate::mods::load_mods(project)?;
+                Ok((removed, loaded.mods))
+            }
+            Self::Folder(root) => {
+                let folder = crate::mods::ModFolder::new(root.clone())?;
+                let removed = crate::mods::remove(&folder, mod_id)?;
+                let loaded = crate::mods::load_mods(&folder)?;
+                Ok((removed, loaded.mods))
+            }
+        }
+    }
+}
+
 pub struct Shell {
     pub page: Page,
     pub command_palette: Option<CommandPalette>,
@@ -5387,15 +5466,43 @@ impl Shell {
         cx.notify();
     }
 
-    pub fn reload_mods(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = self.project.clone() else {
-            self.mods.clear();
-            self.mods_error = None;
-            self.mod_selected = None;
-            cx.notify();
-            return;
+    pub(crate) fn mods_target_root(&self) -> Option<PathBuf> {
+        if let Some(project) = &self.project {
+            Some(project.root.clone())
+        } else {
+            self.prefs
+                .mods_directory
+                .clone()
+                .filter(|path| path.is_dir())
+                .map(|path| std::path::absolute(&path).unwrap_or(path))
+        }
+    }
+
+    fn mod_target_source(&self) -> Result<ModTargetSource, String> {
+        if let Some(project) = &self.project {
+            return Ok(ModTargetSource::Project(project.clone()));
+        }
+        let Some(directory) = self.prefs.mods_directory.clone() else {
+            return Err(t("mods.no_target"));
         };
-        match crate::mods::load_mods(&project) {
+        if !directory.is_dir() {
+            return Err(t("mods.no_target"));
+        }
+        Ok(ModTargetSource::Folder(directory))
+    }
+
+    pub fn reload_mods(&mut self, cx: &mut Context<Self>) {
+        let target = match self.mod_target_source() {
+            Ok(target) => target,
+            Err(_) => {
+                self.mods.clear();
+                self.mods_error = None;
+                self.mod_selected = None;
+                cx.notify();
+                return;
+            }
+        };
+        match target.load_mods() {
             Ok(loaded) => {
                 let recovered = loaded.recovered;
                 self.mods = loaded.mods;
@@ -5419,9 +5526,6 @@ impl Shell {
     }
 
     pub fn pick_mod_package(&mut self, cx: &mut Context<Self>) {
-        if self.project.is_none() {
-            return;
-        }
         if self.mods_busy.is_some() {
             self.feedback = Feedback::error(t("mods.busy"));
             cx.notify();
@@ -5452,8 +5556,55 @@ impl Shell {
         .detach();
     }
 
+    pub fn pick_mods_folder(&mut self, cx: &mut Context<Self>) {
+        if self.mods_busy.is_some() {
+            self.feedback = Feedback::error(t("mods.busy"));
+            cx.notify();
+            return;
+        }
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t("mods.pick_folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            let _ = this.update(cx, |shell, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next().filter(|path| path.is_dir()) {
+                            shell.prefs.mods_directory = Some(path);
+                            shell.save_prefs(cx);
+                            shell.reload_mods(cx);
+                            shell.start_next_mod_parse(cx);
+                        } else {
+                            shell.mod_queue.clear();
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        shell.mod_queue.clear();
+                    }
+                    Ok(Err(error)) => {
+                        shell.mod_queue.clear();
+                        shell.feedback = Feedback::error(tf(
+                            "error.open_picker",
+                            &[("reason", &error.to_string())],
+                        ));
+                    }
+                    Err(_) => {
+                        shell.mod_queue.clear();
+                        shell.feedback = Feedback::error(t("error.picker_closed_open"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn queue_mod_packages(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.project.is_none() || paths.is_empty() {
+        if paths.is_empty() {
             return;
         }
         if self.mods_busy.is_some() {
@@ -5475,7 +5626,11 @@ impl Shell {
             packages.push(path);
         }
         self.mod_queue.extend(packages);
-        self.start_next_mod_parse(cx);
+        if self.mod_target_source().is_err() {
+            self.pick_mods_folder(cx);
+        } else {
+            self.start_next_mod_parse(cx);
+        }
     }
 
     pub(crate) fn accept_mod_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -5497,9 +5652,14 @@ impl Shell {
         let Some(path) = self.mod_queue.pop_front() else {
             return;
         };
-        let Some(project) = self.project.clone() else {
-            self.mod_queue.clear();
-            return;
+        let target = match self.mod_target_source() {
+            Ok(target) => target,
+            Err(error) => {
+                self.mod_queue.clear();
+                self.feedback = Feedback::error(error);
+                cx.notify();
+                return;
+            }
         };
         let mods = self.mods.clone();
         let name = path
@@ -5521,7 +5681,7 @@ impl Shell {
                 Some("mods-parse".into()),
                 move |_cancel| {
                     let package = crate::oiv::read_package(&job_path)?;
-                    crate::mods::preview(&project, &package, &mods)
+                    target.preview(&package, &mods)
                 },
             );
             let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
@@ -5570,15 +5730,20 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(review) = self.mod_review.take() else {
-            return;
+        let target = match self.mod_target_source() {
+            Ok(target) => target,
+            Err(error) => {
+                self.feedback = Feedback::error(error);
+                cx.notify();
+                return;
+            }
         };
-        let Some(project) = self.project.clone() else {
+        let Some(review) = self.mod_review.take() else {
             return;
         };
         let package = review.preview.package;
         let name = package.metadata.name.clone();
-        let project_id = project.id;
+        let target_root = target.root();
         self.mods_busy = Some(ModsBusy {
             action: ModsBusyKind::Installing,
             name: name.clone(),
@@ -5589,19 +5754,13 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let task =
                 scheduler.submit(Priority::High, Some("mods-install".into()), move |cancel| {
-                    let mut no_progress = |_done: usize, _total: usize| {};
-                    let installed =
-                        crate::mods::install(&project, &package, &cancel, &mut no_progress)?;
-                    let loaded = crate::mods::load_mods(&project)?;
-                    Ok((installed, loaded.mods))
+                    target.install(&package, &cancel)
                 });
             let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
             let _ = this.update_in(cx, |shell, window, cx| {
-                if shell
-                    .project
-                    .as_ref()
-                    .is_none_or(|project| project.id != project_id)
-                {
+                if shell.mods_target_root().as_deref() != Some(target_root.as_path()) {
+                    shell.mods_busy = None;
+                    cx.notify();
                     return;
                 }
                 shell.mods_busy = None;
@@ -5644,8 +5803,13 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(project) = self.project.clone() else {
-            return;
+        let target = match self.mod_target_source() {
+            Ok(target) => target,
+            Err(error) => {
+                self.feedback = Feedback::error(error);
+                cx.notify();
+                return;
+            }
         };
         let Some(index) = self
             .mods
@@ -5663,7 +5827,7 @@ impl Shell {
             return;
         }
         let name = self.mods[index].name.clone();
-        let project_id = project.id;
+        let target_root = target.root();
         self.mods_busy = Some(ModsBusy {
             action: ModsBusyKind::Removing,
             name: name.clone(),
@@ -5674,17 +5838,13 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let task =
                 scheduler.submit(Priority::High, Some("mods-remove".into()), move |_cancel| {
-                    let removed = crate::mods::remove(&project, &job_id)?;
-                    let loaded = crate::mods::load_mods(&project)?;
-                    Ok((removed, loaded.mods))
+                    target.remove(&job_id)
                 });
             let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
             let _ = this.update_in(cx, |shell, _window, cx| {
-                if shell
-                    .project
-                    .as_ref()
-                    .is_none_or(|project| project.id != project_id)
-                {
+                if shell.mods_target_root().as_deref() != Some(target_root.as_path()) {
+                    shell.mods_busy = None;
+                    cx.notify();
                     return;
                 }
                 shell.mods_busy = None;
@@ -6945,6 +7105,7 @@ impl Shell {
             host.set_project(None);
         }
         self.feedback = Feedback::Idle;
+        self.reload_mods(cx);
         cx.notify();
     }
 

@@ -744,6 +744,7 @@ fn preferences_and_history_survive_a_fresh_session() {
         use_local_archive_keys: false,
         background_jobs: Some(3),
         ijm_port: 48700,
+        mods_directory: Some(home.path().join("mods")),
     };
     store.save_preferences(&Preferences::default()).unwrap();
     store.save_preferences(&settings).unwrap();
@@ -773,6 +774,7 @@ fn preferences_and_history_survive_a_fresh_session() {
         (false, true, false, Some(3))
     );
     assert_eq!(prefs.ijm_port, 48700);
+    assert_eq!(prefs.mods_directory, settings.mods_directory);
     assert_eq!(
         (prefs.dark, prefs.compact),
         (settings.dark, settings.compact)

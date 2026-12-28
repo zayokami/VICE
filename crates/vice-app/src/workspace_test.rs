@@ -5601,10 +5601,18 @@ fn workspace_navigation_requires_a_selected_game(cx: &mut TestAppContext) {
             assert!(shell.read(cx).page == page);
         }
 
+        // Mods does not need a project; Workspace still needs a selected game.
+        window.click("Mods", cx);
+        assert!(shell.read(cx).page == Page::Mods);
+        assert_eq!(window.find("Mods").disabled(), None);
+        window.click("Home", cx);
+
         // Tab from Home skips Workspace until a game has been selected.
         window.focus(&shell.read(cx).focus.clone(), cx);
         window.press("tab", cx);
         assert_eq!(window.find("Home").focused(), Some(true));
+        window.press("tab", cx);
+        assert_eq!(window.find("Mods").focused(), Some(true));
         window.press("tab", cx);
         assert_eq!(window.find("Projects").focused(), Some(true));
         window.press("enter", cx);
@@ -6626,6 +6634,78 @@ fn mods_page_accepts_dropped_oiv_files(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     assert!(cx.read(|cx| matches!(shell.read(cx).feedback, Feedback::Error { .. })));
+}
+
+#[gpui_kit::test]
+fn mods_tab_installs_into_a_chosen_folder_without_a_project(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let target = temp.path().join("game");
+    fs::create_dir_all(target.join("common")).unwrap();
+    fs::write(target.join("common/replaced.bin"), b"old").unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("Mods", cx);
+        window.render_frame(cx);
+    });
+    assert!(cx.read(|cx| shell.read(cx).page == Page::Mods));
+    assert!(view.debug_bounds("mods-page").is_some());
+    assert!(view.update(|window, _| window.find("mods-choose-folder").visible()));
+
+    let package = write_oiv(
+        temp.path(),
+        "folder.oiv",
+        &[("content/replaced.bin", b"replacement")],
+        r#"<replace source="content/replaced.bin" destination="common/replaced.bin"/>"#,
+    );
+    cx.update(|cx| {
+        shell.update(cx, |shell, cx| shell.queue_mod_packages(vec![package], cx));
+    });
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(
+            shell.prefs.mods_directory.as_deref(),
+            Some(target.as_path())
+        );
+        assert!(shell.mod_review.is_some());
+    });
+    assert_eq!(
+        SettingsStore(temp.path().join("settings"))
+            .preferences()
+            .unwrap()
+            .mods_directory
+            .as_deref(),
+        Some(target.as_path())
+    );
+
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("mod-review").is_some());
+    view.update(|window, cx| window.click("mod-review-install", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(target.join("common/replaced.bin")).unwrap(),
+        b"replacement"
+    );
+    assert!(target.join(".vice/mods/state.json").is_file());
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.mods.len(), 1);
+        assert!(shell.mod_review.is_none());
+    });
+
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("mod-row-0").is_some());
+    view.update(|window, cx| window.click("mods-remove", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read(target.join("common/replaced.bin")).unwrap(),
+        b"old"
+    );
+    cx.read(|cx| assert!(shell.read(cx).mods.is_empty()));
 }
 
 #[gpui_kit::test]

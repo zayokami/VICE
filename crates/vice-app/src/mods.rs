@@ -18,7 +18,88 @@ use std::{
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-use vice_core::Project;
+use vice_core::{Game, Project};
+
+/// Project or standalone folder that mods are installed into.
+pub(crate) trait ModTarget {
+    fn root(&self) -> &Path;
+    fn protects_manifest(&self, relative: &Path, name: &std::ffi::OsStr) -> bool;
+    fn game(&self) -> Option<Game>;
+    fn check_no_links(&self, relative_prefix: &Path, absolute: &Path) -> Result<(), String>;
+}
+
+impl ModTarget for Project {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn protects_manifest(&self, relative: &Path, name: &std::ffi::OsStr) -> bool {
+        relative
+            .parent()
+            .is_none_or(|parent| parent.as_os_str().is_empty())
+            && self
+                .manifest_path
+                .file_name()
+                .is_some_and(|manifest| manifest.eq_ignore_ascii_case(name))
+    }
+
+    fn game(&self) -> Option<Game> {
+        Some(self.game)
+    }
+
+    fn check_no_links(&self, prefix: &Path, _absolute: &Path) -> Result<(), String> {
+        self.entry_path(prefix)
+            .map(|_| ())
+            .map_err(|error| format!("unsafe destination path: {error}"))
+    }
+}
+
+/// A game folder chosen on the MOD tab without an open VICE project.
+pub(crate) struct ModFolder {
+    root: PathBuf,
+}
+
+impl ModFolder {
+    pub(crate) fn new(root: PathBuf) -> Result<Self, String> {
+        let metadata = fs::metadata(&root)
+            .map_err(|error| format!("could not open the target folder: {error}"))?;
+        if !metadata.is_dir() {
+            return Err("the target is not a folder".to_owned());
+        }
+        let root = std::path::absolute(&root)
+            .map_err(|error| format!("could not resolve the target folder: {error}"))?;
+        Ok(Self { root })
+    }
+}
+
+impl ModTarget for ModFolder {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn protects_manifest(&self, relative: &Path, name: &std::ffi::OsStr) -> bool {
+        relative
+            .parent()
+            .is_none_or(|parent| parent.as_os_str().is_empty())
+            && name
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".vicepf")
+    }
+
+    fn game(&self) -> Option<Game> {
+        None
+    }
+
+    fn check_no_links(&self, _prefix: &Path, absolute: &Path) -> Result<(), String> {
+        let metadata = fs::symlink_metadata(absolute).map_err(|error| error.to_string())?;
+        if vice_core::is_link_path(absolute, &metadata) {
+            Err("unsafe destination path: links cannot be used".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
 
 const STATE_VERSION: u32 = 1;
 const PENDING_VERSION: u32 = 1;
@@ -139,19 +220,19 @@ struct PendingOp {
     previous_bytes: Option<u64>,
 }
 
-fn mods_root(project: &Project) -> PathBuf {
-    project.root.join(".vice").join("mods")
+fn mods_root(project: &dyn ModTarget) -> PathBuf {
+    project.root().join(".vice").join("mods")
 }
 
-fn state_path(project: &Project) -> PathBuf {
+fn state_path(project: &dyn ModTarget) -> PathBuf {
     mods_root(project).join("state.json")
 }
 
-fn state_backup_path(project: &Project) -> PathBuf {
+fn state_backup_path(project: &dyn ModTarget) -> PathBuf {
     mods_root(project).join("state.json.bak")
 }
 
-fn pending_path(project: &Project) -> PathBuf {
+fn pending_path(project: &dyn ModTarget) -> PathBuf {
     mods_root(project).join("pending.json")
 }
 
@@ -198,19 +279,17 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 
 /// Ensures a project folder exists without following links. Used for the
 /// hidden `.vice` store and for destination parents.
-fn ensure_folder(project: &Project, relative: &Path) -> Result<(), String> {
+fn ensure_folder(project: &dyn ModTarget, relative: &Path) -> Result<(), String> {
     let mut current = PathBuf::new();
     for component in relative.components() {
         let Component::Normal(name) = component else {
             return Err("the folder path is invalid".to_owned());
         };
         current.push(name);
-        let absolute = project.root.join(&current);
+        let absolute = project.root().join(&current);
         match fs::symlink_metadata(&absolute) {
             Ok(meta) => {
-                project
-                    .entry_path(&current)
-                    .map_err(|error| format!("a folder link cannot be used: {error}"))?;
+                project.check_no_links(&current, &absolute)?;
                 if !meta.is_dir() {
                     return Err(format!("not a folder: {}", slash_path(&current)));
                 }
@@ -224,7 +303,7 @@ fn ensure_folder(project: &Project, relative: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_mods_dirs(project: &Project, extra: Option<&str>) -> Result<(), String> {
+fn ensure_mods_dirs(project: &dyn ModTarget, extra: Option<&str>) -> Result<(), String> {
     ensure_folder(project, Path::new(".vice"))?;
     ensure_folder(project, Path::new(".vice/mods"))?;
     ensure_folder(project, Path::new(".vice/mods/backups"))?;
@@ -243,7 +322,7 @@ fn ensure_mods_dirs(project: &Project, extra: Option<&str>) -> Result<(), String
 /// existing regular file. Missing files return `None`; directories, links, and
 /// unsafe ancestors are refused.
 fn existing_destination(
-    project: &Project,
+    project: &dyn ModTarget,
     relative: &Path,
 ) -> Result<Option<fs::Metadata>, String> {
     if relative.as_os_str().is_empty() {
@@ -262,23 +341,16 @@ fn existing_destination(
     if parts[0].to_string_lossy().eq_ignore_ascii_case(".vice") {
         return Err("the .vice folder is reserved for VICE".to_owned());
     }
-    if parts.len() == 1
-        && project
-            .manifest_path
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&parts[0]))
-    {
-        return Err("the project manifest cannot be changed by a mod".to_owned());
+    if project.protects_manifest(relative, &parts[0]) {
+        return Err("a project manifest cannot be changed by a mod".to_owned());
     }
     let mut prefix = PathBuf::new();
     for (index, part) in parts.iter().enumerate() {
         prefix.push(part);
-        let absolute = project.root.join(&prefix);
+        let absolute = project.root().join(&prefix);
         match fs::symlink_metadata(&absolute) {
             Ok(meta) => {
-                project
-                    .entry_path(&prefix)
-                    .map_err(|error| format!("unsafe destination path: {error}"))?;
+                project.check_no_links(&prefix, &absolute)?;
                 if index + 1 == parts.len() {
                     if !meta.is_file() || meta.file_type().is_symlink() {
                         return Err(format!(
@@ -302,7 +374,7 @@ fn existing_destination(
     Ok(None)
 }
 
-fn validate_destination_path(project: &Project, relative: &Path) -> Result<(), String> {
+fn validate_destination_path(project: &dyn ModTarget, relative: &Path) -> Result<(), String> {
     existing_destination(project, relative).map(|_| ())
 }
 
@@ -320,7 +392,7 @@ fn safe_mods_path(relative: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn mods_file(project: &Project, relative: &str) -> Result<PathBuf, String> {
+fn mods_file(project: &dyn ModTarget, relative: &str) -> Result<PathBuf, String> {
     Ok(mods_root(project).join(safe_mods_path(relative)?))
 }
 
@@ -361,7 +433,7 @@ fn write_json_atomic<T: Serialize>(
     Ok(())
 }
 
-fn load_state_raw(project: &Project) -> Result<ModsState, String> {
+fn load_state_raw(project: &dyn ModTarget) -> Result<ModsState, String> {
     let primary = state_path(project);
     match read_json::<ModsState>(&primary) {
         Ok(Some(state)) => {
@@ -378,7 +450,7 @@ fn load_state_raw(project: &Project) -> Result<ModsState, String> {
     }
 }
 
-fn save_state(project: &Project, state: &ModsState) -> Result<(), String> {
+fn save_state(project: &dyn ModTarget, state: &ModsState) -> Result<(), String> {
     write_json_atomic(
         &state_path(project),
         state,
@@ -386,11 +458,11 @@ fn save_state(project: &Project, state: &ModsState) -> Result<(), String> {
     )
 }
 
-fn write_pending(project: &Project, pending: &PendingTransaction) -> Result<(), String> {
+fn write_pending(project: &dyn ModTarget, pending: &PendingTransaction) -> Result<(), String> {
     write_json_atomic(&pending_path(project), pending, None)
 }
 
-fn remove_pending(project: &Project) -> Result<(), String> {
+fn remove_pending(project: &dyn ModTarget) -> Result<(), String> {
     match fs::remove_file(pending_path(project)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -406,7 +478,7 @@ fn remove_regular_file(path: &Path) -> Result<(), String> {
     fs::remove_file(path).map_err(|error| error.to_string())
 }
 
-fn remove_store_dir(project: &Project, relative: &str) -> Result<(), String> {
+fn remove_store_dir(project: &dyn ModTarget, relative: &str) -> Result<(), String> {
     let path = mods_file(project, relative)?;
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
@@ -420,21 +492,21 @@ fn remove_store_dir(project: &Project, relative: &str) -> Result<(), String> {
     }
 }
 
-fn validate_package_target(project: &Project, package: &OivPackage) -> Result<(), String> {
-    if package.target.matches(project.game) {
-        Ok(())
-    } else {
-        Err(format!(
+fn validate_package_target(project: &dyn ModTarget, package: &OivPackage) -> Result<(), String> {
+    match project.game() {
+        Some(game) if package.target.matches(game) => Ok(()),
+        Some(game) => Err(format!(
             "the package targets {}, but this project is {}",
             package.target.label(),
-            project.game.label()
-        ))
+            game.label()
+        )),
+        None => Ok(()),
     }
 }
 
 /// Validates a package against the current project and installed mods.
 pub(crate) fn preview(
-    project: &Project,
+    project: &dyn ModTarget,
     package: &OivPackage,
     mods: &[InstalledMod],
 ) -> Result<ModPreview, String> {
@@ -539,7 +611,7 @@ fn check_cancel(cancel: &CancelToken) -> Result<(), String> {
 }
 
 fn cleanup_install_store(
-    project: &Project,
+    project: &dyn ModTarget,
     mod_id: &str,
     remove_backups: bool,
 ) -> Result<(), String> {
@@ -551,7 +623,7 @@ fn cleanup_install_store(
 }
 
 pub(crate) fn install(
-    project: &Project,
+    project: &dyn ModTarget,
     package: &OivPackage,
     cancel: &CancelToken,
     progress: &mut dyn FnMut(usize, usize),
@@ -569,7 +641,7 @@ pub(crate) fn install(
     ensure_mods_dirs(project, Some(&format!("staging/{mod_id}")))?;
     ensure_mods_dirs(project, Some(&format!("backups/{mod_id}")))?;
     ensure_mods_dirs(project, Some(&format!("transactions/{mod_id}")))?;
-    let cleanup = |project: &Project| {
+    let cleanup = |project: &dyn ModTarget| {
         let _ = cleanup_install_store(project, &mod_id, true);
     };
 
@@ -601,7 +673,7 @@ pub(crate) fn install(
             return Err("the project changed while installing; try again".to_owned());
         }
         let previous_sha256 = match &existing {
-            Some(_) => match sha256_file(&project.root.join(&relative)) {
+            Some(_) => match sha256_file(&project.root().join(&relative)) {
                 Ok(hash) => Some(hash),
                 Err(error) => {
                     cleanup(project);
@@ -739,7 +811,7 @@ pub(crate) fn install(
 }
 
 fn apply_pending_ops(
-    project: &Project,
+    project: &dyn ModTarget,
     ops: &[PendingOp],
     cancel: &CancelToken,
     progress: &mut dyn FnMut(usize, usize),
@@ -749,7 +821,7 @@ fn apply_pending_ops(
         check_cancel(cancel)?;
         let relative = relative_from_slash(&op.destination);
         let existing = existing_destination(project, &relative)?;
-        let dest = project.root.join(&relative);
+        let dest = project.root().join(&relative);
         if let Some(parent) = relative
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -787,11 +859,15 @@ fn apply_pending_ops(
     Ok(())
 }
 
-fn rollback_install(project: &Project, mod_id: &str, ops: &[PendingOp]) -> Result<(), String> {
+fn rollback_install(
+    project: &dyn ModTarget,
+    mod_id: &str,
+    ops: &[PendingOp],
+) -> Result<(), String> {
     let mut errors = Vec::new();
     for op in ops.iter().rev() {
         let relative = relative_from_slash(&op.destination);
-        let dest = project.root.join(&relative);
+        let dest = project.root().join(&relative);
         if let Some(displace) = &op.displace_to {
             let backup = match mods_file(project, displace) {
                 Ok(path) => path,
@@ -860,11 +936,11 @@ fn rollback_install(project: &Project, mod_id: &str, ops: &[PendingOp]) -> Resul
     }
 }
 
-fn rollback_remove(project: &Project, mod_id: &str, ops: &[PendingOp]) -> Result<(), String> {
+fn rollback_remove(project: &dyn ModTarget, mod_id: &str, ops: &[PendingOp]) -> Result<(), String> {
     let mut errors = Vec::new();
     for op in ops.iter().rev() {
         let relative = relative_from_slash(&op.destination);
-        let dest = project.root.join(&relative);
+        let dest = project.root().join(&relative);
         let backup = match op
             .place_from
             .as_deref()
@@ -968,7 +1044,7 @@ fn rollback_remove(project: &Project, mod_id: &str, ops: &[PendingOp]) -> Result
 
 /// Removes an installed mod by restoring every pre-install file from its
 /// backup. Refuses when a later mod or manual edit touched the same files.
-pub(crate) fn remove(project: &Project, mod_id: &str) -> Result<InstalledMod, String> {
+pub(crate) fn remove(project: &dyn ModTarget, mod_id: &str) -> Result<InstalledMod, String> {
     let loaded = load_mods(project)?;
     let index = loaded
         .mods
@@ -1002,7 +1078,7 @@ pub(crate) fn remove(project: &Project, mod_id: &str) -> Result<InstalledMod, St
                     .ok_or_else(|| format!("the file is already missing: {}", operation.path))?;
                 if meta.len() != operation.bytes
                     || !operation.sha256.as_ref().is_some_and(|expected| {
-                        sha256_file(&project.root.join(&relative))
+                        sha256_file(&project.root().join(&relative))
                             .map(|actual| actual.eq_ignore_ascii_case(expected))
                             .unwrap_or(false)
                     })
@@ -1032,7 +1108,7 @@ pub(crate) fn remove(project: &Project, mod_id: &str) -> Result<InstalledMod, St
                     .ok_or_else(|| format!("the file is already missing: {}", operation.path))?;
                 if meta.len() != operation.bytes
                     || !operation.sha256.as_ref().is_some_and(|expected| {
-                        sha256_file(&project.root.join(&relative))
+                        sha256_file(&project.root().join(&relative))
                             .map(|actual| actual.eq_ignore_ascii_case(expected))
                             .unwrap_or(false)
                     })
@@ -1143,7 +1219,7 @@ pub(crate) fn remove(project: &Project, mod_id: &str) -> Result<InstalledMod, St
 }
 
 /// Resolves an interrupted transaction before exposing state to the UI.
-fn recover_pending(project: &Project) -> Result<bool, String> {
+fn recover_pending(project: &dyn ModTarget) -> Result<bool, String> {
     let pending: Option<PendingTransaction> = read_json(&pending_path(project))?;
     let Some(pending) = pending else {
         return Ok(false);
@@ -1188,7 +1264,7 @@ fn recover_pending(project: &Project) -> Result<bool, String> {
 }
 
 /// Loads installed mods and resolves any interrupted transaction first.
-pub(crate) fn load_mods(project: &Project) -> Result<LoadedMods, String> {
+pub(crate) fn load_mods(project: &dyn ModTarget) -> Result<LoadedMods, String> {
     let recovered = recover_pending(project)?;
     let state = load_state_raw(project)?;
     Ok(LoadedMods {
@@ -1219,7 +1295,6 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use tempfile::tempdir;
-    use vice_core::Game;
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     fn package_file(dir: &Path, name: &str, files: &[(&str, &[u8])], assembly: &str) -> PathBuf {
@@ -1380,6 +1455,63 @@ mod tests {
                 .unwrap_err()
                 .contains("targets GTA V")
         );
+    }
+
+    #[test]
+    fn folder_target_installs_and_removes_without_a_project() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("game");
+        fs::create_dir_all(root.join("common")).unwrap();
+        fs::write(root.join("common/replaced.bin"), b"old").unwrap();
+        fs::write(root.join("common/old.bin"), b"remove me").unwrap();
+        let folder = ModFolder::new(root.clone()).unwrap();
+        let path = package_file(
+            temp.path(),
+            "mod.oiv",
+            &[
+                ("content/new.dat", b"new file"),
+                ("content/replaced.bin", b"new replacement"),
+            ],
+            &assembly(
+                r#"<add source="content/new.dat" destination="common/new.dat"/>
+                   <replace source="content/replaced.bin" destination="common/replaced.bin"/>
+                   <delete destination="common/old.bin"/>"#,
+            ),
+        );
+        let package = oiv::read_package(&path).unwrap();
+        let summary = preview(&folder, &package, &[]).unwrap();
+        assert_eq!(
+            (summary.added, summary.replaced, summary.deleted),
+            (1, 1, 1)
+        );
+        let mut progress = |_done: usize, _total: usize| {};
+        let installed = install(&folder, &package, &CancelToken::default(), &mut progress).unwrap();
+        assert_eq!(fs::read(root.join("common/new.dat")).unwrap(), b"new file");
+        assert_eq!(
+            fs::read(root.join("common/replaced.bin")).unwrap(),
+            b"new replacement"
+        );
+        assert!(!root.join("common/old.bin").exists());
+        assert_eq!(load_mods(&folder).unwrap().mods.len(), 1);
+
+        let manifest = package_file(
+            temp.path(),
+            "manifest.oiv",
+            &[("s", b"x")],
+            &assembly(r#"<add source="s" destination="fake.vicepf"/>"#),
+        );
+        let manifest = oiv::read_package(&manifest).unwrap();
+        assert!(
+            preview(&folder, &manifest, &[])
+                .unwrap_err()
+                .contains("manifest")
+        );
+
+        remove(&folder, &installed.id).unwrap();
+        assert_eq!(fs::read(root.join("common/replaced.bin")).unwrap(), b"old");
+        assert_eq!(fs::read(root.join("common/old.bin")).unwrap(), b"remove me");
+        assert!(!root.join("common/new.dat").exists());
+        assert!(load_mods(&folder).unwrap().mods.is_empty());
     }
 
     #[test]
