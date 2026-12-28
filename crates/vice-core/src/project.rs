@@ -182,6 +182,11 @@ pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
+/// Whether one path component is a safe regular filename on this platform.
+pub fn is_valid_entry_name(name: &std::ffi::OsStr) -> bool {
+    crate::text::platform::check_name(name).is_ok()
+}
+
 /// A path-aware link check. Cloud placeholders and WOF-compressed files are
 /// reparse points that carry data, not redirects, so they stay regular files.
 pub fn is_link_path(path: &Path, metadata: &fs::Metadata) -> bool {

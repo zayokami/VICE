@@ -176,6 +176,13 @@ pub(crate) fn read_package(path: &Path) -> Result<OivPackage, String> {
         if normalized.is_empty() || normalized.starts_with('/') {
             return Err("the package contains an invalid entry name".to_owned());
         }
+        if entry.encrypted() {
+            return Err(if normalized.eq_ignore_ascii_case("assembly.xml") {
+                "the package assembly.xml is encrypted".to_owned()
+            } else {
+                "the package contains an encrypted entry".to_owned()
+            });
+        }
         if normalized.eq_ignore_ascii_case("assembly.xml") && entry.is_file() {
             if assembly_index.is_some() {
                 return Err("the package contains more than one assembly.xml".to_owned());
@@ -377,6 +384,19 @@ pub(crate) fn extract_source(
     let mut entry = archive
         .by_index(source.entry_index)
         .map_err(|error| format!("could not read package entry: {error}"))?;
+    if entry.is_symlink() || !entry.is_file() {
+        return Err(format!(
+            "package source is not a file: {}",
+            source.entry_name
+        ));
+    }
+    let entry_name = entry
+        .name()
+        .map_err(|error| format!("could not read package entry name: {error}"))?
+        .replace('\\', "/");
+    if entry_name != source.entry_name {
+        return Err("the package changed while installing".to_owned());
+    }
     if entry.encrypted() {
         return Err(format!(
             "package source is encrypted: {}",
@@ -465,13 +485,21 @@ fn normalize_destination(raw: &str) -> Result<String, String> {
             .unwrap_or(part)
             .trim()
             .to_ascii_uppercase();
-        if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ((base.starts_with("COM") || base.starts_with("LPT"))
-                && base.len() == 4
-                && base.as_bytes()[3].is_ascii_digit()
-                && base.as_bytes()[3] != b'0')
-        {
+        let reserved = matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || base
+            .strip_prefix("COM")
+            .or_else(|| base.strip_prefix("LPT"))
+            .is_some_and(|port| {
+                (port.len() == 1 && port.as_bytes()[0].is_ascii_digit())
+                    || matches!(port, "¹" | "²" | "³")
+            });
+        if reserved {
             return Err(format!("package destination uses a reserved name: {raw}"));
+        }
+        if !vice_core::is_valid_entry_name(std::ffi::OsStr::new(part)) {
+            return Err(format!("package destination is invalid: {raw}"));
         }
         parts.push(part);
     }
@@ -580,6 +608,30 @@ mod tests {
             ),
             (
                 r#"<package version="4.0" target="Five"><content>
+                    <add source="a" destination="common/CONIN$"/>
+                </content></package>"#,
+                "reserved name",
+            ),
+            (
+                r#"<package version="4.0" target="Five"><content>
+                    <add source="a" destination="common/COM0"/>
+                </content></package>"#,
+                "reserved name",
+            ),
+            (
+                r#"<package version="4.0" target="Five"><content>
+                    <add source="a" destination="common/LPT¹"/>
+                </content></package>"#,
+                "reserved name",
+            ),
+            (
+                r#"<package version="4.0" target="Five"><content>
+                    <add source="a" destination="common/a."/>
+                </content></package>"#,
+                "destination is invalid",
+            ),
+            (
+                r#"<package version="4.0" target="Five"><content>
                     <add source="missing" destination="common/a"/>
                 </content></package>"#,
                 "missing source file",
@@ -644,5 +696,21 @@ mod tests {
         let digest = extract_source(&package, source, &mut out, &CancelToken::default()).unwrap();
         assert_eq!(out, b"payload");
         assert_eq!(digest, hex(&Sha256::digest(b"payload")));
+    }
+
+    #[test]
+    fn extraction_refuses_an_archive_swapped_after_parsing() {
+        let assembly = r#"<package version="4.0" target="Five"><content>
+            <add source="content/source.dat" destination="common/a.dat"/>
+        </content></package>"#;
+        let original = package_zip(&[("content/source.dat", b"payload")], assembly);
+        let (_directory, path) = temp_package(&original);
+        let package = read_package(&path).unwrap();
+        let source = package.operations[0].source.as_ref().unwrap();
+        let replacement = package_zip(&[("content/other.dat", b"payload")], assembly);
+        std::fs::write(&path, replacement).unwrap();
+        let error =
+            extract_source(&package, source, &mut Vec::new(), &CancelToken::default()).unwrap_err();
+        assert!(error.contains("changed while installing"), "{error}");
     }
 }

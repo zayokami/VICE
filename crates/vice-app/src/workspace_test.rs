@@ -6709,6 +6709,196 @@ fn mods_tab_installs_into_a_chosen_folder_without_a_project(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn command_palette_opens_mods_without_a_project(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("command-palette-open", cx);
+        window.render_frame(cx);
+    });
+    assert!(cx.read(|cx| shell.read(cx).command_palette.is_some()));
+    view.update(|window, cx| {
+        window.input("mod", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.page == Page::Mods);
+        assert!(shell.command_palette.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn dropping_an_oiv_without_a_project_prompts_for_a_folder(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, InputEvent as _};
+    let temp = tempdir().unwrap();
+    let target = temp.path().join("game");
+    fs::create_dir_all(target.join("common")).unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("Mods", cx);
+        window.render_frame(cx);
+    });
+    let package = write_oiv(
+        temp.path(),
+        "drop.oiv",
+        &[("s", b"data")],
+        r#"<add source="s" destination="common/drop.dat"/>"#,
+    );
+    let position = point(px(300.), px(300.));
+    view.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths([package].into_iter().collect()),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    });
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.mod_review.is_some());
+        assert_eq!(
+            shell.prefs.mods_directory.as_deref(),
+            Some(target.as_path())
+        );
+    });
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.cancel_mod_review(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!target.join("common/drop.dat").exists());
+}
+
+#[gpui_kit::test]
+fn reload_mods_is_ignored_while_a_mod_job_is_running(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+    fs::create_dir_all(project.root.join("common")).unwrap();
+    fs::write(project.root.join("common/replaced.bin"), b"old").unwrap();
+    let package = write_oiv(
+        temp.path(),
+        "mod.oiv",
+        &[("s", b"new")],
+        r#"<replace source="s" destination="common/replaced.bin"/>"#,
+    );
+    let parsed = crate::oiv::read_package(&package).unwrap();
+    let mut progress = |_done: usize, _total: usize| {};
+    crate::mods::install(
+        &project,
+        &parsed,
+        &crate::scheduler::CancelToken::default(),
+        &mut progress,
+    )
+    .unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("Mods", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(cx.read(|cx| shell.read(cx).mods.len()), 1);
+    cx.update(|cx| {
+        shell.update(cx, |shell, _| {
+            shell.mods_busy = Some(crate::shell::ModsBusy {
+                action: crate::shell::ModsBusyKind::Reading,
+                name: "in flight".into(),
+            });
+        });
+    });
+    fs::remove_file(project.root.join(".vice/mods/state.json")).unwrap();
+    cx.update(|cx| shell.update(cx, |shell, cx| shell.reload_mods(cx)));
+    assert_eq!(cx.read(|cx| shell.read(cx).mods.len()), 1);
+    cx.update(|cx| {
+        shell.update(cx, |shell, cx| {
+            shell.mods_busy = None;
+            shell.reload_mods(cx);
+        });
+    });
+    assert!(cx.read(|cx| shell.read(cx).mods.is_empty()));
+}
+
+#[gpui_kit::test]
+fn closing_a_project_returns_to_the_persisted_mod_folder(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let target = temp.path().join("game");
+    fs::create_dir_all(target.join("common")).unwrap();
+    fs::write(target.join("common/replaced.bin"), b"old").unwrap();
+    let package = write_oiv(
+        temp.path(),
+        "mod.oiv",
+        &[("s", b"new")],
+        r#"<replace source="s" destination="common/replaced.bin"/>"#,
+    );
+    let folder = crate::mods::ModFolder::new(target.clone()).unwrap();
+    let parsed = crate::oiv::read_package(&package).unwrap();
+    let mut progress = |_done: usize, _total: usize| {};
+    crate::mods::install(
+        &folder,
+        &parsed,
+        &crate::scheduler::CancelToken::default(),
+        &mut progress,
+    )
+    .unwrap();
+    let (handle, shell) = open_shell(cx, temp.path());
+    cx.update(|cx| {
+        shell.update(cx, |shell, _| {
+            shell.prefs.mods_directory = Some(target.clone());
+        });
+    });
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("Mods", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(cx.read(|cx| shell.read(cx).mods.len()), 1);
+
+    let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load(project.manifest_path.clone(), None, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.mods_target_root(), Some(project.root.clone()));
+        assert!(shell.mods.is_empty());
+    });
+    cx.update(|cx| shell.update(cx, |shell, cx| shell.close(cx)));
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(
+            shell.mods_target_root(),
+            Some(std::path::absolute(&target).unwrap())
+        );
+        assert_eq!(shell.mods.len(), 1);
+    });
+}
+
+#[gpui_kit::test]
 fn mods_review_escape_cancels_and_opens_the_next_package(cx: &mut TestAppContext) {
     let temp = tempdir().unwrap();
     let project = Project::create_for_game(&temp.path().join("demo"), Game::GtaIv).unwrap();

@@ -9,7 +9,8 @@ mod text;
 pub use asset::AssetRange;
 pub use problem::Problem;
 pub use project::{
-    Entry, EntryKind, Game, MANIFEST, Project, ProjectWalk, VicepfView, is_link_path, with_vicepf,
+    Entry, EntryKind, Game, MANIFEST, Project, ProjectWalk, VicepfView, is_link_path,
+    is_valid_entry_name, with_vicepf,
 };
 pub use resource::{
     RDR5_HEADER_BYTES, RSC5_HEADER_BYTES, RSC5_MAGIC, RSC7_HEADER_BYTES, RSC7_MAGIC, RSC8_MAGIC,

@@ -277,6 +277,14 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hex(&hasher.finalize()))
 }
 
+fn matches_sha256(path: &Path, expected: Option<&String>) -> bool {
+    expected.is_some_and(|expected| {
+        sha256_file(path)
+            .map(|actual| actual.eq_ignore_ascii_case(expected))
+            .unwrap_or(false)
+    })
+}
+
 /// Ensures a project folder exists without following links. Used for the
 /// hidden `.vice` store and for destination parents.
 fn ensure_folder(project: &dyn ModTarget, relative: &Path) -> Result<(), String> {
@@ -333,6 +341,12 @@ fn existing_destination(
         let Component::Normal(name) = component else {
             return Err("the destination path is invalid".to_owned());
         };
+        if !vice_core::is_valid_entry_name(name) || name.to_string_lossy().contains('\\') {
+            return Err(format!(
+                "the destination path is invalid: {}",
+                slash_path(relative)
+            ));
+        }
         parts.push(name.to_owned());
     }
     if parts.is_empty() {
@@ -379,15 +393,24 @@ fn validate_destination_path(project: &dyn ModTarget, relative: &Path) -> Result
 }
 
 fn safe_mods_path(relative: &str) -> Result<PathBuf, String> {
-    let mut out = PathBuf::new();
-    for part in relative.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err("the mod store path is invalid".to_owned());
-        }
-        out.push(part);
-    }
-    if out.as_os_str().is_empty() {
+    if relative.is_empty() {
         return Err("the mod store path is empty".to_owned());
+    }
+    if relative.contains(['\\', ':']) {
+        return Err("the mod store path is invalid".to_owned());
+    }
+    let parts: Vec<&str> = relative.split('/').collect();
+    if parts.len() < 2
+        || !matches!(parts[0], "staging" | "backups" | "transactions")
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == ".." || part.contains('\0'))
+    {
+        return Err("the mod store path is invalid".to_owned());
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part);
     }
     Ok(out)
 }
@@ -425,6 +448,10 @@ fn write_json_atomic<T: Serialize>(
         .map_err(|error| error.to_string())?;
     if let Some(backup) = backup
         && path.is_file()
+        && fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some()
     {
         let _ = fs::copy(path, backup);
     }
@@ -472,7 +499,7 @@ fn remove_pending(project: &dyn ModTarget) -> Result<(), String> {
 
 fn remove_regular_file(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || vice_core::is_link_path(path, &metadata) {
         return Err(format!("not a regular file: {}", path.display()));
     }
     fs::remove_file(path).map_err(|error| error.to_string())
@@ -482,7 +509,7 @@ fn remove_store_dir(project: &dyn ModTarget, relative: &str) -> Result<(), Strin
     let path = mods_file(project, relative)?;
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
-            if !meta.is_dir() || meta.file_type().is_symlink() {
+            if !meta.is_dir() || vice_core::is_link_path(&path, &meta) {
                 return Err(format!("invalid mod store folder: {}", path.display()));
             }
             fs::remove_dir_all(&path).map_err(|error| error.to_string())
@@ -490,6 +517,13 @@ fn remove_store_dir(project: &dyn ModTarget, relative: &str) -> Result<(), Strin
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn verify_package_unchanged(package: &OivPackage) -> Result<(), String> {
+    if oiv::sha256_file(&package.path)? != package.sha256 {
+        return Err("the package changed since it was reviewed; drop it again".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_package_target(project: &dyn ModTarget, package: &OivPackage) -> Result<(), String> {
@@ -634,13 +668,10 @@ pub(crate) fn install(
     if !preview.has_changes() {
         return Err("the package contains no file changes".to_owned());
     }
-    if oiv::sha256_file(&package.path)? != package.sha256 {
-        return Err("the package changed since it was reviewed; drop it again".to_owned());
-    }
+    verify_package_unchanged(package)?;
     let mod_id = uuid::Uuid::new_v4().to_string();
     ensure_mods_dirs(project, Some(&format!("staging/{mod_id}")))?;
     ensure_mods_dirs(project, Some(&format!("backups/{mod_id}")))?;
-    ensure_mods_dirs(project, Some(&format!("transactions/{mod_id}")))?;
     let cleanup = |project: &dyn ModTarget| {
         let _ = cleanup_install_store(project, &mod_id, true);
     };
@@ -732,6 +763,10 @@ pub(crate) fn install(
         progress(index + 1, total);
     }
 
+    if let Err(error) = verify_package_unchanged(package) {
+        cleanup(project);
+        return Err(error);
+    }
     let pending = PendingTransaction {
         version: PENDING_VERSION,
         kind: TransactionKind::Install,
@@ -877,11 +912,20 @@ fn rollback_install(
                 }
             };
             if fs::symlink_metadata(&backup).is_ok() {
-                if fs::symlink_metadata(&dest).is_ok()
-                    && let Err(error) = remove_regular_file(&dest)
-                {
-                    errors.push(error);
-                    continue;
+                if fs::symlink_metadata(&dest).is_ok() {
+                    let ours =
+                        op.place_from.is_some() && matches_sha256(&dest, op.place_sha256.as_ref());
+                    if !ours {
+                        errors.push(format!(
+                            "refusing to overwrite a file changed during rollback: {}",
+                            slash_path(&relative)
+                        ));
+                        continue;
+                    }
+                    if let Err(error) = remove_regular_file(&dest) {
+                        errors.push(error);
+                        continue;
+                    }
                 }
                 if let Err(error) = ensure_folder(
                     project,
@@ -906,12 +950,7 @@ fn rollback_install(
                 }
             };
             if fs::symlink_metadata(&staged).is_err() && fs::symlink_metadata(&dest).is_ok() {
-                let matches = op.place_sha256.as_ref().is_some_and(|expected| {
-                    sha256_file(&dest)
-                        .map(|actual| actual.eq_ignore_ascii_case(expected))
-                        .unwrap_or(false)
-                });
-                if matches {
+                if matches_sha256(&dest, op.place_sha256.as_ref()) {
                     if let Err(error) = remove_regular_file(&dest) {
                         errors.push(error);
                     }
@@ -968,10 +1007,11 @@ fn rollback_remove(project: &dyn ModTarget, mod_id: &str, ops: &[PendingOp]) -> 
         match (&backup, &txn) {
             (None, Some(txn)) => {
                 if fs::symlink_metadata(txn).is_ok() {
-                    if fs::symlink_metadata(&dest).is_ok()
-                        && let Err(error) = remove_regular_file(&dest)
-                    {
-                        errors.push(error);
+                    if fs::symlink_metadata(&dest).is_ok() {
+                        errors.push(format!(
+                            "refusing to overwrite a file created during rollback: {}",
+                            slash_path(&relative)
+                        ));
                         continue;
                     }
                     if let Err(error) = fs::rename(txn, &dest) {
@@ -981,10 +1021,11 @@ fn rollback_remove(project: &dyn ModTarget, mod_id: &str, ops: &[PendingOp]) -> 
             }
             (Some(backup), Some(txn)) => {
                 if fs::symlink_metadata(backup).is_ok() && fs::symlink_metadata(txn).is_ok() {
-                    if fs::symlink_metadata(&dest).is_ok()
-                        && let Err(error) = remove_regular_file(&dest)
-                    {
-                        errors.push(error);
+                    if fs::symlink_metadata(&dest).is_ok() {
+                        errors.push(format!(
+                            "refusing to overwrite a file created during rollback: {}",
+                            slash_path(&relative)
+                        ));
                         continue;
                     }
                     if let Err(error) = fs::rename(txn, &dest) {
@@ -995,6 +1036,13 @@ fn rollback_remove(project: &dyn ModTarget, mod_id: &str, ops: &[PendingOp]) -> 
                     if fs::symlink_metadata(&dest).is_err() {
                         errors.push(format!(
                             "restored file is missing during rollback: {}",
+                            slash_path(&relative)
+                        ));
+                        continue;
+                    }
+                    if !matches_sha256(&dest, op.place_sha256.as_ref()) {
+                        errors.push(format!(
+                            "refusing to overwrite a file changed during rollback: {}",
                             slash_path(&relative)
                         ));
                         continue;
@@ -1016,6 +1064,13 @@ fn rollback_remove(project: &dyn ModTarget, mod_id: &str, ops: &[PendingOp]) -> 
             }
             (Some(backup), None) => {
                 if fs::symlink_metadata(backup).is_err() && fs::symlink_metadata(&dest).is_ok() {
+                    if !matches_sha256(&dest, op.place_sha256.as_ref()) {
+                        errors.push(format!(
+                            "refusing to overwrite a file changed during rollback: {}",
+                            slash_path(&relative)
+                        ));
+                        continue;
+                    }
                     if let Some(parent) = backup.parent()
                         && let Err(error) = fs::create_dir_all(parent)
                     {
@@ -1066,7 +1121,6 @@ pub(crate) fn remove(project: &dyn ModTarget, mod_id: &str) -> Result<InstalledM
             }
         }
     }
-    ensure_mods_dirs(project, Some(&format!("transactions/{mod_id}")))?;
     let mut pending_ops = Vec::with_capacity(installed.operations.len());
     for (op_index, operation) in installed.operations.iter().enumerate() {
         let relative = relative_from_slash(&operation.path);
@@ -1176,6 +1230,7 @@ pub(crate) fn remove(project: &dyn ModTarget, mod_id: &str) -> Result<InstalledM
             }
         }
     }
+    ensure_mods_dirs(project, None)?;
     let pending = PendingTransaction {
         version: PENDING_VERSION,
         kind: TransactionKind::Remove,
@@ -1263,9 +1318,25 @@ fn recover_pending(project: &dyn ModTarget) -> Result<bool, String> {
     Ok(true)
 }
 
+fn cleanup_orphan_stores(project: &dyn ModTarget) {
+    for folder in ["staging", "transactions"] {
+        let directory = mods_root(project).join(folder);
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let _ = remove_store_dir(project, &format!("{folder}/{name}"));
+        }
+    }
+}
+
 /// Loads installed mods and resolves any interrupted transaction first.
 pub(crate) fn load_mods(project: &dyn ModTarget) -> Result<LoadedMods, String> {
     let recovered = recover_pending(project)?;
+    cleanup_orphan_stores(project);
     let state = load_state_raw(project)?;
     Ok(LoadedMods {
         mods: state.mods,
@@ -1402,6 +1473,12 @@ mod tests {
                 .unwrap_err()
                 .contains("changed after install")
         );
+        assert!(
+            !mods_root(&project)
+                .join(format!("transactions/{}", installed.id))
+                .exists()
+        );
+        assert!(!pending_path(&project).exists());
         fs::write(project.root.join("common/new.dat"), b"one").unwrap();
 
         let second = package_file(
@@ -1536,8 +1613,8 @@ mod tests {
                     destination: "common/data/replaced.bin".into(),
                     place_from: Some("staging/mod-1/0".into()),
                     displace_to: Some("backups/mod-1/0".into()),
-                    place_sha256: None,
-                    place_bytes: None,
+                    place_sha256: Some(hex(&Sha256::digest(b"partial"))),
+                    place_bytes: Some(7),
                     previous_sha256: None,
                     previous_bytes: None,
                 }],
@@ -1619,8 +1696,8 @@ mod tests {
                     destination: "common/data/replaced.bin".into(),
                     place_from: Some(installed.operations[0].backup.clone().unwrap()),
                     displace_to: Some(format!("transactions/{}/0", installed.id)),
-                    place_sha256: None,
-                    place_bytes: None,
+                    place_sha256: Some(hex(&Sha256::digest(b"old"))),
+                    place_bytes: Some(3),
                     previous_sha256: None,
                     previous_bytes: None,
                 }],
@@ -1634,5 +1711,289 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"new");
         assert_eq!(fs::read(&backup).unwrap(), b"old");
         assert!(!txn.exists());
+    }
+
+    #[test]
+    fn failed_staging_cleans_stores_and_leaves_no_transaction_folder() {
+        let (temp, project) = test_project();
+        let path = package_file(
+            temp.path(),
+            "mod.oiv",
+            &[("s", b"payload")],
+            &assembly(r#"<add source="s" destination="common/new.dat"/>"#),
+        );
+        let mut package = oiv::read_package(&path).unwrap();
+        package.operations[0].source.as_mut().unwrap().size = 999;
+        let error =
+            install(&project, &package, &CancelToken::default(), &mut |_, _| {}).unwrap_err();
+        assert!(error.contains("changed while installing"), "{error}");
+        assert!(!project.root.join("common/new.dat").exists());
+        for folder in ["staging", "backups", "transactions"] {
+            let directory = mods_root(&project).join(folder);
+            if directory.exists() {
+                assert_eq!(
+                    fs::read_dir(&directory).unwrap().count(),
+                    0,
+                    "{folder} should be empty after cleanup"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn install_refuses_a_package_changed_after_review() {
+        let (temp, project) = test_project();
+        let path = package_file(
+            temp.path(),
+            "mod.oiv",
+            &[("s", b"payload")],
+            &assembly(r#"<add source="s" destination="common/new.dat"/>"#),
+        );
+        let package = oiv::read_package(&path).unwrap();
+        fs::write(&path, b"replaced after review").unwrap();
+        let error =
+            install(&project, &package, &CancelToken::default(), &mut |_, _| {}).unwrap_err();
+        assert!(error.contains("changed since it was reviewed"), "{error}");
+        assert!(!project.root.join("common/new.dat").exists());
+        assert!(!mods_root(&project).exists());
+    }
+
+    #[test]
+    fn corrupt_primary_state_does_not_destroy_the_valid_backup() {
+        let (temp, project) = test_project();
+        let first = package_file(
+            temp.path(),
+            "first.oiv",
+            &[("a", b"one")],
+            &assembly(r#"<add source="a" destination="common/first.dat"/>"#),
+        );
+        let second = package_file(
+            temp.path(),
+            "second.oiv",
+            &[("b", b"two")],
+            &assembly(r#"<add source="b" destination="common/second.dat"/>"#),
+        );
+        let third = package_file(
+            temp.path(),
+            "third.oiv",
+            &[("c", b"three")],
+            &assembly(r#"<add source="c" destination="common/third.dat"/>"#),
+        );
+        let mut progress = |_done: usize, _total: usize| {};
+        install(
+            &project,
+            &oiv::read_package(&first).unwrap(),
+            &CancelToken::default(),
+            &mut progress,
+        )
+        .unwrap();
+        install(
+            &project,
+            &oiv::read_package(&second).unwrap(),
+            &CancelToken::default(),
+            &mut progress,
+        )
+        .unwrap();
+        fs::write(state_path(&project), b"{not json").unwrap();
+        let loaded = load_mods(&project).unwrap();
+        assert_eq!(loaded.mods.len(), 1);
+        assert_eq!(loaded.mods[0].operations[0].path, "common/first.dat");
+
+        install(
+            &project,
+            &oiv::read_package(&third).unwrap(),
+            &CancelToken::default(),
+            &mut progress,
+        )
+        .unwrap();
+        let backup = read_json::<ModsState>(&state_backup_path(&project))
+            .unwrap()
+            .expect("the previous valid state backup");
+        assert_eq!(backup.mods.len(), 1);
+        assert_eq!(backup.mods[0].operations[0].path, "common/first.dat");
+        fs::write(state_path(&project), b"{still broken").unwrap();
+        let loaded = load_mods(&project).unwrap();
+        assert_eq!(loaded.mods.len(), 1);
+        assert_eq!(loaded.mods[0].operations[0].path, "common/first.dat");
+    }
+
+    #[test]
+    fn load_cleans_orphan_staging_and_transaction_folders() {
+        let (_temp, project) = test_project();
+        let staging = mods_root(&project).join("staging/orphan/crash.bin");
+        let transaction = mods_root(&project).join("transactions/orphan/0");
+        fs::create_dir_all(staging.parent().unwrap()).unwrap();
+        fs::create_dir_all(transaction.parent().unwrap()).unwrap();
+        fs::write(&staging, b"partial").unwrap();
+        fs::write(&transaction, b"partial").unwrap();
+        let loaded = load_mods(&project).unwrap();
+        assert!(loaded.mods.is_empty());
+        assert!(!staging.parent().unwrap().exists());
+        assert!(!transaction.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn tampered_store_paths_cannot_escape_the_mod_folder() {
+        let (temp, project) = test_project();
+        assert!(safe_mods_path("..\\outside").is_err());
+        assert!(safe_mods_path("C:/outside").is_err());
+        assert!(safe_mods_path("staging/../outside").is_err());
+        assert!(safe_mods_path("state.json").is_err());
+        assert!(safe_mods_path("backups").is_err());
+        assert!(safe_mods_path("pending.json").is_err());
+        let path = package_file(
+            temp.path(),
+            "mod.oiv",
+            &[("s", b"new")],
+            &assembly(r#"<replace source="s" destination="common/data/replaced.bin"/>"#),
+        );
+        let mut progress = |_done: usize, _total: usize| {};
+        let installed = install(
+            &project,
+            &oiv::read_package(&path).unwrap(),
+            &CancelToken::default(),
+            &mut progress,
+        )
+        .unwrap();
+        let outside = project.root.join("outside.bin");
+        fs::write(&outside, b"outside").unwrap();
+        for tampered in ["..\\..\\outside.bin", "state.json", "backups"] {
+            let mut state = read_json::<ModsState>(&state_path(&project))
+                .unwrap()
+                .unwrap();
+            state.mods[0].operations[0].backup = Some(tampered.into());
+            write_json_atomic(&state_path(&project), &state, None).unwrap();
+            let error = remove(&project, &installed.id).unwrap_err();
+            assert!(error.contains("mod store path is invalid"), "{error}");
+        }
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert_eq!(
+            fs::read(project.root.join("common/data/replaced.bin")).unwrap(),
+            b"new"
+        );
+        assert!(!pending_path(&project).exists());
+    }
+
+    #[test]
+    fn recovery_refuses_to_overwrite_a_file_changed_after_a_crash() {
+        let (_temp, project) = test_project();
+        let original = project.root.join("common/data/replaced.bin");
+        let backup = mods_root(&project).join("backups/mod-1/0");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::rename(&original, &backup).unwrap();
+        fs::write(&original, b"manual edit").unwrap();
+        write_json_atomic(
+            &pending_path(&project),
+            &PendingTransaction {
+                version: PENDING_VERSION,
+                kind: TransactionKind::Install,
+                mod_id: "mod-1".into(),
+                mod_name: "Test Mod".into(),
+                ops: vec![PendingOp {
+                    destination: "common/data/replaced.bin".into(),
+                    place_from: Some("staging/mod-1/0".into()),
+                    displace_to: Some("backups/mod-1/0".into()),
+                    place_sha256: Some(hex(&Sha256::digest(b"staged"))),
+                    place_bytes: Some(6),
+                    previous_sha256: Some(hex(&Sha256::digest(b"old"))),
+                    previous_bytes: Some(3),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let error = load_mods(&project).unwrap_err();
+        assert!(error.contains("changed during rollback"), "{error}");
+        assert_eq!(fs::read(&original).unwrap(), b"manual edit");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+        assert!(pending_path(&project).exists());
+    }
+
+    #[test]
+    fn recovery_refuses_to_remove_a_recreated_deleted_file() {
+        let (_temp, project) = test_project();
+        let original = project.root.join("common/old.bin");
+        let backup = mods_root(&project).join("backups/mod-1/1");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::rename(&original, &backup).unwrap();
+        fs::write(&original, b"recreated").unwrap();
+        write_json_atomic(
+            &pending_path(&project),
+            &PendingTransaction {
+                version: PENDING_VERSION,
+                kind: TransactionKind::Install,
+                mod_id: "mod-1".into(),
+                mod_name: "Test Mod".into(),
+                ops: vec![PendingOp {
+                    destination: "common/old.bin".into(),
+                    place_from: None,
+                    displace_to: Some("backups/mod-1/1".into()),
+                    place_sha256: None,
+                    place_bytes: None,
+                    previous_sha256: Some(hex(&Sha256::digest(b"remove me"))),
+                    previous_bytes: Some(9),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let error = load_mods(&project).unwrap_err();
+        assert!(error.contains("changed during rollback"), "{error}");
+        assert_eq!(fs::read(&original).unwrap(), b"recreated");
+        assert_eq!(fs::read(&backup).unwrap(), b"remove me");
+        assert!(pending_path(&project).exists());
+    }
+
+    #[test]
+    fn recovery_of_remove_refuses_a_file_changed_after_a_crash() {
+        let (temp, project) = test_project();
+        let path = package_file(
+            temp.path(),
+            "mod.oiv",
+            &[("s", b"new")],
+            &assembly(r#"<replace source="s" destination="common/data/replaced.bin"/>"#),
+        );
+        let mut progress = |_done: usize, _total: usize| {};
+        let installed = install(
+            &project,
+            &oiv::read_package(&path).unwrap(),
+            &CancelToken::default(),
+            &mut progress,
+        )
+        .unwrap();
+        let dest = project.root.join("common/data/replaced.bin");
+        let backup_rel = installed.operations[0].backup.clone().unwrap();
+        let backup = mods_file(&project, &backup_rel).unwrap();
+        let txn_rel = format!("transactions/{}/0", installed.id);
+        let txn = mods_root(&project).join(&txn_rel);
+        fs::create_dir_all(txn.parent().unwrap()).unwrap();
+        fs::rename(&dest, &txn).unwrap();
+        fs::rename(&backup, &dest).unwrap();
+        fs::write(&dest, b"manual edit").unwrap();
+        write_json_atomic(
+            &pending_path(&project),
+            &PendingTransaction {
+                version: PENDING_VERSION,
+                kind: TransactionKind::Remove,
+                mod_id: installed.id.clone(),
+                mod_name: "Test Mod".into(),
+                ops: vec![PendingOp {
+                    destination: "common/data/replaced.bin".into(),
+                    place_from: Some(backup_rel),
+                    displace_to: Some(txn_rel),
+                    place_sha256: Some(hex(&Sha256::digest(b"old"))),
+                    place_bytes: Some(3),
+                    previous_sha256: Some(hex(&Sha256::digest(b"new"))),
+                    previous_bytes: Some(3),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let error = load_mods(&project).unwrap_err();
+        assert!(error.contains("changed during rollback"), "{error}");
+        assert_eq!(fs::read(&dest).unwrap(), b"manual edit");
+        assert_eq!(fs::read(&txn).unwrap(), b"new");
+        assert!(pending_path(&project).exists());
     }
 }

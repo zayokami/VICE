@@ -1570,9 +1570,9 @@ impl CommandId {
             | Self::GoHome
             | Self::GoProjects
             | Self::GoSettings
+            | Self::GoMods
             | Self::ToggleTheme => true,
             Self::GoWorkspace
-            | Self::GoMods
             | Self::CloseProject
             | Self::SearchProject
             | Self::FindConflicts
@@ -1765,7 +1765,7 @@ pub struct Shell {
     pub mod_reading: bool,
     pub mods_busy: Option<ModsBusy>,
     pub mod_drop_active: bool,
-    mod_parse_request: u64,
+    mods_job: u64,
     pub(crate) mod_review_focus: FocusHandle,
     /// Draw the red debug frame and label over the whole window.
     pub ui_debug: bool,
@@ -3260,7 +3260,7 @@ impl Shell {
             mod_reading: false,
             mods_busy: None,
             mod_drop_active: false,
-            mod_parse_request: 0,
+            mods_job: 0,
             mod_review_focus: cx.focus_handle().tab_stop(true),
             ui_debug: false,
             debug_battleye: false,
@@ -4600,7 +4600,10 @@ impl Shell {
         self.mod_reading = false;
         self.mods_busy = None;
         self.mod_drop_active = false;
-        self.mod_parse_request = self.mod_parse_request.wrapping_add(1);
+        self.mods_job = self.mods_job.wrapping_add(1);
+        self.scheduler.cancel_key("mods-parse");
+        self.scheduler.cancel_key("mods-install");
+        self.scheduler.cancel_key("mods-remove");
         self.clear_warrant();
         self.recovery = None;
         self.text_request += 1;
@@ -5492,6 +5495,9 @@ impl Shell {
     }
 
     pub fn reload_mods(&mut self, cx: &mut Context<Self>) {
+        if self.mods_busy.is_some() {
+            return;
+        }
         let target = match self.mod_target_source() {
             Ok(target) => target,
             Err(_) => {
@@ -5646,7 +5652,7 @@ impl Shell {
     }
 
     fn start_next_mod_parse(&mut self, cx: &mut Context<Self>) {
-        if self.mod_reading || self.mod_review.is_some() {
+        if self.mods_busy.is_some() || self.mod_reading || self.mod_review.is_some() {
             return;
         }
         let Some(path) = self.mod_queue.pop_front() else {
@@ -5671,8 +5677,8 @@ impl Shell {
             action: ModsBusyKind::Reading,
             name,
         });
-        self.mod_parse_request = self.mod_parse_request.wrapping_add(1);
-        let request = self.mod_parse_request;
+        self.mods_job = self.mods_job.wrapping_add(1);
+        let request = self.mods_job;
         let scheduler = self.scheduler.clone();
         let job_path = path.clone();
         cx.spawn(async move |this, cx| {
@@ -5686,7 +5692,7 @@ impl Shell {
             );
             let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
             let _ = this.update_in(cx, |shell, window, cx| {
-                if shell.mod_parse_request != request {
+                if shell.mods_job != request {
                     return;
                 }
                 shell.mod_reading = false;
@@ -5744,6 +5750,8 @@ impl Shell {
         let package = review.preview.package;
         let name = package.metadata.name.clone();
         let target_root = target.root();
+        self.mods_job = self.mods_job.wrapping_add(1);
+        let job = self.mods_job;
         self.mods_busy = Some(ModsBusy {
             action: ModsBusyKind::Installing,
             name: name.clone(),
@@ -5758,8 +5766,12 @@ impl Shell {
                 });
             let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
             let _ = this.update_in(cx, |shell, window, cx| {
-                if shell.mods_target_root().as_deref() != Some(target_root.as_path()) {
-                    shell.mods_busy = None;
+                if shell.mods_target_root().as_deref() != Some(target_root.as_path())
+                    || shell.mods_job != job
+                {
+                    if shell.mods_job == job {
+                        shell.mods_busy = None;
+                    }
                     cx.notify();
                     return;
                 }
@@ -5828,6 +5840,8 @@ impl Shell {
         }
         let name = self.mods[index].name.clone();
         let target_root = target.root();
+        self.mods_job = self.mods_job.wrapping_add(1);
+        let job = self.mods_job;
         self.mods_busy = Some(ModsBusy {
             action: ModsBusyKind::Removing,
             name: name.clone(),
@@ -5842,8 +5856,12 @@ impl Shell {
                 });
             let result = task.await.unwrap_or_else(|_| Err("cancelled".to_owned()));
             let _ = this.update_in(cx, |shell, _window, cx| {
-                if shell.mods_target_root().as_deref() != Some(target_root.as_path()) {
-                    shell.mods_busy = None;
+                if shell.mods_target_root().as_deref() != Some(target_root.as_path())
+                    || shell.mods_job != job
+                {
+                    if shell.mods_job == job {
+                        shell.mods_busy = None;
+                    }
                     cx.notify();
                     return;
                 }

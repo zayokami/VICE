@@ -3946,7 +3946,8 @@ impl Shell {
                         })
                         .small()
                         .h(px(size::BUTTON))
-                        .px(px(8.)),
+                        .px(px(8.))
+                        .disabled(busy.is_some()),
                     ),
             );
         } else if self.mods.is_empty() {
@@ -4170,11 +4171,15 @@ impl Shell {
         .h(px(size::BUTTON))
         .px(px(10.))
         .disabled(locked || busy || conflict.is_some());
-        let time = chrono::DateTime::<chrono::Local>::from(
-            std::time::UNIX_EPOCH + std::time::Duration::from_secs(installed.installed_unix),
-        )
-        .format("%Y-%m-%d %H:%M")
-        .to_string();
+        let time = i64::try_from(installed.installed_unix)
+            .ok()
+            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+            .map(|utc| {
+                utc.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "—".to_owned());
         let mut meta = Vec::new();
         if !installed.author.is_empty() {
             meta.push(installed.author.clone());
