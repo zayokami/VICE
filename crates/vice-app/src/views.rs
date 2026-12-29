@@ -4517,6 +4517,152 @@ impl Shell {
         )
     }
 
+    fn archive_import_window(
+        &self,
+        ink: Ink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let prompt = self.archive_import.as_ref()?;
+        let viewport = window.viewport_size();
+        let panel_width = (f32::from(viewport.width) - 48.).clamp(340., 520.);
+        let title = tf("rpf.import_title", &[("folder", &prompt.base_path)]);
+        let summary = tf(
+            "rpf.import_summary",
+            &[
+                ("files", &prompt.files.to_string()),
+                ("folders", &prompt.folders.to_string()),
+                ("size", &mod_size(prompt.total_bytes)),
+            ],
+        );
+        let conflicts = tf(
+            "rpf.import_conflicts",
+            &[("count", &prompt.conflicts.to_string())],
+        );
+        Some(
+            div()
+                .id("archive-import-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _, window, cx| shell.cancel_archive_import(window, cx)),
+                )
+                .child(crate::motion::reveal(
+                    "archive-import-window",
+                    div()
+                        .id("archive-import")
+                        .debug_selector(|| "archive-import".into())
+                        .track_focus(&prompt.focus)
+                        .w(px(panel_width))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .bg(ink.panel)
+                        .border_1()
+                        .border_color(ink.line)
+                        .shadow_lg()
+                        .p(px(16.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                shell.cancel_archive_import(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_action(cx.listener(|shell, _: &Escape, window, cx| {
+                            shell.cancel_archive_import(window, cx)
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::FolderPlus)
+                                        .with_size(px(size::ICON))
+                                        .text_color(ink.quiet),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(size::TITLE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                ),
+                        )
+                        .child(div().text_color(ink.text).child(summary))
+                        .child(
+                            div()
+                                .text_size(px(size::META))
+                                .text_color(ink.warning)
+                                .whitespace_normal()
+                                .child(conflicts),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.))
+                                .pt(px(4.))
+                                .child(
+                                    action(
+                                        "archive-import-cancel",
+                                        t("fileops.cancel"),
+                                        cx,
+                                        |shell, window, cx| shell.cancel_archive_import(window, cx),
+                                    )
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .px(px(10.)),
+                                )
+                                .child(
+                                    action(
+                                        "archive-import-skip",
+                                        t("rpf.import_skip"),
+                                        cx,
+                                        |shell, window, cx| {
+                                            shell.confirm_archive_import(window, false, cx)
+                                        },
+                                    )
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .px(px(10.)),
+                                )
+                                .child(
+                                    action(
+                                        "archive-import-replace",
+                                        t("rpf.import_replace"),
+                                        cx,
+                                        |shell, window, cx| {
+                                            shell.confirm_archive_import(window, true, cx)
+                                        },
+                                    )
+                                    .primary()
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .px(px(10.)),
+                                ),
+                        ),
+                    crate::motion::RISE,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn mod_review_row(&self, index: usize, ink: Ink, _cx: &Context<Self>) -> Option<AnyElement> {
         let operation = self.mod_review.as_ref()?.preview.operations.get(index)?;
         let (key, color) = match operation.kind {
@@ -5043,6 +5189,7 @@ impl Render for Shell {
             .child(self.status_bar(ink))
             .children(self.command_palette_window(ink, window, cx))
             .children(self.mod_review_window(ink, window, cx))
+            .children(self.archive_import_window(ink, window, cx))
             .children(self.sponsor_window(ink, window, cx))
             .children(self.unlock_edit_window(ink, window, cx))
             .children(self.about_window(ink, window, cx))

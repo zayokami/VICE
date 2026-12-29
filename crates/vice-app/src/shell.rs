@@ -645,7 +645,327 @@ pub(crate) fn reason_text(reason: &str) -> String {
         "the entry type does not match the replacement" => t("rpf.reason_entry_type"),
         "the conversion failed" => t("texture.reason_failed"),
         "the destination must differ from the source archive" => t("rpf.reason_same_path"),
+        other if other.starts_with("too many files") || other.starts_with("too many folders") => {
+            t("rpf.reason_too_many")
+        }
+        other
+            if other.starts_with("cannot replace a file with a folder")
+                || other.starts_with("cannot replace a folder with a file") =>
+        {
+            t("rpf.reason_import_type")
+        }
+        "the archive changed while importing" => t("rpf.reason_import_changed"),
+        "the selected file changed; try again" => t("rpf.reason_import_file_changed"),
+        other if other.starts_with("links cannot be imported") => t("rpf.reason_import_links"),
+        other
+            if other.starts_with("choose a valid entry path")
+                || other.starts_with("the entry name is not valid UTF-8")
+                || other.starts_with("unsupported local file type") =>
+        {
+            t("rpf.reason_import_invalid")
+        }
+        "IMG3 archives cannot contain folders" => t("rpf.reason_import_img3_folders"),
+        other if other.starts_with("the selection contains duplicate entry") => {
+            t("rpf.reason_import_duplicate")
+        }
+        "the selection is too large" => t("rpf.reason_import_large"),
+        "the folder tree is too deep" => t("rpf.reason_import_too_deep"),
         other => other.to_owned(),
+    }
+}
+
+struct ArchiveImportScan {
+    folders: Vec<String>,
+    files: Vec<ArchiveImportFileInfo>,
+    conflicts: usize,
+    total_bytes: u64,
+}
+
+fn archive_import_file_conflict(
+    archive: &rpf::RpfArchive,
+    base_dir: usize,
+    relative: &str,
+) -> Result<Option<(bool, String)>, String> {
+    let components: Vec<&str> = relative.split('/').collect();
+    let mut parent = base_dir;
+    for component in &components[..components.len().saturating_sub(1)] {
+        let Some(index) = archive.entries.iter().position(|entry| {
+            entry.parent == Some(parent) && entry.name.eq_ignore_ascii_case(component)
+        }) else {
+            return Ok(None);
+        };
+        if !archive.entries[index].is_dir() {
+            return Err(format!("cannot replace a file with a folder: {relative}"));
+        }
+        parent = index;
+    }
+    let Some(name) = components.last() else {
+        return Err("choose a valid entry path".into());
+    };
+    let Some(index) = archive
+        .entries
+        .iter()
+        .position(|entry| entry.parent == Some(parent) && entry.name.eq_ignore_ascii_case(name))
+    else {
+        return Ok(None);
+    };
+    if archive.entries[index].is_dir() {
+        return Err(format!("cannot replace a folder with a file: {relative}"));
+    }
+    Ok(Some((
+        matches!(
+            archive.entries[index].kind,
+            rpf::RpfEntryKind::Resource { .. }
+        ),
+        archive.entries[index].name.clone(),
+    )))
+}
+
+fn validate_archive_import_folder(
+    archive: &rpf::RpfArchive,
+    base_dir: usize,
+    relative: &str,
+) -> Result<(), String> {
+    let mut parent = base_dir;
+    for component in relative.split('/') {
+        let Some(index) = archive.entries.iter().position(|entry| {
+            entry.parent == Some(parent) && entry.name.eq_ignore_ascii_case(component)
+        }) else {
+            return Ok(());
+        };
+        if !archive.entries[index].is_dir() {
+            return Err(format!("cannot replace a file with a folder: {relative}"));
+        }
+        parent = index;
+    }
+    Ok(())
+}
+
+fn collect_archive_import_file(
+    source: &Path,
+    relative: String,
+    size: u64,
+    archive: &rpf::RpfArchive,
+    base_dir: usize,
+    scan: &mut ArchiveImportScan,
+    seen: &mut HashSet<String>,
+) -> Result<(), String> {
+    if scan.files.len() >= MAX_ARCHIVE_IMPORT_FILES {
+        return Err("too many files to import".into());
+    }
+    if size > rpf::MAX_EXTRACT_BYTES {
+        return Err("the file is too large".into());
+    }
+    if scan
+        .total_bytes
+        .checked_add(size)
+        .is_none_or(|total| total > MAX_ARCHIVE_IMPORT_BYTES)
+    {
+        return Err("the selection is too large".into());
+    }
+    if !seen.insert(relative.to_ascii_lowercase()) {
+        return Err(format!(
+            "the selection contains duplicate entry: {relative}"
+        ));
+    }
+    let conflict = archive_import_file_conflict(archive, base_dir, &relative)?;
+    let (existing_resource, existing_name) = match conflict {
+        Some((resource, name)) => {
+            scan.conflicts += 1;
+            (Some(resource), Some(name))
+        }
+        None => (None, None),
+    };
+    scan.total_bytes += size;
+    scan.files.push(ArchiveImportFileInfo {
+        source: source.to_owned(),
+        relative,
+        size,
+        existing_resource,
+        existing_name,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_archive_import_folder(
+    source: &Path,
+    relative: String,
+    archive: &rpf::RpfArchive,
+    base_dir: usize,
+    scan: &mut ArchiveImportScan,
+    seen: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 128 {
+        return Err("the folder tree is too deep".into());
+    }
+    if scan.folders.len() >= MAX_ARCHIVE_IMPORT_FOLDERS {
+        return Err("too many folders to import".into());
+    }
+    if !seen.insert(relative.to_ascii_lowercase()) {
+        return Err(format!(
+            "the selection contains duplicate entry: {relative}"
+        ));
+    }
+    validate_archive_import_folder(archive, base_dir, &relative)?;
+    scan.folders.push(relative.clone());
+    let mut children = Vec::new();
+    for entry in
+        std::fs::read_dir(source).map_err(|error| format!("{}: {error}", source.display()))?
+    {
+        let entry = entry.map_err(|error| format!("{}: {error}", source.display()))?;
+        children.push(entry.path());
+    }
+    children.sort_by_cached_key(|child| {
+        child
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+    });
+    for child in children {
+        let metadata = std::fs::symlink_metadata(&child)
+            .map_err(|error| format!("{}: {error}", child.display()))?;
+        if vice_core::is_link_path(&child, &metadata) {
+            return Err(format!("links cannot be imported: {}", child.display()));
+        }
+        let Some(name) = child.file_name().and_then(|name| name.to_str()) else {
+            return Err(format!(
+                "the entry name is not valid UTF-8: {}",
+                child.display()
+            ));
+        };
+        if !rpf::valid_entry_name(name) {
+            return Err(format!("choose a valid entry path: {relative}/{name}"));
+        }
+        let child_relative = format!("{relative}/{name}");
+        if metadata.is_dir() {
+            collect_archive_import_folder(
+                &child,
+                child_relative,
+                archive,
+                base_dir,
+                scan,
+                seen,
+                depth + 1,
+            )?;
+        } else if metadata.is_file() {
+            collect_archive_import_file(
+                &child,
+                child_relative,
+                metadata.len(),
+                archive,
+                base_dir,
+                scan,
+                seen,
+            )?;
+        } else {
+            return Err(format!("unsupported local file type: {}", child.display()));
+        }
+    }
+    Ok(())
+}
+
+fn scan_archive_import(
+    archive: &rpf::RpfArchive,
+    base_dir: usize,
+    paths: &[PathBuf],
+) -> Result<ArchiveImportScan, String> {
+    let mut scan = ArchiveImportScan {
+        folders: Vec::new(),
+        files: Vec::new(),
+        conflicts: 0,
+        total_bytes: 0,
+    };
+    let mut seen = HashSet::new();
+    for path in paths {
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        if vice_core::is_link_path(path, &metadata) {
+            return Err(format!("links cannot be imported: {}", path.display()));
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(format!(
+                "the entry name is not valid UTF-8: {}",
+                path.display()
+            ));
+        };
+        if !rpf::valid_entry_name(name) {
+            return Err(format!("choose a valid entry path: {name}"));
+        }
+        if metadata.is_dir() {
+            if archive.header.version == rpf::IMG3_MAGIC {
+                return Err("IMG3 archives cannot contain folders".into());
+            }
+            collect_archive_import_folder(
+                path,
+                name.to_owned(),
+                archive,
+                base_dir,
+                &mut scan,
+                &mut seen,
+                0,
+            )?;
+        } else if metadata.is_file() {
+            collect_archive_import_file(
+                path,
+                name.to_owned(),
+                metadata.len(),
+                archive,
+                base_dir,
+                &mut scan,
+                &mut seen,
+            )?;
+        } else {
+            return Err(format!("unsupported local file type: {}", path.display()));
+        }
+    }
+    let file_paths: HashSet<String> = scan
+        .files
+        .iter()
+        .map(|file| file.relative.to_ascii_lowercase())
+        .collect();
+    for file in &scan.files {
+        let mut prefix = file.relative.to_ascii_lowercase();
+        while let Some(index) = prefix.rfind('/') {
+            prefix.truncate(index);
+            if file_paths.contains(&prefix) {
+                return Err(format!(
+                    "cannot replace a file with a folder: {}",
+                    file.relative
+                ));
+            }
+        }
+    }
+    Ok(scan)
+}
+
+fn prepare_archive_resource_bytes(
+    version: u32,
+    target_name: &str,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    if !bytes.starts_with(b"DDS ") {
+        return Ok(bytes);
+    }
+    let extension = Path::new(target_name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    let name = Path::new(target_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("texture");
+    let dds = texture::parse_dds_texture(&bytes)?;
+    if version == rpf::RPF7_MAGIC {
+        if !extension.eq_ignore_ascii_case("ytd") {
+            return Err("only .ytd resources can be rebuilt from a DDS".into());
+        }
+        ytd::build_from_dds(&dds, name)
+    } else {
+        if !extension.eq_ignore_ascii_case("wtd") {
+            return Err("only .wtd resources can be rebuilt from a DDS".into());
+        }
+        wtd::build_from_dds(&dds, name)
     }
 }
 
@@ -1675,6 +1995,46 @@ pub struct ModsBusy {
     pub name: String,
 }
 
+const MAX_ARCHIVE_IMPORT_FILES: usize = 4096;
+const MAX_ARCHIVE_IMPORT_FOLDERS: usize = 4096;
+const MAX_ARCHIVE_IMPORT_BYTES: u64 = rpf::MAX_EXTRACT_BYTES;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ArchiveImportFileInfo {
+    pub(crate) source: PathBuf,
+    pub(crate) relative: String,
+    pub(crate) size: u64,
+    /// `Some` when this file replaces an existing entry; the bool is whether
+    /// that entry is a resource.
+    pub(crate) existing_resource: Option<bool>,
+    /// Existing entry name, used when converting a DDS replacement.
+    pub(crate) existing_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ArchiveImportPlan {
+    pub(crate) archive: PathBuf,
+    pub(crate) surface_id: u64,
+    pub(crate) base_dir: usize,
+    pub(crate) version: u32,
+    pub(crate) base_path: String,
+    pub(crate) folders: Vec<String>,
+    pub(crate) files: Vec<ArchiveImportFileInfo>,
+    pub(crate) conflicts: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) restore_target: Option<(PathBuf, bool)>,
+}
+
+pub(crate) struct ArchiveImportPrompt {
+    pub(crate) files: usize,
+    pub(crate) folders: usize,
+    pub(crate) conflicts: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) base_path: String,
+    pub(crate) focus: FocusHandle,
+    plan: ArchiveImportPlan,
+}
+
 #[derive(Clone)]
 enum ModTargetSource {
     Project(Project),
@@ -1819,6 +2179,8 @@ pub struct Shell {
     pub(crate) archive_texture_focus: FocusHandle,
     /// Archives with a rewrite job in flight; one write per archive at a time.
     pub(crate) archive_writes: Arc<Mutex<HashSet<PathBuf>>>,
+    pub(crate) archive_import: Option<ArchiveImportPrompt>,
+    pub(crate) archive_drop_active: bool,
     pub(crate) extract_all_running: bool,
     pub wtd: Option<WtdSurface>,
     wtd_request: u64,
@@ -2653,31 +3015,11 @@ fn replace_archive_on_disk(request: ReplaceRequest<'_>) -> Result<(), String> {
     }
     // A DDS chosen for a resource is converted before the rewrite; other
     // entry types still take the chosen file's bytes verbatim.
-    let bytes =
-        if matches!(entry.kind, rpf::RpfEntryKind::Resource { .. }) && bytes.starts_with(b"DDS ") {
-            let extension = Path::new(expected_name)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or_default();
-            let name = Path::new(expected_name)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("texture");
-            let dds = texture::parse_dds_texture(&bytes)?;
-            if archive.header.version == rpf::RPF7_MAGIC {
-                if !extension.eq_ignore_ascii_case("ytd") {
-                    return Err("only .ytd resources can be rebuilt from a DDS".into());
-                }
-                ytd::build_from_dds(&dds, name)?
-            } else {
-                if !extension.eq_ignore_ascii_case("wtd") {
-                    return Err("only .wtd resources can be rebuilt from a DDS".into());
-                }
-                wtd::build_from_dds(&dds, name)?
-            }
-        } else {
-            bytes
-        };
+    let bytes = if matches!(entry.kind, rpf::RpfEntryKind::Resource { .. }) {
+        prepare_archive_resource_bytes(archive.header.version, expected_name, bytes)?
+    } else {
+        bytes
+    };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let suffix = archive_temp_suffix(path);
     let temp = tempfile::Builder::new()
@@ -3306,6 +3648,8 @@ impl Shell {
             archive_reveal: None,
             archive_texture_focus: cx.focus_handle().tab_stop(true),
             archive_writes: Arc::new(Mutex::new(HashSet::new())),
+            archive_import: None,
+            archive_drop_active: false,
             extract_all_running: false,
             wtd: None,
             wtd_request: 0,
@@ -4634,6 +4978,8 @@ impl Shell {
         self.texture_preview = None;
         self.ytd = None;
         self.rpf = None;
+        self.archive_import = None;
+        self.archive_drop_active = false;
         self.wtd = None;
         self.new_project = None;
         self.file_prompt = None;
@@ -6099,6 +6445,7 @@ impl Shell {
     pub(crate) fn overlay_open(&self) -> bool {
         self.command_palette.is_some()
             || self.mod_review.is_some()
+            || self.archive_import.is_some()
             || self.about_open
             || self.sponsor_open
             || self.eight_ball_open
@@ -10258,6 +10605,8 @@ impl Shell {
         self.cancel_surface_jobs();
         self.archive_reveal = None;
         self.archive_filter = None;
+        self.archive_import = None;
+        self.archive_drop_active = false;
         self.archive_texture_large = false;
         self.rpf_request += 1;
         let id = self.rpf_request;
@@ -11089,6 +11438,8 @@ impl Shell {
         self.scheduler.cancel_prefix("dictionary-");
         self.archive_filter = None;
         self.archive_reveal = None;
+        self.archive_import = None;
+        self.archive_drop_active = false;
         self.archive_texture_large = false;
         self.rpf = None;
         window.focus(&self.list_focus, cx);
@@ -11577,10 +11928,18 @@ impl Shell {
         .detach();
     }
 
-    /// Adds a local file to the current archive folder as an uncompressed
-    /// binary entry, keeping the previous archive as a backup.
+    /// Adds one or more local files to the current archive folder.
     pub fn add_archive_file(&mut self, cx: &mut Context<Self>) {
-        let Some(surface) = &self.rpf else {
+        self.pick_archive_import(true, false, cx);
+    }
+
+    /// Imports a local folder and everything inside it into the current folder.
+    pub fn add_archive_folder(&mut self, cx: &mut Context<Self>) {
+        self.pick_archive_import(false, true, cx);
+    }
+
+    fn pick_archive_import(&mut self, files: bool, directories: bool, cx: &mut Context<Self>) {
+        let Some(surface) = self.rpf.as_ref() else {
             return;
         };
         if surface.source_bytes.is_some() {
@@ -11588,7 +11947,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(archive) = &surface.archive else {
+        let Some(archive) = surface.archive.as_ref() else {
             return;
         };
         if !rpf::is_writable(&archive.header) {
@@ -11596,192 +11955,336 @@ impl Shell {
             cx.notify();
             return;
         }
+        let prompt = if directories {
+            t("rpf.add_folder_choose")
+        } else {
+            t("rpf.add_choose")
+        };
         let dialog = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(t("rpf.add_choose").into()),
+            files,
+            directories,
+            multiple: true,
+            prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this, cx| {
-            let chosen = match dialog.await {
-                Ok(Ok(Some(mut paths))) => paths.pop(),
-                Ok(Ok(None)) => None,
+            let result = dialog.await;
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(Ok(Some(paths))) => shell.queue_archive_import(paths, window, cx),
+                Ok(Ok(None)) => {}
                 Ok(Err(error)) => {
-                    let _ = this.update(cx, |shell, cx| {
-                        shell.feedback = Feedback::error(tf(
-                            "error.open_picker",
-                            &[("reason", &error.to_string())],
-                        ));
-                        cx.notify();
-                    });
-                    None
+                    shell.feedback =
+                        Feedback::error(tf("error.open_picker", &[("reason", &error.to_string())]));
+                    cx.notify();
                 }
-                Err(_) => None,
-            };
-            let Some(source_file) = chosen else {
+                Err(_) => {
+                    shell.feedback = Feedback::error(t("error.picker_closed_open"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn drop_archive_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.archive_drop_active = false;
+        self.queue_archive_import(paths.to_vec(), window, cx);
+    }
+
+    pub(crate) fn archive_drag_hover(&mut self, hover: bool, cx: &mut Context<Self>) {
+        if self.archive_drop_active != hover {
+            self.archive_drop_active = hover;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn queue_archive_import(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() || self.archive_import.is_some() {
+            return;
+        }
+        let prepared = {
+            let Some(project) = self.project.clone() else {
                 return;
             };
-            let Some(name) = source_file
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-            else {
+            let Some(surface) = self.rpf.as_ref() else {
                 return;
             };
-            let prepared = this
-                .update(cx, |shell, cx| {
-                    let project = shell.project.clone()?;
-                    let surface = shell.rpf.as_ref()?;
-                    let path = surface.path.clone();
-                    let surface_id = surface.id;
-                    let parent = surface.current;
-                    let restore_target = if parent == 0 {
-                        None
-                    } else {
-                        surface
-                            .archive
-                            .as_ref()
-                            .and_then(|archive| archive_entry_path(archive, parent))
-                            .map(|inner| (inner, true))
-                    };
-                    let job_path = project.root.join(&path);
-                    if !shell.begin_archive_write(&job_path, cx) {
-                        return None;
+            if surface.source_bytes.is_some() {
+                self.feedback = Feedback::error(t("rpf.nested_read_only"));
+                cx.notify();
+                return;
+            }
+            let Some(archive) = surface.archive.as_ref() else {
+                return;
+            };
+            if !rpf::is_writable(&archive.header) {
+                self.feedback = Feedback::error(t("rpf.edit_unsupported"));
+                cx.notify();
+                return;
+            }
+            let disk_path = project.root.join(&surface.path);
+            let busy = self
+                .archive_writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&archive_lock_key(&disk_path));
+            if busy {
+                self.feedback = Feedback::error(t("rpf.write_busy"));
+                cx.notify();
+                return;
+            }
+            let scan = match scan_archive_import(archive, surface.current, &paths) {
+                Ok(scan) => scan,
+                Err(reason) => {
+                    self.feedback = Feedback::error(tf(
+                        "rpf.import_failed",
+                        &[("reason", &reason_text(&reason))],
+                    ));
+                    cx.notify();
+                    return;
+                }
+            };
+            let restore_target = if surface.current == 0 {
+                None
+            } else {
+                archive_entry_path(archive, surface.current).map(|inner| (inner, true))
+            };
+            Some(ArchiveImportPlan {
+                archive: surface.path.clone(),
+                surface_id: surface.id,
+                base_dir: surface.current,
+                version: archive.header.version,
+                base_path: rpf::inner_path(archive, surface.current),
+                folders: scan.folders,
+                files: scan.files,
+                conflicts: scan.conflicts,
+                total_bytes: scan.total_bytes,
+                restore_target,
+            })
+        };
+        let Some(plan) = prepared else {
+            return;
+        };
+        if plan.files.is_empty() && plan.folders.is_empty() {
+            return;
+        }
+        if plan.conflicts == 0 {
+            self.begin_archive_import_job(plan, rpf::ImportPolicy::Skip, cx);
+            return;
+        }
+        let focus = cx.focus_handle().tab_stop(true);
+        window.focus(&focus, cx);
+        self.archive_import = Some(ArchiveImportPrompt {
+            files: plan.files.len(),
+            folders: plan.folders.len(),
+            conflicts: plan.conflicts,
+            total_bytes: plan.total_bytes,
+            base_path: plan.base_path.clone(),
+            focus,
+            plan,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_archive_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.archive_import.take().is_some() {
+            if let Some(surface) = &self.rpf {
+                window.focus(&surface.focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_archive_import(
+        &mut self,
+        window: &mut Window,
+        replace: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.archive_import.take() else {
+            return;
+        };
+        if let Some(surface) = &self.rpf {
+            window.focus(&surface.focus, cx);
+        }
+        let policy = if replace {
+            rpf::ImportPolicy::Replace
+        } else {
+            rpf::ImportPolicy::Skip
+        };
+        self.begin_archive_import_job(prompt.plan, policy, cx);
+    }
+
+    fn begin_archive_import_job(
+        &mut self,
+        plan: ArchiveImportPlan,
+        policy: rpf::ImportPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let Some(surface) = self.rpf.as_ref() else {
+            return;
+        };
+        if surface.id != plan.surface_id || surface.path != plan.archive {
+            return;
+        }
+        if surface.source_bytes.is_some() {
+            self.feedback = Feedback::error(t("rpf.nested_read_only"));
+            cx.notify();
+            return;
+        }
+        let disk_path = project.root.join(&plan.archive);
+        if !self.begin_archive_write(&disk_path, cx) {
+            return;
+        }
+        let restore_target = plan.restore_target.clone();
+        let archive_path = plan.archive.clone();
+        let base_dir = plan.base_dir;
+        let version = plan.version;
+        let folders = plan.folders.clone();
+        let files = plan.files.clone();
+        let conflicts = plan.conflicts;
+        let project_id = project.id;
+        let surface_id = plan.surface_id;
+        let scheduler = self.scheduler.clone();
+        let last_game = self.prefs.last_game_directory.clone();
+        let allow_keys = self.prefs.use_local_archive_keys;
+        let job_project = project.clone();
+        let job_path = disk_path.clone();
+        let job = scheduler.submit(
+            Priority::Critical,
+            Some(format!("archive-write:{}", disk_path.display())),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                let source = prepare_write_source(
+                    &job_project,
+                    &job_path,
+                    last_game.as_deref(),
+                    allow_keys,
+                    &cancel,
+                )?;
+                let archive = &source.archive;
+                if archive.header.version != version {
+                    return Err("the archive changed while importing".into());
+                }
+                let mut items = Vec::with_capacity(folders.len() + files.len());
+                for folder in folders {
+                    items.push(rpf::ImportItem {
+                        path: folder,
+                        bytes: None,
+                        resource: false,
+                    });
+                }
+                for file in files {
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".into());
                     }
-                    let scheduler = shell.scheduler.clone();
-                    let job_name = name.clone();
-                    let job_path_for_job = job_path.clone();
-                    let job_project = project.clone();
-                    let last_game = shell.prefs.last_game_directory.clone();
-                    let allow_keys = shell.prefs.use_local_archive_keys;
-                    let job = scheduler.submit(
-                        Priority::Critical,
-                        Some(format!("archive-write:{}", job_path.display())),
-                        move |cancel| {
-                            if cancel.is_cancelled() {
-                                return Err("cancelled".into());
-                            }
-                            let metadata = std::fs::metadata(&source_file)
-                                .map_err(|error| error.to_string())?;
-                            if metadata.len() > rpf::MAX_EXTRACT_BYTES {
-                                return Err("the file is too large".into());
-                            }
-                            let bytes =
-                                std::fs::read(&source_file).map_err(|error| error.to_string())?;
-                            let source = prepare_write_source(
-                                &job_project,
-                                &job_path_for_job,
-                                last_game.as_deref(),
-                                allow_keys,
-                                &cancel,
-                            )?;
-                            let parsed = &source.archive;
-                            let resource = if parsed.header.version == rpf::RPF7_MAGIC {
-                                bytes.starts_with(b"RSC7")
-                            } else {
-                                rpf::rsc5_parts(&bytes).is_ok()
-                            };
-                            let expected_resource = resource.then(|| bytes.clone());
-                            let expected_len = bytes.len() as u32;
-                            let folder =
-                                job_path_for_job.parent().unwrap_or_else(|| Path::new("."));
-                            let temp = tempfile::Builder::new()
-                                .prefix(".vice-rpf-")
-                                .suffix(&archive_temp_suffix(&job_path_for_job))
-                                .tempfile_in(folder)
-                                .map_err(|error| error.to_string())?;
-                            let new_index = if parsed.header.version == rpf::IMG3_MAGIC {
-                                rpf::edit_img3(
-                                    &source.source,
-                                    temp.path(),
-                                    parsed,
-                                    rpf::Img3Edit::Add {
-                                        name: job_name.clone(),
-                                        bytes,
-                                        resource,
-                                    },
+                    let item_path = file.relative.clone();
+                    if policy == rpf::ImportPolicy::Skip && file.existing_resource.is_some() {
+                        items.push(rpf::ImportItem {
+                            path: item_path,
+                            bytes: Some(Vec::new()),
+                            resource: false,
+                        });
+                        continue;
+                    }
+                    let metadata = std::fs::symlink_metadata(&file.source)
+                        .map_err(|error| format!("{}: {error}", file.source.display()))?;
+                    if !metadata.is_file() || vice_core::is_link_path(&file.source, &metadata) {
+                        return Err(format!("not a regular file: {}", file.source.display()));
+                    }
+                    if metadata.len() != file.size {
+                        return Err("the selected file changed; try again".into());
+                    }
+                    let mut bytes =
+                        std::fs::read(&file.source).map_err(|error| error.to_string())?;
+                    let resource = if let Some(existing_resource) = file.existing_resource {
+                        if existing_resource {
+                            if policy == rpf::ImportPolicy::Replace {
+                                bytes = prepare_archive_resource_bytes(
+                                    archive.header.version,
+                                    file.existing_name.as_deref().unwrap_or(&file.relative),
+                                    bytes,
                                 )?;
-                                parsed.entries.len()
-                            } else if parsed.header.version == rpf::RPF7_MAGIC {
-                                if resource {
-                                    rpf::add_rpf7_resource(
-                                        &source.source,
-                                        temp.path(),
-                                        parsed,
-                                        parent,
-                                        &job_name,
-                                        bytes,
-                                    )?
-                                } else {
-                                    rpf::add_rpf7_file(
-                                        &source.source,
-                                        temp.path(),
-                                        parsed,
-                                        parent,
-                                        &job_name,
-                                        bytes,
-                                    )?
-                                }
-                            } else {
-                                let entry = if resource {
-                                    rpf::LegacyNew::Resource(bytes)
-                                } else {
-                                    rpf::LegacyNew::Binary(bytes)
-                                };
-                                rpf::add_legacy_entry(
-                                    &source.source,
-                                    temp.path(),
-                                    parsed,
-                                    parent,
-                                    &job_name,
-                                    entry,
-                                )?
-                            };
-                            if let Some(key) = &source.key {
-                                encrypt_written_archive(temp.path(), key, source.encryption)?;
                             }
-                            let verified = parse_written_archive(temp.path(), source.key.as_ref())?;
-                            if verified.entries.len() != parsed.entries.len() + 1 {
-                                return Err("the rewritten archive did not verify".into());
-                            }
-                            let entry = verified
-                                .entries
-                                .get(new_index)
-                                .ok_or_else(|| "the rewritten entry is missing".to_owned())?;
-                            if let Some(expected) = expected_resource {
-                                if !matches!(entry.kind, rpf::RpfEntryKind::Resource { .. }) {
-                                    return Err("the rewritten archive did not verify".into());
-                                }
-                                let spec = entry
-                                    .extract_spec()
-                                    .ok_or_else(|| "the rewritten entry is missing".to_owned())?;
-                                let stored = read_file_range(
-                                    temp.path(),
-                                    spec.offset,
-                                    spec.stored_size as usize,
-                                )?;
-                                let extracted = rpf::prepare_extracted(
-                                    &spec,
-                                    &stored,
-                                    verified.header.version,
-                                )?;
-                                if extracted != expected {
-                                    return Err("the rewritten archive did not verify".into());
-                                }
-                            } else if entry.size() != Some(expected_len) {
-                                return Err("the rewritten archive did not verify".into());
-                            }
-                            commit_archive(temp, &job_path_for_job, &verified)
-                        },
-                    );
-                    Some((project, path, restore_target, job, job_path, surface_id))
-                })
-                .ok()
-                .flatten();
-            let Some((project, path, restore_target, job, disk_path, surface_id)) = prepared else {
-                return;
-            };
-            let project_id = project.id;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if archive.header.version == rpf::RPF7_MAGIC {
+                        bytes.starts_with(b"RSC7")
+                    } else {
+                        rpf::rsc5_parts(&bytes).is_ok()
+                    };
+                    items.push(rpf::ImportItem {
+                        path: item_path,
+                        bytes: Some(bytes),
+                        resource,
+                    });
+                }
+                let parent = job_path.parent().unwrap_or_else(|| Path::new("."));
+                let temp = tempfile::Builder::new()
+                    .prefix(".vice-rpf-")
+                    .suffix(&archive_temp_suffix(&job_path))
+                    .tempfile_in(parent)
+                    .map_err(|error| error.to_string())?;
+                let summary = if archive.header.version == rpf::IMG3_MAGIC {
+                    rpf::import_img3_items(&source.source, temp.path(), archive, items, policy)?
+                } else if archive.header.version == rpf::RPF7_MAGIC {
+                    rpf::import_rpf7_items(
+                        &source.source,
+                        temp.path(),
+                        archive,
+                        base_dir,
+                        items,
+                        policy,
+                    )?
+                } else {
+                    rpf::import_legacy_items(
+                        &source.source,
+                        temp.path(),
+                        archive,
+                        base_dir,
+                        items,
+                        policy,
+                    )?
+                };
+                if policy == rpf::ImportPolicy::Skip && summary.skipped != conflicts {
+                    return Err("the archive changed while importing".into());
+                }
+                if summary.added == 0 && summary.replaced == 0 && summary.created_folders == 0 {
+                    return Ok(summary);
+                }
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if let Some(key) = &source.key {
+                    encrypt_written_archive(temp.path(), key, source.encryption)?;
+                }
+                let verified = parse_written_archive(temp.path(), source.key.as_ref())?;
+                if verified.entries.len()
+                    != archive.entries.len() + summary.added + summary.created_folders
+                {
+                    return Err("the rewritten archive did not verify".into());
+                }
+                commit_archive(temp, &job_path, &verified)?;
+                Ok(summary)
+            },
+        );
+        cx.spawn(async move |this, cx| {
             let result = match job.await {
                 Ok(result) => result,
                 Err(_) => Err("cancelled".to_owned()),
@@ -11789,17 +12292,24 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.end_archive_write(&disk_path);
                 match result {
-                    Ok(()) => {
-                        shell.feedback = Feedback::Text(tf("rpf.add_done", &[("name", &name)]));
+                    Ok(summary) => {
+                        shell.feedback = Feedback::Text(tf(
+                            "rpf.import_done",
+                            &[
+                                ("added", &summary.added.to_string()),
+                                ("replaced", &summary.replaced.to_string()),
+                                ("skipped", &summary.skipped.to_string()),
+                            ],
+                        ));
                         if shell.archive_surface_is(project_id, surface_id) {
-                            shell.start_archive(project, path, restore_target, window, cx);
+                            shell.start_archive(project, archive_path, restore_target, window, cx);
                         } else {
                             cx.notify();
                         }
                     }
                     Err(reason) => {
                         shell.feedback = Feedback::error(tf(
-                            "rpf.add_failed",
+                            "rpf.import_failed",
                             &[("reason", &reason_text(&reason))],
                         ));
                         cx.notify();

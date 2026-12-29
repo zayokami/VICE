@@ -3467,6 +3467,254 @@ fn adding_a_resource_file_keeps_a_backup_and_previews(cx: &mut TestAppContext) {
     });
 }
 
+fn open_sample_archive(
+    cx: &mut TestAppContext,
+    temp: &Path,
+    relative: &str,
+    bytes: Vec<u8>,
+) -> (AnyWindowHandle, Entity<Shell>, std::path::PathBuf) {
+    let (handle, shell) = open_assets(cx, temp, 1);
+    let path = temp.join("demo").join(relative);
+    fs::write(&path, bytes).unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new(relative).into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    (handle, shell, path)
+}
+
+fn archive_entry_index(archive: &crate::rpf::RpfArchive, path: &str) -> usize {
+    let mut parent = 0usize;
+    let mut found = 0usize;
+    for part in path.split('/') {
+        let index = archive
+            .entries
+            .iter()
+            .position(|entry| entry.parent == Some(parent) && entry.name == part)
+            .unwrap_or_else(|| panic!("missing entry {path}"));
+        parent = index;
+        found = index;
+    }
+    found
+}
+
+#[gpui_kit::test]
+fn archive_batch_import_adds_multiple_files_and_folder_trees(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell, archive_path) = open_sample_archive(
+        cx,
+        temp.path(),
+        "assets/pack.rpf",
+        crate::rpf::tests::sample_rpf(),
+    );
+    let input = temp.path().join("input");
+    let files = input.join("files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("one.bin"), b"one").unwrap();
+    fs::write(files.join("two.bin"), b"two").unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![files.join("one.bin"), files.join("two.bin")]));
+    cx.run_until_parked();
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    let one = archive_entry_index(&archive, "one.bin");
+    let two = archive_entry_index(&archive, "two.bin");
+    assert_eq!(
+        archive_entry_bytes(&archive_path, &archive.entries[one], archive.header.version),
+        b"one"
+    );
+    assert_eq!(
+        archive_entry_bytes(&archive_path, &archive.entries[two], archive.header.version),
+        b"two"
+    );
+
+    let bundle = temp.path().join("bundle");
+    fs::create_dir_all(bundle.join("nested/sub")).unwrap();
+    fs::write(bundle.join("root.bin"), b"root").unwrap();
+    fs::write(bundle.join("nested/sub/leaf.bin"), b"leaf").unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    shell.update(cx, |shell, cx| shell.add_archive_folder(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![bundle]));
+    cx.run_until_parked();
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    let root = archive_entry_index(&archive, "bundle/root.bin");
+    let leaf = archive_entry_index(&archive, "bundle/nested/sub/leaf.bin");
+    assert_eq!(
+        archive_entry_bytes(
+            &archive_path,
+            &archive.entries[root],
+            archive.header.version
+        ),
+        b"root"
+    );
+    assert_eq!(
+        archive_entry_bytes(
+            &archive_path,
+            &archive.entries[leaf],
+            archive.header.version
+        ),
+        b"leaf"
+    );
+    assert!(archive_path.with_file_name("pack.rpf.vice.bak").is_file());
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.rpf.is_some());
+        assert!(matches!(shell.feedback, Feedback::Text(_)));
+    });
+    view.update(|window, cx| window.render_frame(cx));
+}
+
+#[gpui_kit::test]
+fn archive_import_conflicts_offer_skip_replace_and_cancel(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell, archive_path) = open_sample_archive(
+        cx,
+        temp.path(),
+        "assets/pack.rpf",
+        crate::rpf::tests::sample_rpf(),
+    );
+    let original = fs::read(&archive_path).unwrap();
+    let incoming = temp.path().join("incoming/hello.txt");
+    fs::create_dir_all(incoming.parent().unwrap()).unwrap();
+    fs::write(&incoming, b"new hello").unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![incoming.clone()]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        let prompt = shell.archive_import.as_ref().expect("conflict prompt");
+        assert_eq!((prompt.files, prompt.conflicts), (1, 1));
+        assert_eq!(fs::read(&archive_path).unwrap(), original);
+    });
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-import").is_some());
+    view.update(|window, cx| window.click("archive-import-skip", cx));
+    cx.run_until_parked();
+    cx.read(|cx| assert!(shell.read(cx).archive_import.is_none()));
+    assert_eq!(fs::read(&archive_path).unwrap(), original);
+    assert!(!archive_path.with_file_name("pack.rpf.vice.bak").exists());
+
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![incoming.clone()]));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("archive-import-cancel", cx));
+    cx.run_until_parked();
+    assert_eq!(fs::read(&archive_path).unwrap(), original);
+
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![incoming]));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("archive-import-replace", cx));
+    cx.run_until_parked();
+    assert!(archive_path.with_file_name("pack.rpf.vice.bak").is_file());
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    let hello = archive_entry_index(&archive, "hello.txt");
+    assert_eq!(
+        archive_entry_bytes(
+            &archive_path,
+            &archive.entries[hello],
+            archive.header.version
+        ),
+        b"new hello"
+    );
+}
+
+#[gpui_kit::test]
+fn archive_import_failure_leaves_the_archive_untouched(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell, archive_path) = open_sample_archive(
+        cx,
+        temp.path(),
+        "assets/pack.rpf",
+        crate::rpf::tests::sample_rpf(),
+    );
+    let original = fs::read(&archive_path).unwrap();
+    let bundle = temp.path().join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(bundle.join("good.bin"), b"good").unwrap();
+    fs::write(bundle.join("bad.ytd"), b"RSC7").unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    shell.update(cx, |shell, cx| shell.add_archive_folder(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![bundle]));
+    cx.run_until_parked();
+    cx.read(|cx| assert!(matches!(shell.read(cx).feedback, Feedback::Error { .. })));
+    assert_eq!(fs::read(&archive_path).unwrap(), original);
+    assert!(!archive_path.with_file_name("pack.rpf.vice.bak").exists());
+
+    let conflict = temp.path().join("conflict");
+    fs::create_dir_all(conflict.join("hello.txt")).unwrap();
+    fs::write(conflict.join("hello.txt/inside.bin"), b"x").unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_folder(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![conflict.join("hello.txt")]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let shell = shell.read(cx);
+        assert!(shell.archive_import.is_none());
+        assert!(matches!(shell.feedback, Feedback::Error { .. }));
+    });
+    assert_eq!(fs::read(&archive_path).unwrap(), original);
+    view.update(|window, cx| window.render_frame(cx));
+}
+
+#[gpui_kit::test]
+fn dropping_files_onto_an_archive_imports_them(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, InputEvent as _};
+    let temp = tempdir().unwrap();
+    let (handle, shell, archive_path) = open_sample_archive(
+        cx,
+        temp.path(),
+        "assets/pack.rpf",
+        crate::rpf::tests::sample_rpf(),
+    );
+    let dropped = temp.path().join("dropped.bin");
+    fs::write(&dropped, b"dropped").unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    let position = point(px(520.), px(300.));
+    view.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths([dropped].into_iter().collect()),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    });
+    cx.run_until_parked();
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    let index = archive_entry_index(&archive, "dropped.bin");
+    assert_eq!(
+        archive_entry_bytes(
+            &archive_path,
+            &archive.entries[index],
+            archive.header.version
+        ),
+        b"dropped"
+    );
+    cx.read(|cx| assert!(!shell.read(cx).archive_drop_active));
+}
+
 fn archive_entry_bytes(path: &Path, entry: &crate::rpf::RpfEntry, version: u32) -> Vec<u8> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let spec = entry.extract_spec().unwrap();

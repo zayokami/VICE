@@ -3029,6 +3029,8 @@ impl Shell {
             }
             panel
         });
+        let drop_ready = surface.source_bytes.is_none()
+            && archive.is_some_and(|archive| rpf::is_writable(&archive.header));
         let body = if archive.is_none() {
             if let Some(error) = &surface.error {
                 notice(ink)
@@ -3118,7 +3120,7 @@ impl Shell {
                                 bar.child(
                                     action(
                                         "rpf-add-file",
-                                        t("rpf.add_file"),
+                                        t("rpf.add_files"),
                                         cx,
                                         |shell, _, cx| shell.add_archive_file(cx),
                                     )
@@ -3126,6 +3128,26 @@ impl Shell {
                                     .small()
                                     .h(px(size::BUTTON))
                                     .px(px(8.)),
+                                )
+                                .child(
+                                    action(
+                                        "rpf-add-folder",
+                                        t("rpf.add_folder"),
+                                        cx,
+                                        |shell, _, cx| shell.add_archive_folder(cx),
+                                    )
+                                    .icon(
+                                        Icon::new(IconName::FolderPlus)
+                                            .with_size(px(size::ICON_SMALL)),
+                                    )
+                                    .small()
+                                    .h(px(size::BUTTON))
+                                    .px(px(8.))
+                                    .disabled(
+                                        archive.is_some_and(|archive| {
+                                            archive.header.version == rpf::IMG3_MAGIC
+                                        }),
+                                    ),
                                 )
                             },
                         )
@@ -3154,7 +3176,14 @@ impl Shell {
                                 )
                             },
                         )
-                        .child(meta(inner.clone()).min_w_0().truncate()),
+                        .child(if self.archive_drop_active && drop_ready {
+                            meta(t("rpf.drop_hint"))
+                                .text_color(ink.focus)
+                                .min_w_0()
+                                .truncate()
+                        } else {
+                            meta(inner.clone()).min_w_0().truncate()
+                        }),
                 )
                 .when(surface.visible.is_empty(), |body| {
                     if surface.query.is_empty() {
@@ -3183,6 +3212,19 @@ impl Shell {
         panel(ink)
             .bg(ink.canvas)
             .debug_selector(|| "rpf-view".into())
+            .on_drop(cx.listener(|shell, paths: &ExternalPaths, window, cx| {
+                shell.drop_archive_paths(paths.paths(), window, cx);
+            }))
+            .on_drag_move(
+                cx.listener(move |shell, _: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    if drop_ready {
+                        shell.archive_drag_hover(true, cx);
+                    }
+                }),
+            )
+            .on_file_drop_exit(cx.listener(|shell, _: &FileDropEvent, _, cx| {
+                shell.archive_drag_hover(false, cx);
+            }))
             .child(
                 bar(ink)
                     .on_action(
@@ -3257,7 +3299,11 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .border_1()
-                    .border_color(ink.canvas)
+                    .border_color(if self.archive_drop_active && drop_ready {
+                        ink.focus
+                    } else {
+                        ink.canvas
+                    })
                     .focus_visible(move |style| style.border_color(ink.focus))
                     .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                         match event.keystroke.key.as_str() {

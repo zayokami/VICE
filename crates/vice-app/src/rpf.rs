@@ -923,8 +923,6 @@ pub fn edit_img3(
     archive: &RpfArchive,
     edit: Img3Edit,
 ) -> Result<(), String> {
-    use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
-
     let mut files: Vec<Img3File> = Vec::with_capacity(archive.entries.len());
     let (replace, add, delete) = match edit {
         Img3Edit::Add {
@@ -1030,8 +1028,14 @@ pub fn edit_img3(
         return Err("the IMG3 table is too large".into());
     }
 
+    write_img3_files(source, destination, &files)
+}
+
+fn write_img3_files(source: &Path, destination: &Path, files: &[Img3File]) -> Result<(), String> {
+    use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+
     let mut names = Vec::new();
-    for file in &files {
+    for file in files {
         names.extend_from_slice(file.name.as_bytes());
         names.push(0);
     }
@@ -1103,7 +1107,7 @@ pub fn edit_img3(
     let mut source_file = std::fs::File::open(source).map_err(|error| error.to_string())?;
     let mut buffer = vec![0u8; 64 * 1024];
     let zeros = [0u8; 2048];
-    for file in &files {
+    for file in files {
         let length = file.data.len();
         match &file.data {
             Img3Data::New(bytes) => out.write_all(bytes).map_err(|error| error.to_string())?,
@@ -1135,6 +1139,103 @@ pub fn edit_img3(
     out.flush().map_err(|error| error.to_string())?;
     let file = out.into_inner().map_err(|error| error.to_string())?;
     file.sync_all().map_err(|error| error.to_string())
+}
+
+/// Adds and/or replaces many files in one IMG3 rewrite. IMG3 tables are flat,
+/// so folder items are refused.
+pub fn import_img3_items(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    items: Vec<ImportItem>,
+    policy: ImportPolicy,
+) -> Result<ImportSummary, String> {
+    if !archive.entries.first().is_some_and(|entry| entry.is_dir()) {
+        return Err("the IMG3 table is malformed".into());
+    }
+    validate_import_items(&items)?;
+    if items
+        .iter()
+        .any(|item| item.bytes.is_none() || item.path.contains('/'))
+    {
+        return Err("IMG3 archives cannot contain folders".into());
+    }
+    let mut files: Vec<Img3File> = Vec::with_capacity(archive.entries.len() + items.len());
+    for entry in archive.entries.iter().skip(1) {
+        let spec = entry
+            .extract_spec()
+            .ok_or_else(|| "an entry has no extractable data".to_owned())?;
+        if spec.stored_size as u64 > MAX_EXTRACT_BYTES {
+            return Err("an entry is too large".into());
+        }
+        let (resource, system, graphics) = if let RpfEntryKind::Resource {
+            system_flags,
+            graphics_flags,
+            ..
+        } = entry.kind
+        {
+            (true, system_flags, graphics_flags)
+        } else {
+            (false, 0, 0)
+        };
+        files.push(Img3File {
+            name: entry.name.clone(),
+            data: Img3Data::Original {
+                offset: spec.offset,
+                stored: spec.stored_size,
+            },
+            resource,
+            system,
+            graphics,
+        });
+    }
+    let mut summary = ImportSummary::default();
+    for item in items {
+        let ImportItem {
+            path,
+            bytes,
+            resource,
+        } = item;
+        let bytes = bytes.ok_or_else(|| "IMG3 archives cannot contain folders".to_owned())?;
+        if let Some(position) = files
+            .iter()
+            .position(|file| file.name.eq_ignore_ascii_case(&path))
+        {
+            if policy == ImportPolicy::Skip {
+                summary.skipped += 1;
+                continue;
+            }
+            if files[position].resource {
+                let old_graphics = files[position].graphics;
+                let (bytes, resource, system, _graphics) = resource_flags(bytes, true)?;
+                files[position].data = Img3Data::New(bytes);
+                files[position].resource = resource;
+                files[position].system = system;
+                files[position].graphics = old_graphics;
+            } else {
+                files[position].data = Img3Data::New(bytes);
+                files[position].resource = false;
+                files[position].system = 0;
+                files[position].graphics = 0;
+            }
+            summary.replaced += 1;
+        } else {
+            let (bytes, resource, system, graphics) = resource_flags(bytes, resource)?;
+            files.push(Img3File {
+                name: path,
+                data: Img3Data::New(bytes),
+                resource,
+                system,
+                graphics,
+            });
+            summary.added += 1;
+        }
+    }
+    if files.is_empty() {
+        return Err("an IMG3 must keep at least one entry".into());
+    }
+    write_img3_files(source, destination, &files)?;
+    Ok(summary)
 }
 
 fn write_zeros(out: &mut impl std::io::Write, mut remaining: u64) -> Result<(), String> {
@@ -2331,7 +2432,7 @@ fn legacy_name_hash(name: &str) -> u32 {
     }
 }
 
-fn valid_entry_name(name: &str) -> bool {
+pub(crate) fn valid_entry_name(name: &str) -> bool {
     !(name.is_empty()
         || name == "."
         || name == ".."
@@ -2857,6 +2958,670 @@ pub fn delete_legacy_entry(
         }
     }
     write_legacy_plan(source, destination, archive.header.version, &kept)
+}
+
+/// One local file or folder copied into an archive during a batch import.
+pub struct ImportItem {
+    /// Slash-separated path relative to the archive folder being imported into.
+    pub path: String,
+    /// `None` creates a folder; `Some` creates or replaces a file.
+    pub bytes: Option<Vec<u8>>,
+    /// Whether file bytes are a standalone resource (RSC7/RSC5).
+    pub resource: bool,
+}
+
+/// How a batch import treats an entry name that already exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportPolicy {
+    Skip,
+    Replace,
+}
+
+/// Counts reported after a batch import rewrites an archive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub replaced: usize,
+    pub skipped: usize,
+    pub created_folders: usize,
+}
+
+fn validate_import_items(items: &[ImportItem]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let path = item.path.as_str();
+        if path.is_empty() || path.len() > 1024 || path.contains('\\') {
+            return Err("choose a valid entry path".into());
+        }
+        if path.split('/').any(|part| !valid_entry_name(part)) {
+            return Err("choose a valid entry path".into());
+        }
+        if !seen.insert(path.to_ascii_lowercase()) {
+            return Err(format!("the selection contains duplicate entry: {path}"));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the names from the root down to `directory`, excluding the root.
+fn archive_dir_components(archive: &RpfArchive, directory: usize) -> Result<Vec<String>, String> {
+    let mut parts = Vec::new();
+    let mut current = directory;
+    let mut steps = 0usize;
+    while current != 0 {
+        let entry = archive
+            .entries
+            .get(current)
+            .ok_or_else(|| "the target entry is out of range".to_owned())?;
+        if !entry.is_dir() {
+            return Err("the target is not a directory".into());
+        }
+        parts.push(entry.name.clone());
+        current = entry
+            .parent
+            .ok_or_else(|| "the archive contains unreachable entries".to_owned())?;
+        steps += 1;
+        if steps > archive.entries.len() {
+            return Err("the archive contains unreachable entries".to_owned());
+        }
+    }
+    parts.reverse();
+    Ok(parts)
+}
+
+fn rpf7_plan_name(names: &[u8], offset: usize) -> Result<String, String> {
+    let tail = names
+        .get(offset..)
+        .ok_or_else(|| "a name offset is out of bounds".to_owned())?;
+    let end = tail
+        .iter()
+        .take(256)
+        .position(|byte| *byte == 0)
+        .ok_or_else(|| "a name is not terminated".to_owned())?;
+    Ok(String::from_utf8_lossy(&tail[..end]).into_owned())
+}
+
+struct Rpf7ImportNode {
+    name: String,
+    name_offset: Option<usize>,
+    kind: Rpf7ImportKind,
+}
+
+enum Rpf7ImportKind {
+    Directory(Vec<Rpf7ImportNode>),
+    File(PlanEntry),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rpf7_import_node(
+    children: &[Vec<usize>],
+    names: &[u8],
+    plans: &mut [Option<PlanEntry>],
+    index: usize,
+    depth: usize,
+    visited: &mut usize,
+) -> Result<Rpf7ImportNode, String> {
+    if depth > 256 {
+        return Err("the archive directory tree is too deep".into());
+    }
+    if index >= plans.len() {
+        return Err("the archive contains unreachable entries".into());
+    }
+    *visited += 1;
+    let plan = plans[index]
+        .take()
+        .ok_or_else(|| "the archive contains unreachable entries".to_owned())?;
+    let name = rpf7_plan_name(names, plan.name_offset)?;
+    match plan.kind {
+        PlanKind::Directory { .. } => {
+            let mut nodes = Vec::with_capacity(children[index].len());
+            for &child in &children[index] {
+                nodes.push(build_rpf7_import_node(
+                    children,
+                    names,
+                    plans,
+                    child,
+                    depth + 1,
+                    visited,
+                )?);
+            }
+            Ok(Rpf7ImportNode {
+                name,
+                name_offset: Some(plan.name_offset),
+                kind: Rpf7ImportKind::Directory(nodes),
+            })
+        }
+        _ => {
+            if !children[index].is_empty() {
+                return Err("a file entry has children".into());
+            }
+            let offset = plan.name_offset;
+            Ok(Rpf7ImportNode {
+                name,
+                name_offset: Some(offset),
+                kind: Rpf7ImportKind::File(plan),
+            })
+        }
+    }
+}
+
+fn ensure_rpf7_directory<'a>(
+    node: &'a mut Rpf7ImportNode,
+    components: &[&str],
+    summary: &mut ImportSummary,
+    full: &str,
+) -> Result<&'a mut Rpf7ImportNode, String> {
+    let Some((name, rest)) = components.split_first() else {
+        return Ok(node);
+    };
+    let Rpf7ImportKind::Directory(children) = &mut node.kind else {
+        return Err(format!("cannot replace a folder with a file: {full}"));
+    };
+    let position = match children
+        .iter()
+        .position(|child| child.name.eq_ignore_ascii_case(name))
+    {
+        Some(position) => position,
+        None => {
+            children.push(Rpf7ImportNode {
+                name: (*name).to_owned(),
+                name_offset: None,
+                kind: Rpf7ImportKind::Directory(Vec::new()),
+            });
+            summary.created_folders += 1;
+            children.len() - 1
+        }
+    };
+    if !matches!(children[position].kind, Rpf7ImportKind::Directory(_)) {
+        return Err(format!("cannot replace a file with a folder: {full}"));
+    }
+    ensure_rpf7_directory(&mut children[position], rest, summary, full)
+}
+
+fn rpf7_import_file(path: &str, bytes: Vec<u8>, resource: bool) -> Result<PlanEntry, String> {
+    let kind = if resource {
+        let (system_flags, graphics_flags, body) = rsc7_parts(&bytes)?;
+        let expected = resource_size_from_flags(system_flags)
+            .checked_add(resource_size_from_flags(graphics_flags))
+            .ok_or_else(|| "the resource is too large".to_owned())?;
+        if body.len() as u64 != expected {
+            return Err(format!(
+                "the resource body size does not match its header: {path}"
+            ));
+        }
+        PlanKind::Resource {
+            packed_size: 0,
+            system_flags,
+            graphics_flags,
+            offset_flag: true,
+        }
+    } else {
+        if bytes.len() > u32::MAX as usize {
+            return Err("the file is too large".into());
+        }
+        PlanKind::Binary {
+            packed_size: 0,
+            unpacked_size: bytes.len() as u32,
+            encrypted: false,
+        }
+    };
+    Ok(PlanEntry {
+        name_offset: 0,
+        kind,
+        data: PlanData::New(bytes),
+    })
+}
+
+fn apply_rpf7_import_item(
+    base: &mut Rpf7ImportNode,
+    item: ImportItem,
+    policy: ImportPolicy,
+    summary: &mut ImportSummary,
+) -> Result<(), String> {
+    let ImportItem {
+        path,
+        bytes,
+        resource,
+    } = item;
+    let components: Vec<&str> = path.split('/').collect();
+    if bytes.is_none() {
+        ensure_rpf7_directory(base, &components, summary, &path)?;
+        return Ok(());
+    }
+    let Some((name, parents)) = components.split_last() else {
+        return Err("choose a valid entry path".into());
+    };
+    let parent = ensure_rpf7_directory(base, parents, summary, &path)?;
+    let Rpf7ImportKind::Directory(children) = &mut parent.kind else {
+        return Err(format!("cannot replace a folder with a file: {path}"));
+    };
+    if let Some(position) = children
+        .iter()
+        .position(|child| child.name.eq_ignore_ascii_case(name))
+    {
+        let Rpf7ImportKind::File(existing) = &mut children[position].kind else {
+            return Err(format!("cannot replace a folder with a file: {path}"));
+        };
+        if policy == ImportPolicy::Skip {
+            summary.skipped += 1;
+            return Ok(());
+        }
+        let replacement = rpf7_import_file(&path, bytes.expect("file item"), resource)?;
+        let compatible = matches!(
+            (&existing.kind, &replacement.kind),
+            (
+                PlanKind::Binary {
+                    encrypted: false,
+                    ..
+                },
+                PlanKind::Binary { .. }
+            ) | (PlanKind::Resource { .. }, PlanKind::Resource { .. })
+        );
+        if !compatible {
+            return Err(format!(
+                "the entry type does not match the replacement: {path}"
+            ));
+        }
+        let name_offset = existing.name_offset;
+        existing.kind = replacement.kind;
+        existing.data = replacement.data;
+        existing.name_offset = name_offset;
+        summary.replaced += 1;
+    } else {
+        let plan = rpf7_import_file(&path, bytes.expect("file item"), resource)?;
+        children.push(Rpf7ImportNode {
+            name: (*name).to_owned(),
+            name_offset: None,
+            kind: Rpf7ImportKind::File(plan),
+        });
+        summary.added += 1;
+    }
+    Ok(())
+}
+
+fn import_name_offset(
+    existing: Option<usize>,
+    name: &str,
+    names: &mut Vec<u8>,
+    limit: Option<usize>,
+) -> Result<usize, String> {
+    if let Some(offset) = existing {
+        return Ok(offset);
+    }
+    let offset = names.len();
+    if limit.is_some_and(|limit| offset > limit) {
+        return Err("the name table is too large".into());
+    }
+    names.extend_from_slice(name.as_bytes());
+    names.push(0);
+    Ok(offset)
+}
+
+fn flatten_rpf7_import(
+    node: Rpf7ImportNode,
+    names: &mut Vec<u8>,
+    out: &mut Vec<PlanEntry>,
+) -> Result<(), String> {
+    let Rpf7ImportKind::Directory(children) = node.kind else {
+        return Err("the root entry is not a directory".into());
+    };
+    let offset = import_name_offset(node.name_offset, &node.name, names, None)?;
+    out.push(PlanEntry {
+        name_offset: offset,
+        kind: PlanKind::Directory { first: 0, count: 0 },
+        data: PlanData::None,
+    });
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((0usize, children));
+    while let Some((directory, children)) = queue.pop_front() {
+        let first = out.len();
+        let count = children.len();
+        for child in children {
+            let index = out.len();
+            match child.kind {
+                Rpf7ImportKind::Directory(grandchildren) => {
+                    let offset = import_name_offset(child.name_offset, &child.name, names, None)?;
+                    out.push(PlanEntry {
+                        name_offset: offset,
+                        kind: PlanKind::Directory { first: 0, count: 0 },
+                        data: PlanData::None,
+                    });
+                    queue.push_back((index, grandchildren));
+                }
+                Rpf7ImportKind::File(mut plan) => {
+                    let offset = import_name_offset(
+                        child.name_offset,
+                        &child.name,
+                        names,
+                        Some(u16::MAX as usize),
+                    )?;
+                    plan.name_offset = offset;
+                    out.push(plan);
+                }
+            }
+        }
+        let first = u32::try_from(first).map_err(|_| "too many entries".to_owned())?;
+        let count = u32::try_from(count).map_err(|_| "too many entries".to_owned())?;
+        out[directory].kind = PlanKind::Directory { first, count };
+    }
+    Ok(())
+}
+
+/// Adds and/or replaces many files and folders in one RPF7 rewrite. All other
+/// entries are copied byte-for-byte, and new/replaced entries are stored
+/// uncompressed.
+pub fn import_rpf7_items(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    base_dir: usize,
+    items: Vec<ImportItem>,
+    policy: ImportPolicy,
+) -> Result<ImportSummary, String> {
+    if !matches!(archive.header.encryption, ENCRYPTION_NONE | ENCRYPTION_OPEN) {
+        return Err("the archive table of contents is encrypted".into());
+    }
+    archive_dir_components(archive, base_dir)?;
+    validate_import_items(&items)?;
+    let (mut names, plans) = plan_from_archive(source, archive)?;
+    let count = plans.len();
+    if count == 0 || archive.entries.len() != count || !archive.entries[0].is_dir() {
+        return Err("the archive entry table is malformed".into());
+    }
+    let mut children = vec![Vec::new(); count];
+    for (index, entry) in archive.entries.iter().enumerate().skip(1) {
+        let parent = entry
+            .parent
+            .filter(|parent| *parent < count)
+            .ok_or_else(|| "the archive contains unreachable entries".to_owned())?;
+        children[parent].push(index);
+    }
+    let mut plans: Vec<Option<PlanEntry>> = plans.into_iter().map(Some).collect();
+    let mut visited = 0usize;
+    let mut root = build_rpf7_import_node(&children, &names, &mut plans, 0, 0, &mut visited)?;
+    if visited != count {
+        return Err("the archive contains unreachable entries".into());
+    }
+    if !matches!(root.kind, Rpf7ImportKind::Directory(_)) {
+        return Err("the root entry is not a directory".into());
+    }
+    let base_parts = archive_dir_components(archive, base_dir)?;
+    let base_refs: Vec<&str> = base_parts.iter().map(String::as_str).collect();
+    let mut summary = ImportSummary::default();
+    let base = ensure_rpf7_directory(&mut root, &base_refs, &mut summary, &base_parts.join("/"))?;
+    for item in items {
+        apply_rpf7_import_item(base, item, policy, &mut summary)?;
+    }
+    let mut out_plans = Vec::with_capacity(count);
+    flatten_rpf7_import(root, &mut names, &mut out_plans)?;
+    write_rpf7_plan(
+        source,
+        destination,
+        archive.header.encryption,
+        &names,
+        &out_plans,
+    )?;
+    Ok(summary)
+}
+
+struct LegacyImportNode {
+    name: String,
+    kind: LegacyImportKind,
+}
+
+enum LegacyImportKind {
+    Directory(Vec<LegacyImportNode>),
+    File { kind: LegacyKind, data: PlanData },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_legacy_import_node(
+    children: &[Vec<usize>],
+    plans: &mut [Option<LegacyPlan>],
+    index: usize,
+    depth: usize,
+    visited: &mut usize,
+) -> Result<LegacyImportNode, String> {
+    if depth > 256 {
+        return Err("the archive directory tree is too deep".into());
+    }
+    if index >= plans.len() {
+        return Err("the archive contains unreachable entries".into());
+    }
+    *visited += 1;
+    let plan = plans[index]
+        .take()
+        .ok_or_else(|| "the archive contains unreachable entries".to_owned())?;
+    match plan.kind {
+        LegacyKind::Directory { .. } => {
+            let mut nodes = Vec::with_capacity(children[index].len());
+            for &child in &children[index] {
+                nodes.push(build_legacy_import_node(
+                    children,
+                    plans,
+                    child,
+                    depth + 1,
+                    visited,
+                )?);
+            }
+            Ok(LegacyImportNode {
+                name: plan.name,
+                kind: LegacyImportKind::Directory(nodes),
+            })
+        }
+        kind => {
+            if !children[index].is_empty() {
+                return Err("a file entry has children".into());
+            }
+            Ok(LegacyImportNode {
+                name: plan.name,
+                kind: LegacyImportKind::File {
+                    kind,
+                    data: plan.data,
+                },
+            })
+        }
+    }
+}
+
+fn ensure_legacy_directory<'a>(
+    node: &'a mut LegacyImportNode,
+    components: &[&str],
+    summary: &mut ImportSummary,
+    full: &str,
+) -> Result<&'a mut LegacyImportNode, String> {
+    let Some((name, rest)) = components.split_first() else {
+        return Ok(node);
+    };
+    let LegacyImportKind::Directory(children) = &mut node.kind else {
+        return Err(format!("cannot replace a folder with a file: {full}"));
+    };
+    let position = match children
+        .iter()
+        .position(|child| child.name.eq_ignore_ascii_case(name))
+    {
+        Some(position) => position,
+        None => {
+            children.push(LegacyImportNode {
+                name: (*name).to_owned(),
+                kind: LegacyImportKind::Directory(Vec::new()),
+            });
+            summary.created_folders += 1;
+            children.len() - 1
+        }
+    };
+    if !matches!(children[position].kind, LegacyImportKind::Directory(_)) {
+        return Err(format!("cannot replace a file with a folder: {full}"));
+    }
+    ensure_legacy_directory(&mut children[position], rest, summary, full)
+}
+
+fn legacy_import_file(
+    version: u32,
+    name: &str,
+    bytes: Vec<u8>,
+    resource: bool,
+) -> Result<LegacyPlan, String> {
+    let entry = if resource {
+        LegacyNew::Resource(bytes)
+    } else {
+        LegacyNew::Binary(bytes)
+    };
+    new_legacy_plan(version, name.to_owned(), entry)
+}
+
+fn apply_legacy_import_item(
+    version: u32,
+    base: &mut LegacyImportNode,
+    item: ImportItem,
+    policy: ImportPolicy,
+    summary: &mut ImportSummary,
+) -> Result<(), String> {
+    let ImportItem {
+        path,
+        bytes,
+        resource,
+    } = item;
+    let components: Vec<&str> = path.split('/').collect();
+    if bytes.is_none() {
+        ensure_legacy_directory(base, &components, summary, &path)?;
+        return Ok(());
+    }
+    let Some((name, parents)) = components.split_last() else {
+        return Err("choose a valid entry path".into());
+    };
+    let parent = ensure_legacy_directory(base, parents, summary, &path)?;
+    let LegacyImportKind::Directory(children) = &mut parent.kind else {
+        return Err(format!("cannot replace a folder with a file: {path}"));
+    };
+    if let Some(position) = children
+        .iter()
+        .position(|child| child.name.eq_ignore_ascii_case(name))
+    {
+        let LegacyImportKind::File { kind, data } = &mut children[position].kind else {
+            return Err(format!("cannot replace a folder with a file: {path}"));
+        };
+        if policy == ImportPolicy::Skip {
+            summary.skipped += 1;
+            return Ok(());
+        }
+        let replacement = legacy_import_file(version, name, bytes.expect("file item"), resource)?;
+        let compatible = matches!(
+            (&*kind, &replacement.kind),
+            (LegacyKind::Binary { .. }, LegacyKind::Binary { .. })
+                | (LegacyKind::Resource { .. }, LegacyKind::Resource { .. })
+        );
+        if !compatible {
+            return Err(format!(
+                "the entry type does not match the replacement: {path}"
+            ));
+        }
+        *kind = replacement.kind;
+        *data = replacement.data;
+        summary.replaced += 1;
+    } else {
+        let plan = legacy_import_file(version, name, bytes.expect("file item"), resource)?;
+        children.push(LegacyImportNode {
+            name: (*name).to_owned(),
+            kind: LegacyImportKind::File {
+                kind: plan.kind,
+                data: plan.data,
+            },
+        });
+        summary.added += 1;
+    }
+    Ok(())
+}
+
+fn flatten_legacy_import(node: LegacyImportNode, out: &mut Vec<LegacyPlan>) -> Result<(), String> {
+    let LegacyImportKind::Directory(children) = node.kind else {
+        return Err("the root entry is not a directory".into());
+    };
+    out.push(LegacyPlan {
+        name: node.name,
+        kind: LegacyKind::Directory { first: 0, count: 0 },
+        data: PlanData::None,
+    });
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((0usize, children));
+    while let Some((directory, children)) = queue.pop_front() {
+        let first = out.len();
+        let count = children.len();
+        for child in children {
+            let index = out.len();
+            match child.kind {
+                LegacyImportKind::Directory(grandchildren) => {
+                    out.push(LegacyPlan {
+                        name: child.name,
+                        kind: LegacyKind::Directory { first: 0, count: 0 },
+                        data: PlanData::None,
+                    });
+                    queue.push_back((index, grandchildren));
+                }
+                LegacyImportKind::File { kind, data } => out.push(LegacyPlan {
+                    name: child.name,
+                    kind,
+                    data,
+                }),
+            }
+        }
+        let first = u32::try_from(first).map_err(|_| "too many entries".to_owned())?;
+        let count = u32::try_from(count).map_err(|_| "too many entries".to_owned())?;
+        out[directory].kind = LegacyKind::Directory { first, count };
+    }
+    Ok(())
+}
+
+/// Adds and/or replaces many files and folders in one legacy RPF rewrite.
+/// Untouched entries keep their stored bytes; new/replaced entries are stored
+/// uncompressed.
+pub fn import_legacy_items(
+    source: &Path,
+    destination: &Path,
+    archive: &RpfArchive,
+    base_dir: usize,
+    items: Vec<ImportItem>,
+    policy: ImportPolicy,
+) -> Result<ImportSummary, String> {
+    let version = archive.header.version;
+    if !matches!(version, RPF2_MAGIC | RPF3_MAGIC | RPF4_MAGIC | RPF6_MAGIC) {
+        return Err("this archive version cannot be written".into());
+    }
+    archive_dir_components(archive, base_dir)?;
+    validate_import_items(&items)?;
+    let plans = plan_from_legacy(source, archive)?;
+    let count = plans.len();
+    if count == 0 || archive.entries.len() != count || !archive.entries[0].is_dir() {
+        return Err("the archive entry table is malformed".into());
+    }
+    let mut children = vec![Vec::new(); count];
+    for (index, entry) in archive.entries.iter().enumerate().skip(1) {
+        let parent = entry
+            .parent
+            .filter(|parent| *parent < count)
+            .ok_or_else(|| "the archive contains unreachable entries".to_owned())?;
+        children[parent].push(index);
+    }
+    let mut plans: Vec<Option<LegacyPlan>> = plans.into_iter().map(Some).collect();
+    let mut visited = 0usize;
+    let mut root = build_legacy_import_node(&children, &mut plans, 0, 0, &mut visited)?;
+    if visited != count {
+        return Err("the archive contains unreachable entries".into());
+    }
+    if !matches!(root.kind, LegacyImportKind::Directory(_)) {
+        return Err("the root entry is not a directory".into());
+    }
+    let base_parts = archive_dir_components(archive, base_dir)?;
+    let base_refs: Vec<&str> = base_parts.iter().map(String::as_str).collect();
+    let mut summary = ImportSummary::default();
+    let base = ensure_legacy_directory(&mut root, &base_refs, &mut summary, &base_parts.join("/"))?;
+    for item in items {
+        apply_legacy_import_item(version, base, item, policy, &mut summary)?;
+    }
+    let mut out_plans = Vec::with_capacity(count);
+    flatten_legacy_import(root, &mut out_plans)?;
+    write_legacy_plan(source, destination, version, &out_plans)?;
+    Ok(summary)
 }
 
 pub fn joaat(text: &str) -> u32 {
@@ -4468,5 +5233,245 @@ pub(crate) mod tests {
         assert_eq!(range_after_insert(5, 2, 7), (5, 3));
         assert_eq!(range_after_insert(5, 2, 3), (6, 2));
         assert_eq!(range_after_insert(5, 2, 9), (5, 2));
+    }
+
+    fn find_child(archive: &RpfArchive, parent: usize, name: &str) -> usize {
+        archive
+            .entries
+            .iter()
+            .position(|entry| entry.parent == Some(parent) && entry.name == name)
+            .unwrap_or_else(|| panic!("missing entry {name}"))
+    }
+
+    fn entry_bytes(path: &Path, archive: &RpfArchive, index: usize) -> Vec<u8> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let spec = archive.entries[index].extract_spec().unwrap();
+        let mut file = std::fs::File::open(path).unwrap();
+        file.seek(SeekFrom::Start(spec.offset)).unwrap();
+        let mut raw = vec![0u8; spec.stored_size as usize];
+        file.read_exact(&mut raw).unwrap();
+        prepare_extracted(&spec, &raw, archive.header.version).unwrap()
+    }
+
+    #[test]
+    fn imports_files_and_folders_in_one_rpf7_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let archive = parse(&std::fs::read(&source).unwrap()).unwrap();
+        let destination = dir.path().join("destination.rpf");
+        let summary = import_rpf7_items(
+            &source,
+            &destination,
+            &archive,
+            0,
+            vec![
+                ImportItem {
+                    path: "newdir".into(),
+                    bytes: None,
+                    resource: false,
+                },
+                ImportItem {
+                    path: "newdir/empty".into(),
+                    bytes: None,
+                    resource: false,
+                },
+                ImportItem {
+                    path: "newdir/a.bin".into(),
+                    bytes: Some(b"alpha".to_vec()),
+                    resource: false,
+                },
+                ImportItem {
+                    path: "newdir/sub/b.bin".into(),
+                    bytes: Some(b"beta".to_vec()),
+                    resource: false,
+                },
+                ImportItem {
+                    path: "hello.txt".into(),
+                    bytes: Some(b"ignored".to_vec()),
+                    resource: false,
+                },
+            ],
+            ImportPolicy::Skip,
+        )
+        .unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                added: 2,
+                replaced: 0,
+                skipped: 1,
+                created_folders: 3,
+            }
+        );
+        let rewritten = parse(&std::fs::read(&destination).unwrap()).unwrap();
+        let newdir = find_child(&rewritten, 0, "newdir");
+        assert_eq!(
+            sorted_children(&rewritten, newdir),
+            vec![
+                find_child(&rewritten, newdir, "empty"),
+                find_child(&rewritten, newdir, "sub"),
+                find_child(&rewritten, newdir, "a.bin"),
+            ]
+        );
+        let empty = find_child(&rewritten, newdir, "empty");
+        assert!(rewritten.entries[empty].is_dir());
+        assert!(sorted_children(&rewritten, empty).is_empty());
+        let a = find_child(&rewritten, newdir, "a.bin");
+        assert_eq!(entry_bytes(&destination, &rewritten, a), b"alpha");
+        let sub = find_child(&rewritten, newdir, "sub");
+        let b = find_child(&rewritten, sub, "b.bin");
+        assert_eq!(entry_bytes(&destination, &rewritten, b), b"beta");
+        let hello = find_child(&rewritten, 0, "hello.txt");
+        assert_eq!(entry_bytes(&destination, &rewritten, hello), b"hello");
+        let inner = find_child(&rewritten, find_child(&rewritten, 0, "folder"), "inner.bin");
+        assert_eq!(
+            entry_bytes(&destination, &rewritten, inner),
+            b"compressed data"
+        );
+
+        let replaced = dir.path().join("replaced.rpf");
+        let summary = import_rpf7_items(
+            &source,
+            &replaced,
+            &archive,
+            0,
+            vec![ImportItem {
+                path: "HELLO.TXT".into(),
+                bytes: Some(b"new".to_vec()),
+                resource: false,
+            }],
+            ImportPolicy::Replace,
+        )
+        .unwrap();
+        assert_eq!(summary.replaced, 1);
+        let rewritten = parse(&std::fs::read(&replaced).unwrap()).unwrap();
+        let hello = find_child(&rewritten, 0, "hello.txt");
+        assert_eq!(rewritten.entries[hello].name, "hello.txt");
+        assert_eq!(entry_bytes(&replaced, &rewritten, hello), b"new");
+    }
+
+    #[test]
+    fn imports_into_a_legacy_folder_and_rejects_type_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.rpf");
+        std::fs::write(&source, sample_rpf4()).unwrap();
+        let archive = parse(&std::fs::read(&source).unwrap()).unwrap();
+        let destination = dir.path().join("destination.rpf");
+        let summary = import_legacy_items(
+            &source,
+            &destination,
+            &archive,
+            0,
+            vec![
+                ImportItem {
+                    path: "mod".into(),
+                    bytes: None,
+                    resource: false,
+                },
+                ImportItem {
+                    path: "mod/data.bin".into(),
+                    bytes: Some(b"payload".to_vec()),
+                    resource: false,
+                },
+                ImportItem {
+                    path: "mod/empty".into(),
+                    bytes: None,
+                    resource: false,
+                },
+            ],
+            ImportPolicy::Replace,
+        )
+        .unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                added: 1,
+                replaced: 0,
+                skipped: 0,
+                created_folders: 2,
+            }
+        );
+        let rewritten = parse(&std::fs::read(&destination).unwrap()).unwrap();
+        let folder = find_child(&rewritten, 0, "mod");
+        let data = find_child(&rewritten, folder, "data.bin");
+        assert_eq!(entry_bytes(&destination, &rewritten, data), b"payload");
+        let empty = find_child(&rewritten, folder, "empty");
+        assert!(rewritten.entries[empty].is_dir());
+
+        let failed = dir.path().join("failed.rpf");
+        let error = import_legacy_items(
+            &source,
+            &failed,
+            &archive,
+            0,
+            vec![ImportItem {
+                path: "hello.txt/child.bin".into(),
+                bytes: Some(b"x".to_vec()),
+                resource: false,
+            }],
+            ImportPolicy::Replace,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("cannot replace a file with a folder"),
+            "{error}"
+        );
+        assert!(!failed.exists());
+    }
+
+    #[test]
+    fn imports_many_files_into_img3_and_refuses_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.img");
+        std::fs::write(&source, sample_img3()).unwrap();
+        let archive = parse_img3(&std::fs::read(&source).unwrap()).unwrap();
+        let destination = dir.path().join("destination.img");
+        let summary = import_img3_items(
+            &source,
+            &destination,
+            &archive,
+            vec![
+                ImportItem {
+                    path: "second.bin".into(),
+                    bytes: Some(b"second".to_vec()),
+                    resource: false,
+                },
+                ImportItem {
+                    path: "HELLO.TXT".into(),
+                    bytes: Some(b"new".to_vec()),
+                    resource: false,
+                },
+            ],
+            ImportPolicy::Replace,
+        )
+        .unwrap();
+        assert_eq!(
+            summary,
+            ImportSummary {
+                added: 1,
+                replaced: 1,
+                ..ImportSummary::default()
+            }
+        );
+        let rewritten = parse_img3(&std::fs::read(&destination).unwrap()).unwrap();
+        let hello = find_child(&rewritten, 0, "hello.txt");
+        assert_eq!(entry_bytes(&destination, &rewritten, hello), b"new");
+        let second = find_child(&rewritten, 0, "second.bin");
+        assert_eq!(entry_bytes(&destination, &rewritten, second), b"second");
+
+        let error = import_img3_items(
+            &source,
+            &dir.path().join("folder.img"),
+            &archive,
+            vec![ImportItem {
+                path: "folder/file.bin".into(),
+                bytes: Some(b"x".to_vec()),
+                resource: false,
+            }],
+            ImportPolicy::Skip,
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot contain folders"), "{error}");
     }
 }
