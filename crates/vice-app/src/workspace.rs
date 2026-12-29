@@ -2898,8 +2898,7 @@ impl Shell {
                         .px(px(8.)),
                     );
                 }
-                let replaceable = surface.source_bytes.is_none()
-                    && archive.is_some_and(|archive| rpf::is_writable(&archive.header))
+                let replaceable = archive.is_some_and(|archive| rpf::is_writable(&archive.header))
                     && matches!(
                         entry.kind,
                         rpf::RpfEntryKind::Binary {
@@ -2918,9 +2917,7 @@ impl Shell {
                     );
                 }
             }
-            if surface.source_bytes.is_none()
-                && archive.is_some_and(|archive| rpf::is_writable(&archive.header))
-            {
+            if archive.is_some_and(|archive| rpf::is_writable(&archive.header)) {
                 panel = panel.child(
                     action(
                         "rpf-delete-entry",
@@ -3029,8 +3026,7 @@ impl Shell {
             }
             panel
         });
-        let drop_ready = surface.source_bytes.is_none()
-            && archive.is_some_and(|archive| rpf::is_writable(&archive.header));
+        let drop_ready = archive.is_some_and(|archive| rpf::is_writable(&archive.header));
         let body = if archive.is_none() {
             if let Some(error) = &surface.error {
                 notice(ink)
@@ -3113,9 +3109,7 @@ impl Shell {
                             .disabled(surface.selection.is_empty()),
                         )
                         .when(
-                            archive.is_some_and(|archive| {
-                                surface.source_bytes.is_none() && rpf::is_writable(&archive.header)
-                            }),
+                            archive.is_some_and(|archive| rpf::is_writable(&archive.header)),
                             |bar| {
                                 bar.child(
                                     action(

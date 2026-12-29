@@ -501,7 +501,7 @@
   "rpf.preview_texture": "Preview Texture",
   "rpf.preview_model": "Preview Model",
   "rpf.open_nested": "Open Nested Archive",
-  "rpf.nested_read_only": "Nested archives are read-only.",
+  "rpf.nested_read_only": "Restore Backup is only available for the outer archive.",
   "rpf.nested_depth": "Nested archives are opened too deeply.",
   "rpf.nested_unsupported": "This entry cannot be opened as a nested archive.",
   "rpf.nested_failed": "Couldn’t open the nested archive. {reason}",
@@ -533,7 +533,7 @@
   "rpf.replace_choose": "Choose a replacement file",
   "rpf.replace_done": "Replaced {name} in {archive}. The previous archive is kept as a backup.",
   "rpf.replace_failed": "Couldn’t replace the entry. {reason}",
-  "rpf.replace_unsupported": "Only binary and resource entries in unencrypted RPF2, RPF3, RPF6, and RPF7 archives can be replaced.",
+  "rpf.replace_unsupported": "Only binary and resource entries in readable RPF2, RPF3, RPF4, RPF6, RPF7, and IMG3 archives can be replaced.",
   "rpf.restore_backup": "Restore Backup",
   "rpf.restore_done": "Restored {path} from its backup.",
   "rpf.restore_failed": "Couldn’t restore the backup. {reason}",
@@ -969,5 +969,6 @@
   "rpf.reason_import_img3_folders": "IMG3 archives cannot contain folders.",
   "rpf.reason_import_duplicate": "The selection contains duplicate entries.",
   "rpf.reason_import_large": "The selection is too large.",
-  "rpf.reason_import_too_deep": "The folder tree is too deep."
+  "rpf.reason_import_too_deep": "The folder tree is too deep.",
+  "rpf.reason_changed_nested": "The archive changed while editing."
 }

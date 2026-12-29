@@ -501,7 +501,7 @@
   "rpf.preview_texture": "Просмотр текстуры",
   "rpf.preview_model": "Просмотр модели",
   "rpf.open_nested": "Открыть вложенный архив",
-  "rpf.nested_read_only": "Вложенные архивы доступны только для чтения.",
+  "rpf.nested_read_only": "Восстановление резервной копии доступно только для внешнего архива.",
   "rpf.nested_depth": "Слишком глубокая вложенность архивов.",
   "rpf.nested_unsupported": "Эту запись нельзя открыть как вложенный архив.",
   "rpf.nested_failed": "Не удалось открыть вложенный архив. {reason}",
@@ -533,7 +533,7 @@
   "rpf.replace_choose": "Выберите файл замены",
   "rpf.replace_done": "Запись {name} заменена в {archive}. Исходный архив сохранён как резервная копия.",
   "rpf.replace_failed": "Не удалось заменить запись. {reason}",
-  "rpf.replace_unsupported": "Можно заменять только бинарные записи и ресурсы в незашифрованных архивах RPF2, RPF3, RPF6 и RPF7.",
+  "rpf.replace_unsupported": "Заменять можно только бинарные и ресурсные записи в читаемых архивах RPF2, RPF3, RPF4, RPF6, RPF7 и IMG3.",
   "rpf.restore_backup": "Восстановить копию",
   "rpf.restore_done": "Архив {path} восстановлен из резервной копии.",
   "rpf.restore_failed": "Не удалось восстановить резервную копию. {reason}",
@@ -969,5 +969,6 @@
   "rpf.reason_import_img3_folders": "Архивы IMG3 не могут содержать папки.",
   "rpf.reason_import_duplicate": "В выборке есть повторяющиеся элементы.",
   "rpf.reason_import_large": "Выборка слишком большая.",
-  "rpf.reason_import_too_deep": "Слишком глубокое дерево папок."
+  "rpf.reason_import_too_deep": "Слишком глубокое дерево папок.",
+  "rpf.reason_changed_nested": "Архив изменился во время редактирования."
 }

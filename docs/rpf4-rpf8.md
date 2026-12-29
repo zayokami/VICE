@@ -1,9 +1,9 @@
 # RPF4 and RPF8 research
 
 Researched 2026-12-06 from independent public format readers and format notes.
-On 2026-12-07 a real Max Payne 3 install became available; RPF4 is now read-only
-in VICE and was validated against a retail DLC archive. RPF8 still has no local
-sample, so VICE only identifies it; it does not parse or write RPF8.
+On 2026-12-07 a real Max Payne 3 install became available; RPF4 was validated
+against a retail DLC archive and is read and written by VICE. RPF8 still has no
+local sample, so VICE only identifies it; it does not parse or write RPF8.
 
 ## Version map
 

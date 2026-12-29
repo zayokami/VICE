@@ -2750,7 +2750,7 @@ fn conflict_inspector_opens_nested_archive_locations(cx: &mut TestAppContext) {
                 let location = &report.groups[*group].locations[*location];
                 (report.groups[*group].name == "hello.txt"
                     && location.archive.is_some()
-                    && location.levels == [std::path::PathBuf::from("folder/inner.rpf")])
+                    && location.levels == [std::path::PathBuf::from("inner.rpf")])
                 .then_some(index)
             })
             .expect("a nested hello.txt location")
@@ -2899,8 +2899,7 @@ fn search_opens_nested_archive_entries_at_their_inner_location(cx: &mut TestAppC
                     return false;
                 };
                 let item = &data.archives[*archive].entries[*entry];
-                item.name == "hello.txt"
-                    && item.levels == [std::path::PathBuf::from("folder/inner.rpf")]
+                item.name == "hello.txt" && item.levels == [std::path::PathBuf::from("inner.rpf")]
             })
             .expect("the nested hello.txt hit")
     });
@@ -3798,10 +3797,6 @@ fn nested_archives_open_extract_preview_and_return(cx: &mut TestAppContext) {
         assert_eq!(surface.visible, vec![1, 2, 3]);
     });
 
-    // Nested archives are read-only.
-    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
-    assert!(!cx.did_prompt_for_paths());
-
     // Extract the nested hello.txt into the project.
     view.update(|window, cx| window.click(("rpf-row", 1usize), cx));
     view.update(|window, cx| window.render_frame(cx));
@@ -3840,6 +3835,278 @@ fn nested_archives_open_extract_preview_and_return(cx: &mut TestAppContext) {
         assert!(surface.nested_labels.is_empty());
         assert_eq!(surface.archive.as_ref().unwrap().entries.len(), 6);
     });
+}
+
+#[gpui_kit::test]
+fn nested_archives_can_replace_add_and_delete_entries(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let outer_path = write_nested_outer(temp.path());
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/outer.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    let inner_row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        let archive = surface.archive.as_ref().unwrap();
+        surface
+            .visible
+            .iter()
+            .position(|index| archive.entries[*index].name == "inner.rpf")
+            .unwrap()
+    });
+    view.update(|window, cx| window.click(("rpf-row", inner_row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("rpf-open-nested", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        surface.levels.len() == 1
+    }));
+
+    // Replace hello.txt inside the nested archive.
+    let hello_row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        let archive = surface.archive.as_ref().unwrap();
+        surface
+            .visible
+            .iter()
+            .position(|index| archive.entries[*index].name == "hello.txt")
+            .unwrap()
+    });
+    view.update(|window, cx| window.click(("rpf-row", hello_row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    let replacement = temp.path().join("nested-replacement.bin");
+    fs::write(&replacement, b"nested edit").unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        assert!(surface.source_bytes.is_some());
+        assert_eq!(surface.nested_labels, vec!["inner.rpf"]);
+        assert_eq!(
+            surface.nested_paths,
+            vec![std::path::PathBuf::from("inner.rpf")]
+        );
+    });
+    let inner_path = temp.path().join("check-inner.rpf");
+    let outer_archive = crate::rpf::parse_file(&outer_path).unwrap();
+    let inner_entry = outer_archive
+        .entries
+        .iter()
+        .find(|entry| entry.name == "inner.rpf")
+        .unwrap();
+    fs::write(
+        &inner_path,
+        archive_entry_bytes(&outer_path, inner_entry, outer_archive.header.version),
+    )
+    .unwrap();
+    let inner = crate::rpf::parse_file(&inner_path).unwrap();
+    let hello = archive_entry_index(&inner, "hello.txt");
+    assert_eq!(
+        archive_entry_bytes(&inner_path, &inner.entries[hello], inner.header.version),
+        b"nested edit"
+    );
+
+    // Add a file inside the nested archive.
+    let added = temp.path().join("nested-added.bin");
+    fs::write(&added, b"added below").unwrap();
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![added]));
+    cx.run_until_parked();
+    fs::write(
+        &inner_path,
+        archive_entry_bytes(&outer_path, inner_entry, outer_archive.header.version),
+    )
+    .unwrap();
+    let inner = crate::rpf::parse_file(&inner_path).unwrap();
+    let added_index = archive_entry_index(&inner, "nested-added.bin");
+    assert_eq!(
+        archive_entry_bytes(
+            &inner_path,
+            &inner.entries[added_index],
+            inner.header.version
+        ),
+        b"added below"
+    );
+
+    // Enter the nested folder and delete its file, then check the reopened
+    // nested surface restored that folder.
+    view.update(|window, cx| window.render_frame(cx));
+    let folder_row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        let archive = surface.archive.as_ref().unwrap();
+        surface
+            .visible
+            .iter()
+            .position(|index| archive.entries[*index].name == "folder")
+            .unwrap()
+    });
+    view.update(|window, cx| window.click(("rpf-row", folder_row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click(("rpf-row", 0usize), cx));
+    shell.update(cx, |shell, cx| shell.open_archive_delete_prompt(cx));
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.confirm_delete(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        assert!(surface.source_bytes.is_some());
+        let archive = surface.archive.as_ref().unwrap();
+        assert!(archive.entries[surface.current].name == "folder");
+        assert!(surface.visible.is_empty());
+    });
+    fs::write(
+        &inner_path,
+        archive_entry_bytes(&outer_path, inner_entry, outer_archive.header.version),
+    )
+    .unwrap();
+    let inner = crate::rpf::parse_file(&inner_path).unwrap();
+    assert!(inner.entries.iter().all(|entry| entry.name != "inner.bin"));
+    assert!(outer_path.with_file_name("outer.rpf.vice.bak").is_file());
+    shell.update(cx, |shell, cx| shell.archive_up(cx));
+    shell.update(cx, |shell, cx| shell.archive_up(cx));
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        assert!(surface.levels.is_empty());
+        assert!(surface.source_bytes.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn nested_archive_edits_write_through_two_outer_levels(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell) = open_assets(cx, temp.path(), 1);
+    let middle_base = temp.path().join("middle-base.rpf");
+    fs::write(&middle_base, crate::rpf::tests::sample_rpf()).unwrap();
+    let middle_archive = crate::rpf::parse_file(&middle_base).unwrap();
+    let middle_full = temp.path().join("middle-full.rpf");
+    crate::rpf::add_rpf7_file(
+        &middle_base,
+        &middle_full,
+        &middle_archive,
+        0,
+        "inner.rpf",
+        crate::rpf::tests::sample_rpf_with_resource(),
+    )
+    .unwrap();
+    let outer_base = temp.path().join("outer-base.rpf");
+    fs::write(&outer_base, crate::rpf::tests::sample_rpf()).unwrap();
+    let outer_archive = crate::rpf::parse_file(&outer_base).unwrap();
+    let outer_path = temp.path().join("demo/assets/deep.rpf");
+    crate::rpf::add_rpf7_file(
+        &outer_base,
+        &outer_path,
+        &outer_archive,
+        0,
+        "middle.rpf",
+        fs::read(&middle_full).unwrap(),
+    )
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.click("refresh", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(ElementId::Path(Path::new("assets/deep.rpf").into()), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.click("open-rpf", cx));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    for name in ["middle.rpf", "inner.rpf"] {
+        let row = cx.read(|cx| {
+            let surface = shell.read(cx).rpf.as_ref().unwrap();
+            let archive = surface.archive.as_ref().unwrap();
+            surface
+                .visible
+                .iter()
+                .position(|index| archive.entries[*index].name == name)
+                .unwrap()
+        });
+        view.update(|window, cx| window.click(("rpf-row", row), cx));
+        view.update(|window, cx| window.render_frame(cx));
+        view.update(|window, cx| window.click("rpf-open-nested", cx));
+        cx.run_until_parked();
+        view.update(|window, cx| window.render_frame(cx));
+    }
+    assert!(cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        surface.levels.len() == 2 && surface.nested_labels == vec!["middle.rpf", "inner.rpf"]
+    }));
+    let hello_row = cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        let archive = surface.archive.as_ref().unwrap();
+        surface
+            .visible
+            .iter()
+            .position(|index| archive.entries[*index].name == "hello.txt")
+            .unwrap()
+    });
+    view.update(|window, cx| window.click(("rpf-row", hello_row), cx));
+    view.update(|window, cx| window.render_frame(cx));
+    let replacement = temp.path().join("deep-replacement.bin");
+    fs::write(&replacement, b"deep edit").unwrap();
+    shell.update(cx, |shell, cx| shell.replace_archive_entry(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let surface = shell.read(cx).rpf.as_ref().unwrap();
+        assert_eq!(surface.levels.len(), 2);
+        assert_eq!(surface.nested_labels, vec!["middle.rpf", "inner.rpf"]);
+    });
+    let outer_archive = crate::rpf::parse_file(&outer_path).unwrap();
+    let middle_entry = outer_archive
+        .entries
+        .iter()
+        .find(|entry| entry.name == "middle.rpf")
+        .unwrap();
+    let middle_path = temp.path().join("check-middle.rpf");
+    fs::write(
+        &middle_path,
+        archive_entry_bytes(&outer_path, middle_entry, outer_archive.header.version),
+    )
+    .unwrap();
+    let middle_archive = crate::rpf::parse_file(&middle_path).unwrap();
+    let inner_entry = middle_archive
+        .entries
+        .iter()
+        .find(|entry| entry.name == "inner.rpf")
+        .unwrap();
+    let inner_path = temp.path().join("check-inner-deep.rpf");
+    fs::write(
+        &inner_path,
+        archive_entry_bytes(&middle_path, inner_entry, middle_archive.header.version),
+    )
+    .unwrap();
+    let inner_archive = crate::rpf::parse_file(&inner_path).unwrap();
+    let hello = archive_entry_index(&inner_archive, "hello.txt");
+    assert_eq!(
+        archive_entry_bytes(
+            &inner_path,
+            &inner_archive.entries[hello],
+            inner_archive.header.version
+        ),
+        b"deep edit"
+    );
 }
 
 #[gpui_kit::test]

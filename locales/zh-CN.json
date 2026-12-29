@@ -501,7 +501,7 @@
   "rpf.preview_texture": "预览纹理",
   "rpf.preview_model": "预览模型",
   "rpf.open_nested": "打开嵌套归档",
-  "rpf.nested_read_only": "嵌套归档为只读。",
+  "rpf.nested_read_only": "恢复备份仅适用于最外层归档。",
   "rpf.nested_depth": "嵌套层级过深。",
   "rpf.nested_unsupported": "此条目无法作为嵌套归档打开。",
   "rpf.nested_failed": "无法打开嵌套归档。{reason}",
@@ -533,7 +533,7 @@
   "rpf.replace_choose": "选择替换文件",
   "rpf.replace_done": "已替换 {archive} 中的 {name}。原归档已保留为备份。",
   "rpf.replace_failed": "无法替换该条目。{reason}",
-  "rpf.replace_unsupported": "仅支持替换未加密 RPF2、RPF3、RPF6、RPF7 归档中的二进制和资源条目。",
+  "rpf.replace_unsupported": "只有可读取归档中的二进制和资源条目可以替换（RPF2、RPF3、RPF4、RPF6、RPF7 和 IMG3）。",
   "rpf.restore_backup": "恢复备份",
   "rpf.restore_done": "已从备份恢复 {path}。",
   "rpf.restore_failed": "无法恢复备份。{reason}",
@@ -969,5 +969,6 @@
   "rpf.reason_import_img3_folders": "IMG3 归档不能包含文件夹。",
   "rpf.reason_import_duplicate": "所选内容包含重复条目。",
   "rpf.reason_import_large": "所选内容过大。",
-  "rpf.reason_import_too_deep": "文件夹层级过深。"
+  "rpf.reason_import_too_deep": "文件夹层级过深。",
+  "rpf.reason_changed_nested": "编辑期间归档已发生变化。"
 }

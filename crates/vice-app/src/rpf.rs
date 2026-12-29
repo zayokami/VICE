@@ -232,11 +232,13 @@ pub fn is_decryptable(header: &RpfHeader) -> bool {
     }
 }
 
+#[derive(Clone)]
 pub struct RpfArchive {
     pub header: RpfHeader,
     pub entries: Vec<RpfEntry>,
 }
 
+#[derive(Clone)]
 pub struct RpfEntry {
     pub name: String,
     pub parent: Option<usize>,
@@ -1581,14 +1583,19 @@ pub fn parse_any_file(path: &Path) -> Result<RpfArchive, String> {
     parse_with_debug(&toc, debug.as_deref()).map_err(|error| error.to_string())
 }
 
-/// Adjusts one directory range for a plan inserted at `insert_at`. An insertion
-/// at an empty directory's start becomes its first child.
-fn range_after_insert(first: u32, count: u32, insert_at: usize) -> (u32, u32) {
-    let start = first as usize;
-    let length = count as usize;
-    let shifted = start + usize::from(start > insert_at);
-    let grown = length + usize::from(insert_at >= start && insert_at <= start + length);
-    (shifted as u32, grown as u32)
+/// Adjusts one directory range for a plan inserted at `insert_at`. Only the
+/// parent directory grows; every directory whose children start at or after the
+/// insertion point shifts. Direct children ranges are disjoint, so a boundary
+/// insertion at a sibling directory's start must shift that sibling instead of
+/// swallowing the new entry.
+fn range_after_insert(first: u32, count: u32, insert_at: usize, is_target: bool) -> (u32, u32) {
+    if is_target {
+        (first, count.saturating_add(1))
+    } else if insert_at <= first as usize {
+        (first.saturating_add(1), count)
+    } else {
+        (first, count)
+    }
 }
 
 fn align_512(value: u64) -> u64 {
@@ -2146,9 +2153,9 @@ pub fn add_rpf7_file(
         .checked_add(count)
         .filter(|index| *index <= plans.len())
         .ok_or_else(|| "the directory range is out of bounds".to_owned())?;
-    for plan in &mut plans {
+    for (index, plan) in plans.iter_mut().enumerate() {
         if let PlanKind::Directory { first, count } = &mut plan.kind {
-            (*first, *count) = range_after_insert(*first, *count, insert_at);
+            (*first, *count) = range_after_insert(*first, *count, insert_at, index == parent);
         }
     }
     plans.insert(
@@ -2230,9 +2237,9 @@ pub fn add_rpf7_resource(
         .checked_add(count)
         .filter(|index| *index <= plans.len())
         .ok_or_else(|| "the directory range is out of bounds".to_owned())?;
-    for plan in &mut plans {
+    for (index, plan) in plans.iter_mut().enumerate() {
         if let PlanKind::Directory { first, count } = &mut plan.kind {
-            (*first, *count) = range_after_insert(*first, *count, insert_at);
+            (*first, *count) = range_after_insert(*first, *count, insert_at, index == parent);
         }
     }
     plans.insert(
@@ -2823,9 +2830,9 @@ fn legacy_insert(
         .filter(|index| *index as usize <= plans.len())
         .ok_or_else(|| "the directory range is out of bounds".to_owned())?
         as usize;
-    for entry in plans.iter_mut() {
+    for (index, entry) in plans.iter_mut().enumerate() {
         if let LegacyKind::Directory { first, count } = &mut entry.kind {
-            (*first, *count) = range_after_insert(*first, *count, insert_at);
+            (*first, *count) = range_after_insert(*first, *count, insert_at, index == parent);
         }
     }
     plans.insert(insert_at, plan);
@@ -3720,6 +3727,8 @@ pub struct RpfSurface {
     pub levels: Vec<ArchiveLevel>,
     /// Names of the nested archives from the outermost inward.
     pub nested_labels: Vec<String>,
+    /// Entry paths of the nested archives, aligned with `levels`.
+    pub nested_paths: Vec<PathBuf>,
 }
 
 pub struct ArchivePreview {
@@ -5228,11 +5237,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn adding_to_an_empty_directory_keeps_the_new_entry_in_range() {
-        assert_eq!(range_after_insert(5, 0, 5), (5, 1));
-        assert_eq!(range_after_insert(5, 2, 7), (5, 3));
-        assert_eq!(range_after_insert(5, 2, 3), (6, 2));
-        assert_eq!(range_after_insert(5, 2, 9), (5, 2));
+    fn range_updates_keep_directory_children_disjoint() {
+        assert_eq!(range_after_insert(5, 0, 5, true), (5, 1));
+        assert_eq!(range_after_insert(5, 2, 7, true), (5, 3));
+        // Directories after the insertion point shift, including one that
+        // starts exactly at the boundary.
+        assert_eq!(range_after_insert(5, 2, 3, false), (6, 2));
+        assert_eq!(range_after_insert(5, 2, 9, false), (5, 2));
+        assert_eq!(range_after_insert(5, 2, 5, false), (6, 2));
     }
 
     fn find_child(archive: &RpfArchive, parent: usize, name: &str) -> usize {
@@ -5418,6 +5430,67 @@ pub(crate) mod tests {
             "{error}"
         );
         assert!(!failed.exists());
+    }
+
+    #[test]
+    fn replaces_a_compressed_entry_without_disturbing_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let archive = parse_file(&source).unwrap();
+        assert!(matches!(
+            archive.entries[4].kind,
+            RpfEntryKind::Binary {
+                packed_size: 17,
+                unpacked_size: 15,
+                ..
+            }
+        ));
+        let destination = dir.path().join("destination.rpf");
+        replace_rpf7_entry(&source, &destination, &archive, 4, b"plain replacement").unwrap();
+        let rewritten = parse_file(&destination).unwrap();
+        assert_eq!(
+            entry_bytes(&destination, &rewritten, 4),
+            b"plain replacement"
+        );
+        let hello = find_child(&rewritten, 0, "hello.txt");
+        assert_eq!(entry_bytes(&destination, &rewritten, hello), b"hello");
+        let folder = find_child(&rewritten, 0, "folder");
+        let inner = find_child(&rewritten, folder, "inner.bin");
+        assert_eq!(
+            entry_bytes(&destination, &rewritten, inner),
+            b"plain replacement"
+        );
+    }
+
+    #[test]
+    fn adding_a_root_file_does_not_overlap_a_child_directory_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.rpf");
+        std::fs::write(&source, sample_rpf()).unwrap();
+        let archive = parse_file(&source).unwrap();
+        let destination = dir.path().join("destination.rpf");
+        let added = add_rpf7_file(
+            &source,
+            &destination,
+            &archive,
+            0,
+            "root.bin",
+            b"root".to_vec(),
+        )
+        .unwrap();
+        let rewritten = parse_file(&destination).unwrap();
+        let root = find_child(&rewritten, 0, "root.bin");
+        assert_eq!(root, added);
+        assert_eq!(entry_bytes(&destination, &rewritten, root), b"root");
+        let folder = find_child(&rewritten, 0, "folder");
+        let inner = find_child(&rewritten, folder, "inner.bin");
+        assert_eq!(
+            entry_bytes(&destination, &rewritten, inner),
+            b"compressed data"
+        );
+        let children = sorted_children(&rewritten, folder);
+        assert_eq!(children, vec![inner]);
     }
 
     #[test]

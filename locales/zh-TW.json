@@ -501,7 +501,7 @@
   "rpf.preview_texture": "預覽紋理",
   "rpf.preview_model": "預覽模型",
   "rpf.open_nested": "開啟巢狀封存",
-  "rpf.nested_read_only": "巢狀封存為唯讀。",
+  "rpf.nested_read_only": "還原備份僅適用於最外層封存。",
   "rpf.nested_depth": "巢狀層級過深。",
   "rpf.nested_unsupported": "此項目無法作為巢狀封存開啟。",
   "rpf.nested_failed": "無法開啟巢狀封存。{reason}",
@@ -533,7 +533,7 @@
   "rpf.replace_choose": "選擇取代檔案",
   "rpf.replace_done": "已取代 {archive} 中的 {name}。原封存已保留為備份。",
   "rpf.replace_failed": "無法取代該項目。{reason}",
-  "rpf.replace_unsupported": "僅支援取代未加密 RPF2、RPF3、RPF6、RPF7 封存中的二進位與資源項目。",
+  "rpf.replace_unsupported": "只有可讀取封存中的二進位和資源項目可以取代（RPF2、RPF3、RPF4、RPF6、RPF7 和 IMG3）。",
   "rpf.restore_backup": "還原備份",
   "rpf.restore_done": "已從備份還原 {path}。",
   "rpf.restore_failed": "無法還原備份。{reason}",
@@ -969,5 +969,6 @@
   "rpf.reason_import_img3_folders": "IMG3 封存不能包含資料夾。",
   "rpf.reason_import_duplicate": "所選內容包含重複項目。",
   "rpf.reason_import_large": "所選內容過大。",
-  "rpf.reason_import_too_deep": "資料夾層級過深。"
+  "rpf.reason_import_too_deep": "資料夾層級過深。",
+  "rpf.reason_changed_nested": "編輯期間封存已發生變化。"
 }
