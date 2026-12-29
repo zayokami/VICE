@@ -141,10 +141,14 @@ outside the current scope; VICE only identifies the magic.
 
 ## Current VICE behaviour
 
-- `rpf::parse_header` recognises RPF4 and RPF8 headers and `rpf::version_label`
-  / `rpf::version_game` name the format and title.
-- Properties shows the format and game and says it is not supported yet.
-- Search, the archive surface, extraction, and writing skip these archives.
+- `rpf::parse_header` recognises the RPF4 and RPF8 headers and
+  `rpf::version_label` / `rpf::version_game` name the format and title.
+- RPF4 (Max Payne 3) is browsed, searched, extracted, and edited (replace, batch
+  add/folder import, delete, nested-archive write-through) like the other
+  supported archive versions.
+- RPF8 (Red Dead Redemption 2) is identified only: Properties names the format
+  and title and says it is not supported yet, and archive browsing, search,
+  extraction, and writing skip it. RPF9 (GTA VI) is likewise identified only.
 - Nothing is guessed from magic alone: contents are not parsed.
 
 ## Next steps

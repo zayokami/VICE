@@ -4539,6 +4539,20 @@ impl Shell {
             "rpf.import_conflicts",
             &[("count", &prompt.conflicts.to_string())],
         );
+        let conflict_preview = (!prompt.conflict_names.is_empty()).then(|| {
+            let shown = prompt
+                .conflict_names
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if prompt.conflict_names.len() > 8 {
+                format!("{shown} …")
+            } else {
+                shown
+            }
+        });
         Some(
             div()
                 .id("archive-import-backdrop")
@@ -4609,6 +4623,16 @@ impl Shell {
                                 .whitespace_normal()
                                 .child(conflicts),
                         )
+                        .when_some(conflict_preview, |panel, names| {
+                            panel.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(size::META))
+                                    .text_color(ink.quiet)
+                                    .child(names),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()

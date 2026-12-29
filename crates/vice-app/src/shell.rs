@@ -2334,6 +2334,7 @@ pub(crate) struct ArchiveImportPrompt {
     pub(crate) files: usize,
     pub(crate) folders: usize,
     pub(crate) conflicts: usize,
+    pub(crate) conflict_names: Vec<String>,
     pub(crate) total_bytes: u64,
     pub(crate) base_path: String,
     pub(crate) focus: FocusHandle,
@@ -8305,6 +8306,18 @@ impl Shell {
             .remove(&archive_lock_key(path));
     }
 
+    /// Whether an archive at this project-relative path has a rewrite in flight.
+    pub(crate) fn archive_is_writing(&self, path: &Path) -> bool {
+        let Some(project) = &self.project else {
+            return false;
+        };
+        let disk = project.root.join(path);
+        self.archive_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&archive_lock_key(&disk))
+    }
+
     /// Whether a write completion still belongs to the open archive and project.
     fn archive_surface_is(&self, project_id: uuid::Uuid, surface: u64) -> bool {
         self.project
@@ -12584,10 +12597,17 @@ impl Shell {
         }
         let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
+        let conflict_names = plan
+            .files
+            .iter()
+            .filter(|file| file.existing_resource.is_some())
+            .map(|file| file.relative.clone())
+            .collect();
         self.archive_import = Some(ArchiveImportPrompt {
             files: plan.files.len(),
             folders: plan.folders.len(),
             conflicts: plan.conflicts,
+            conflict_names,
             total_bytes: plan.total_bytes,
             base_path: plan.base_path.clone(),
             focus,

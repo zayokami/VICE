@@ -3617,6 +3617,16 @@ fn archive_import_conflicts_offer_skip_replace_and_cancel(cx: &mut TestAppContex
 
     shell.update(cx, |shell, cx| shell.add_archive_file(cx));
     assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![incoming.clone()]));
+    cx.run_until_parked();
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| window.press("escape", cx));
+    cx.run_until_parked();
+    assert!(cx.read(|cx| shell.read(cx).archive_import.is_none()));
+    assert_eq!(fs::read(&archive_path).unwrap(), original);
+
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|_| Some(vec![incoming]));
     cx.run_until_parked();
     view.update(|window, cx| window.render_frame(cx));
@@ -3632,6 +3642,92 @@ fn archive_import_conflicts_offer_skip_replace_and_cancel(cx: &mut TestAppContex
             archive.header.version
         ),
         b"new hello"
+    );
+}
+
+#[gpui_kit::test]
+fn archive_import_replace_converts_a_dds_to_a_ytd_resource(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell, archive_path) = open_sample_archive(
+        cx,
+        temp.path(),
+        "assets/pack.rpf",
+        crate::rpf::tests::sample_rpf_with_resource(),
+    );
+    let incoming = temp.path().join("incoming/tex.ytd");
+    fs::create_dir_all(incoming.parent().unwrap()).unwrap();
+    fs::write(&incoming, crate::texture::sample_dxt1()).unwrap();
+    let mut view = VisualTestContext::from_window(handle, cx);
+    shell.update(cx, |shell, cx| shell.add_archive_file(cx));
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![incoming]));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let prompt = shell.read(cx).archive_import.as_ref().unwrap();
+        assert_eq!(prompt.conflict_names, vec!["tex.ytd"]);
+    });
+    view.update(|window, cx| window.render_frame(cx));
+    assert!(view.debug_bounds("archive-import").is_some());
+    view.update(|window, cx| window.click("archive-import-replace", cx));
+    cx.run_until_parked();
+    let archive = crate::rpf::parse_file(&archive_path).unwrap();
+    let index = archive_entry_index(&archive, "tex.ytd");
+    let resource = archive_entry_bytes(
+        &archive_path,
+        &archive.entries[index],
+        archive.header.version,
+    );
+    let dictionary = crate::ytd::parse(&resource).unwrap();
+    assert_eq!(dictionary.textures.len(), 1);
+    assert_eq!(dictionary.textures[0].name, "tex");
+    assert_eq!(
+        (dictionary.textures[0].width, dictionary.textures[0].height),
+        (4, 4)
+    );
+}
+
+#[gpui_kit::test]
+fn archive_edit_buttons_disable_while_a_write_is_running(cx: &mut TestAppContext) {
+    let temp = tempdir().unwrap();
+    let (handle, shell, archive_path) = open_sample_archive(
+        cx,
+        temp.path(),
+        "assets/pack.rpf",
+        crate::rpf::tests::sample_rpf(),
+    );
+    let mut view = VisualTestContext::from_window(handle, cx);
+    view.update(|window, cx| window.render_frame(cx));
+    view.update(|window, cx| {
+        shell.update(cx, |shell, _| {
+            shell
+                .archive_writes
+                .lock()
+                .unwrap()
+                .insert(crate::shell::archive_lock_key(&archive_path));
+        });
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        view.update(|window, _| window.find("rpf-add-file").disabled()),
+        Some(true)
+    );
+    assert_eq!(
+        view.update(|window, _| window.find("rpf-add-folder").disabled()),
+        Some(true)
+    );
+    view.update(|window, cx| {
+        shell.update(cx, |shell, _| {
+            shell
+                .archive_writes
+                .lock()
+                .unwrap()
+                .remove(&crate::shell::archive_lock_key(&archive_path));
+        });
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        view.update(|window, _| window.find("rpf-add-file").disabled()),
+        None
     );
 }
 

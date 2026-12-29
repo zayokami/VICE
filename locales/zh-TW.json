@@ -970,5 +970,6 @@
   "rpf.reason_import_duplicate": "所選內容包含重複項目。",
   "rpf.reason_import_large": "所選內容過大。",
   "rpf.reason_import_too_deep": "資料夾層級過深。",
-  "rpf.reason_changed_nested": "編輯期間封存已發生變化。"
+  "rpf.reason_changed_nested": "編輯期間封存已發生變化。",
+  "rpf.writing": "正在更新封存…"
 }

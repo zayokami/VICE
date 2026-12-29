@@ -970,5 +970,6 @@
   "rpf.reason_import_duplicate": "The selection contains duplicate entries.",
   "rpf.reason_import_large": "The selection is too large.",
   "rpf.reason_import_too_deep": "The folder tree is too deep.",
-  "rpf.reason_changed_nested": "The archive changed while editing."
+  "rpf.reason_changed_nested": "The archive changed while editing.",
+  "rpf.writing": "Updating the archive…"
 }

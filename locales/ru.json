@@ -970,5 +970,6 @@
   "rpf.reason_import_duplicate": "В выборке есть повторяющиеся элементы.",
   "rpf.reason_import_large": "Выборка слишком большая.",
   "rpf.reason_import_too_deep": "Слишком глубокое дерево папок.",
-  "rpf.reason_changed_nested": "Архив изменился во время редактирования."
+  "rpf.reason_changed_nested": "Архив изменился во время редактирования.",
+  "rpf.writing": "Обновление архива…"
 }

@@ -2699,6 +2699,7 @@ impl Shell {
             .flex_1()
             .min_h_0()
         });
+        let writing = self.archive_is_writing(&surface.path);
         let selected = surface
             .selected
             .and_then(|index| surface.visible.get(index).copied())
@@ -2913,7 +2914,8 @@ impl Shell {
                         })
                         .small()
                         .h(px(size::BUTTON))
-                        .px(px(8.)),
+                        .px(px(8.))
+                        .disabled(writing),
                     );
                 }
             }
@@ -2927,7 +2929,8 @@ impl Shell {
                     )
                     .small()
                     .h(px(size::BUTTON))
-                    .px(px(8.)),
+                    .px(px(8.))
+                    .disabled(writing),
                 );
             }
             if let Some(preview) = surface
@@ -3026,7 +3029,8 @@ impl Shell {
             }
             panel
         });
-        let drop_ready = archive.is_some_and(|archive| rpf::is_writable(&archive.header));
+        let drop_ready =
+            !writing && archive.is_some_and(|archive| rpf::is_writable(&archive.header));
         let body = if archive.is_none() {
             if let Some(error) = &surface.error {
                 notice(ink)
@@ -3121,7 +3125,8 @@ impl Shell {
                                     .icon(Icon::new(IconName::Plus).with_size(px(size::ICON_SMALL)))
                                     .small()
                                     .h(px(size::BUTTON))
-                                    .px(px(8.)),
+                                    .px(px(8.))
+                                    .disabled(writing),
                                 )
                                 .child(
                                     action(
@@ -3138,9 +3143,10 @@ impl Shell {
                                     .h(px(size::BUTTON))
                                     .px(px(8.))
                                     .disabled(
-                                        archive.is_some_and(|archive| {
-                                            archive.header.version == rpf::IMG3_MAGIC
-                                        }),
+                                        writing
+                                            || archive.is_some_and(|archive| {
+                                                archive.header.version == rpf::IMG3_MAGIC
+                                            }),
                                     ),
                                 )
                             },
@@ -3166,11 +3172,14 @@ impl Shell {
                                     )
                                     .small()
                                     .h(px(size::BUTTON))
-                                    .px(px(8.)),
+                                    .px(px(8.))
+                                    .disabled(writing),
                                 )
                             },
                         )
-                        .child(if self.archive_drop_active && drop_ready {
+                        .child(if writing {
+                            meta(t("rpf.writing")).min_w_0().truncate()
+                        } else if self.archive_drop_active && drop_ready {
                             meta(t("rpf.drop_hint"))
                                 .text_color(ink.focus)
                                 .min_w_0()

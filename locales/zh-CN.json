@@ -970,5 +970,6 @@
   "rpf.reason_import_duplicate": "所选内容包含重复条目。",
   "rpf.reason_import_large": "所选内容过大。",
   "rpf.reason_import_too_deep": "文件夹层级过深。",
-  "rpf.reason_changed_nested": "编辑期间归档已发生变化。"
+  "rpf.reason_changed_nested": "编辑期间归档已发生变化。",
+  "rpf.writing": "正在更新归档…"
 }
